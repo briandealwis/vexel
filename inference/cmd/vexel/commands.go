@@ -72,6 +72,9 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose bo
 			}
 		}
 	}
+	if verbose {
+		fmt.Print(tok.Dump())
+	}
 	gf.Close()
 
 	// Arena must be sized for the maximum batch size in any forward pass.
@@ -449,6 +452,10 @@ func runTokenize(globals GlobalFlags, args []string) error {
 
 	if tok == nil {
 		return fmt.Errorf("--tokenizer flag is required (or --model to infer)")
+	}
+
+	if globals.Verbose {
+		fmt.Print(tok.Dump())
 	}
 
 	input := tf.Input

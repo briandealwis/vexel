@@ -459,6 +459,29 @@ func (t *Tokenizer) BOS() int { return t.bos }
 func (t *Tokenizer) EOS() int { return t.eos }
 func (t *Tokenizer) AddBOS() bool { return t.addBos }
 func (t *Tokenizer) VocabSize() int { return len(t.vocab) }
+func (t *Tokenizer) IDs() map[int]string { return t.ids }
+
+// Dump returns a formatted string containing the entire tokenizer mapping table.
+func (t *Tokenizer) Dump() string {
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("Tokenizer mapping table (%d tokens):\n", len(t.vocab)))
+
+	ids := make([]int, 0, len(t.ids))
+	for id := range t.ids {
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+
+	for _, id := range ids {
+		token := t.ids[id]
+		// Escape common control characters
+		token = strings.ReplaceAll(token, "\n", "\\n")
+		token = strings.ReplaceAll(token, "\r", "\\r")
+		token = strings.ReplaceAll(token, "\t", "\\t")
+		sb.WriteString(fmt.Sprintf("  %5d: %q\n", id, token))
+	}
+	return sb.String()
+}
 
 type ChatTemplate struct {
 	SystemPrefix    string
