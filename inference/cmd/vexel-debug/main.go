@@ -86,19 +86,30 @@ func main() {
 		log.Fatalf("Failed to open GGUF: %v", err)
 	}
 	modelCfg := runtime.ModelConfigFromGGUF(gf.GetModelConfig())
-	gf.Close()
 
 	// Load tokenizer
 	var tok *tokenizer.Tokenizer
 	if *tokenizerPath != "" {
 		tok, err = tokenizer.Load(*tokenizerPath)
 	} else {
-		modelDir := filepath.Dir(*modelPath)
-		tok, err = tokenizer.Load(filepath.Join(modelDir, "tokenizer.json"))
+		// Try GGUF first
+		tok, err = tokenizer.FromGGUF(gf)
+		if err == nil {
+			fmt.Fprintf(os.Stderr, "Tokenizer: loaded from GGUF\n")
+		} else {
+			// Fallback to tokenizer.json in same dir
+			modelDir := filepath.Dir(*modelPath)
+			fallbackPath := filepath.Join(modelDir, "tokenizer.json")
+			tok, err = tokenizer.Load(fallbackPath)
+			if err == nil {
+				fmt.Fprintf(os.Stderr, "Tokenizer: %s\n", fallbackPath)
+			}
+		}
 	}
 	if err != nil {
 		log.Fatalf("Failed to load tokenizer: %v", err)
 	}
+	gf.Close()
 
 	// Initialize Metal backend
 	gpuBackend, err := metal.NewBackend(0)

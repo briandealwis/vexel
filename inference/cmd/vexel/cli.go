@@ -9,6 +9,7 @@ import (
 // GlobalFlags holds flags shared across all subcommands.
 type GlobalFlags struct {
 	Model      string
+	Tokenizer  string // Path to tokenizer.json or GGUF
 	DraftModel string // Optional: path to draft model for speculative decoding
 	Verbose    bool
 }
@@ -25,7 +26,7 @@ var validSubcommands = map[string]bool{
 // parseArgs extracts global flags and the subcommand from os.Args.
 // It returns the subcommand name, parsed global flags, and any remaining args.
 //
-// The expected format is: vexel [--model M] [--verbose] <subcommand> [subcommand flags...]
+// The expected format is: vexel [--model M] [--tokenizer T] [--verbose] <subcommand> [subcommand flags...]
 func parseArgs(args []string) (string, GlobalFlags, error) {
 	if len(args) < 2 {
 		return "", GlobalFlags{}, fmt.Errorf("no subcommand specified")
@@ -43,6 +44,12 @@ func parseArgs(args []string) (string, GlobalFlags, error) {
 				return "", GlobalFlags{}, fmt.Errorf("--model requires a value")
 			}
 			globals.Model = args[i+1]
+			i += 2
+		case "--tokenizer":
+			if i+1 >= len(args) {
+				return "", GlobalFlags{}, fmt.Errorf("--tokenizer requires a value")
+			}
+			globals.Tokenizer = args[i+1]
 			i += 2
 		case "--draft-model":
 			if i+1 >= len(args) {
@@ -85,7 +92,7 @@ func subcommandArgs(args []string) []string {
 // ServeFlags holds flags for the serve subcommand.
 type ServeFlags struct {
 	Port           int
-	GRPCPort       int    // Port for gRPC server (default 9090)
+	GRPCPort       int // Port for gRPC server (default 9090)
 	MaxTokens      int
 	MaxBatchSize   int
 	GRPCTLSCert    string // Path to TLS certificate for gRPC server
@@ -170,8 +177,7 @@ func parseBenchFlags(args []string) (BenchFlags, error) {
 
 // TokenizeFlags holds flags for the tokenize subcommand.
 type TokenizeFlags struct {
-	Input     string
-	Tokenizer string
+	Input string
 }
 
 // parseTokenizeFlags parses tokenize-specific flags.
@@ -179,7 +185,6 @@ func parseTokenizeFlags(args []string) (TokenizeFlags, error) {
 	fs := flag.NewFlagSet("tokenize", flag.ContinueOnError)
 	tf := TokenizeFlags{}
 	fs.StringVar(&tf.Input, "input", "", "Text to tokenize (reads stdin if empty)")
-	fs.StringVar(&tf.Tokenizer, "tokenizer", "", "Path to tokenizer.json")
 	if err := fs.Parse(args); err != nil {
 		return TokenizeFlags{}, err
 	}
@@ -199,12 +204,13 @@ Subcommands:
 
 Global flags:
   --model        Path to GGUF model file (required for serve/generate/chat)
+  --tokenizer    Path to tokenizer.json (defaults to model's GGUF or folder)
   --draft-model  Path to draft model for speculative decoding (optional)
   --verbose      Enable verbose logging
 
 Examples:
   vexel --model model.gguf serve --port 8080 --grpc-port 9090
-  vexel --model model.gguf generate --prompt "Hello!"
+  vexel --model model.gguf --tokenizer tokenizer.json generate --prompt "Hello!"
   vexel --model model.gguf --draft-model draft.gguf generate --prompt "Hello!"
   vexel --model model.gguf chat`)
 }

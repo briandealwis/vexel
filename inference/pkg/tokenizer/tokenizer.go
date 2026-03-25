@@ -3,6 +3,7 @@ package tokenizer
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"sort"
@@ -28,7 +29,78 @@ func Load(path string) (*Tokenizer, error) {
 		return nil, err
 	}
 	defer f.Close()
+	return LoadFromJSON(f)
+}
 
+// Config defines the configuration for a new Tokenizer.
+type Config struct {
+	Vocab         map[string]int
+	IDS           map[int]string
+	BOS           int
+	EOS           int
+	AddBOS        bool
+	SpecialTokens []string
+	UseByteLevel  bool
+}
+
+// New creates a new Tokenizer from a configuration.
+func New(cfg Config) *Tokenizer {
+	ids := cfg.IDS
+	if ids == nil {
+		ids = make(map[int]string)
+		for k, v := range cfg.Vocab {
+			ids[v] = k
+		}
+	}
+
+	// Sort special tokens by length (longest first) for greedy matching
+	specialTokens := make([]string, len(cfg.SpecialTokens))
+	copy(specialTokens, cfg.SpecialTokens)
+	sort.Slice(specialTokens, func(i, j int) bool {
+		return len(specialTokens[i]) > len(specialTokens[j])
+	})
+
+	return &Tokenizer{
+		vocab:         cfg.Vocab,
+		ids:           ids,
+		bos:           cfg.BOS,
+		eos:           cfg.EOS,
+		addBos:        cfg.AddBOS,
+		specialTokens: specialTokens,
+		useByteLevel:  cfg.UseByteLevel,
+	}
+}
+
+// hfComponent represents a HuggingFace tokenizer pre_tokenizer or decoder entry.
+type hfComponent struct {
+	Type          string        `json:"type"`
+	Pretokenizers []hfComponent `json:"pretokenizers"`
+	Decoders      []hfComponent `json:"decoders"`
+}
+
+func (c *hfComponent) hasType(target string) bool {
+	if c == nil {
+		return false
+	}
+	if c.Type == target {
+		return true
+	}
+	for i := range c.Pretokenizers {
+		if c.Pretokenizers[i].hasType(target) {
+			return true
+		}
+	}
+	for i := range c.Decoders {
+		if c.Decoders[i].hasType(target) {
+			return true
+		}
+	}
+	return false
+}
+
+// LoadFromJSON loads a tokenizer from an io.Reader containing HuggingFace-style tokenizer.json.
+// It streams the JSON content to support efficient loading of large tokenizer files.
+func LoadFromJSON(r io.Reader) (*Tokenizer, error) {
 	var data struct {
 		Model struct {
 			Vocab map[string]int `json:"vocab"`
@@ -37,10 +109,12 @@ func Load(path string) (*Tokenizer, error) {
 			ID      int    `json:"id"`
 			Content string `json:"content"`
 		} `json:"added_tokens"`
+		PreTokenizer *hfComponent `json:"pre_tokenizer"`
+		Decoder      *hfComponent `json:"decoder"`
 	}
 
-	if err := json.NewDecoder(f).Decode(&data); err != nil {
-		return nil, fmt.Errorf("failed to decode tokenizer.json: %w", err)
+	if err := json.NewDecoder(r).Decode(&data); err != nil {
+		return nil, fmt.Errorf("failed to decode tokenizer json: %w", err)
 	}
 
 	ids := make(map[int]string)
@@ -75,26 +149,28 @@ func Load(path string) (*Tokenizer, error) {
 		specialTokens = append(specialTokens, tok.Content)
 	}
 
-	// Check for ByteLevel BPE marker Ġ (U+0120)
+	// Detect ByteLevel BPE from HuggingFace pre_tokenizer/decoder metadata.
+	// Checking only for "Ġ" in the vocab misclassifies SentencePiece models
+	// (such as TinyLlama and Llama 2) whose vocabularies include the Unicode
+	// letter Ġ (U+0120) as a regular character alongside SentencePiece "▁".
 	useByteLevel := false
-	if _, ok := data.Model.Vocab["Ġ"]; ok {
-		useByteLevel = true
+	if data.PreTokenizer != nil || data.Decoder != nil {
+		useByteLevel = data.PreTokenizer.hasType("ByteLevel") || data.Decoder.hasType("ByteLevel")
+	} else {
+		_, hasG := data.Model.Vocab["Ġ"]
+		_, hasSP := data.Model.Vocab["▁"]
+		useByteLevel = hasG && !hasSP
 	}
 
-	// Sort special tokens by length (longest first) for greedy matching
-	sort.Slice(specialTokens, func(i, j int) bool {
-		return len(specialTokens[i]) > len(specialTokens[j])
-	})
-
-	return &Tokenizer{
-		vocab:         data.Model.Vocab,
-		ids:           ids,
-		bos:           bos,
-		eos:           eos,
-		addBos:        addBos,
-		specialTokens: specialTokens,
-		useByteLevel:  useByteLevel,
-	}, nil
+	return New(Config{
+		Vocab:         data.Model.Vocab,
+		IDS:           ids,
+		BOS:           bos,
+		EOS:           eos,
+		AddBOS:        addBos,
+		SpecialTokens: specialTokens,
+		UseByteLevel:  useByteLevel,
+	}), nil
 }
 
 // Encode converts text to token IDs.
@@ -360,8 +436,10 @@ func (t *Tokenizer) Decode(ids []int) (string, error) {
 		}
 	}
 	s := out.String()
-	// Replace Ġ with space for ByteLevel
-	s = strings.ReplaceAll(s, "Ġ", " ")
+	if t.useByteLevel {
+		// Replace Ġ with space for ByteLevel
+		s = strings.ReplaceAll(s, "Ġ", " ")
+	}
 	return decodeSpecialChars(s), nil
 }
 

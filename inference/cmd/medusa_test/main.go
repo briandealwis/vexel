@@ -15,6 +15,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -84,7 +85,37 @@ func main() {
 		log.Fatalf("Failed to open GGUF: %v", err)
 	}
 	cfg := runtime.ModelConfigFromGGUF(gf.GetModelConfig())
+
+	// Load tokenizer
+	var tok *tokenizer.Tokenizer
+	// Try common paths relative to model
+	modelDir := strings.TrimSuffix(*modelPath, ".gguf")
+	tokPaths := []string{
+		modelDir + "/tokenizer.json",
+		modelDir + ".tokenizer.json",
+		*modelPath + ".tokenizer.json",
+		filepath.Join(filepath.Dir(*modelPath), "tokenizer.json"),
+	}
+	for _, p := range tokPaths {
+		tok, _ = tokenizer.Load(p)
+		if tok != nil {
+			fmt.Printf("Tokenizer: %s\n", p)
+			break
+		}
+	}
+
+	// Try GGUF if still nil
+	if tok == nil {
+		tok, err = tokenizer.FromGGUF(gf)
+		if err == nil {
+			fmt.Println("Tokenizer: loaded from GGUF")
+		}
+	}
 	gf.Close()
+
+	if tok == nil {
+		log.Println("Warning: No tokenizer found, using token IDs only")
+	}
 
 	fmt.Printf("Model: %d layers, %d hidden, %d vocab\n",
 		cfg.NumHiddenLayers, cfg.HiddenSize, cfg.VocabSize)
@@ -124,26 +155,6 @@ func main() {
 	}
 	if err := rt.CopyWeightsToDevice(); err != nil {
 		log.Fatalf("Failed to copy weights to GPU: %v", err)
-	}
-
-	// Load tokenizer
-	// Try common paths relative to model
-	modelDir := strings.TrimSuffix(*modelPath, ".gguf")
-	tokPaths := []string{
-		modelDir + "/tokenizer.json",
-		modelDir + ".tokenizer.json",
-		*modelPath + ".tokenizer.json",
-	}
-	var tok *tokenizer.Tokenizer
-	for _, p := range tokPaths {
-		tok, _ = tokenizer.Load(p)
-		if tok != nil {
-			fmt.Printf("Tokenizer: %s\n", p)
-			break
-		}
-	}
-	if tok == nil {
-		log.Println("Warning: No tokenizer found, using token IDs only")
 	}
 
 	// Create Medusa scheduler

@@ -29,7 +29,7 @@ import (
 
 // initModel loads the model from a GGUF file and returns the runtime, tokenizer, and backend.
 // This is shared setup used by serve, generate, and chat subcommands.
-func initModel(modelPath string, maxTokens int, verbose bool) (*runtime.ModelRuntime, *tokenizer.Tokenizer, *metal.Backend, error) {
+func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose bool) (*runtime.ModelRuntime, *tokenizer.Tokenizer, *metal.Backend, error) {
 	if modelPath == "" {
 		return nil, nil, nil, fmt.Errorf("--model flag is required")
 	}
@@ -44,6 +44,34 @@ func initModel(modelPath string, maxTokens int, verbose bool) (*runtime.ModelRun
 		return nil, nil, nil, fmt.Errorf("open GGUF: %w", err)
 	}
 	modelCfg := runtime.ModelConfigFromGGUF(gf.GetModelConfig())
+
+	// Initialize tokenizer
+	var tok *tokenizer.Tokenizer
+	if tokenizerPath != "" {
+		tok, err = tokenizer.Load(tokenizerPath)
+		if err != nil {
+			gf.Close()
+			gpuBackend.Close()
+			return nil, nil, nil, fmt.Errorf("load tokenizer: %w", err)
+		}
+	} else {
+		// Try GGUF first
+		tok, err = tokenizer.FromGGUF(gf)
+		if err == nil {
+			log.Printf("Loaded tokenizer from %s", modelPath)
+		} else {
+			// Fallback to tokenizer.json in same dir
+			fallbackPath := filepath.Join(filepath.Dir(modelPath), "tokenizer.json")
+			tok, err = tokenizer.Load(fallbackPath)
+			if err == nil {
+				log.Printf("Loaded tokenizer from %s", fallbackPath)
+			} else {
+				gf.Close()
+				gpuBackend.Close()
+				return nil, nil, nil, fmt.Errorf("no tokenizer found in GGUF or %s", fallbackPath)
+			}
+		}
+	}
 	gf.Close()
 
 	// Arena must be sized for the maximum batch size in any forward pass.
@@ -87,13 +115,6 @@ func initModel(modelPath string, maxTokens int, verbose bool) (*runtime.ModelRun
 		if err := gpuBackend.InitScratch(int(decodeScratchBytes)); err != nil {
 			log.Printf("[WARNING] GPU scratch allocator init failed, falling back to pool alloc: %v", err)
 		}
-	}
-
-	tokPath := filepath.Join(filepath.Dir(modelPath), "tokenizer.json")
-	tok, err := tokenizer.Load(tokPath)
-	if err != nil {
-		gpuBackend.Close()
-		return nil, nil, nil, fmt.Errorf("load tokenizer: %w", err)
 	}
 
 	return model, tok, gpuBackend, nil
@@ -145,7 +166,7 @@ func runServe(globals GlobalFlags, args []string) error {
 		return err
 	}
 
-	model, tok, gpuBackend, err := initModel(globals.Model, sf.MaxTokens, globals.Verbose)
+	model, tok, gpuBackend, err := initModel(globals.Model, globals.Tokenizer, sf.MaxTokens, globals.Verbose)
 	if err != nil {
 		return err
 	}
@@ -229,7 +250,7 @@ func runGenerate(globals GlobalFlags, args []string) error {
 		return fmt.Errorf("--prompt is required")
 	}
 
-	model, tok, gpuBackend, err := initModel(globals.Model, gf.MaxTokens, globals.Verbose)
+	model, tok, gpuBackend, err := initModel(globals.Model, globals.Tokenizer, gf.MaxTokens, globals.Verbose)
 	if err != nil {
 		return err
 	}
@@ -314,7 +335,7 @@ func runChat(globals GlobalFlags, args []string) error {
 		return err
 	}
 
-	model, tok, gpuBackend, err := initModel(globals.Model, 256, globals.Verbose)
+	model, tok, gpuBackend, err := initModel(globals.Model, globals.Tokenizer, 256, globals.Verbose)
 	if err != nil {
 		return err
 	}
@@ -403,17 +424,31 @@ func runTokenize(globals GlobalFlags, args []string) error {
 		return err
 	}
 
-	tokPath := tf.Tokenizer
-	if tokPath == "" && globals.Model != "" {
-		tokPath = filepath.Join(filepath.Dir(globals.Model), "tokenizer.json")
-	}
-	if tokPath == "" {
-		return fmt.Errorf("--tokenizer flag is required (or --model to infer)")
+	var tok *tokenizer.Tokenizer
+	if globals.Tokenizer != "" {
+		tok, err = tokenizer.Load(globals.Tokenizer)
+		if err != nil {
+			return fmt.Errorf("load tokenizer: %w", err)
+		}
+	} else if globals.Model != "" {
+		gf, err := gguf.Open(globals.Model)
+		if err != nil {
+			return fmt.Errorf("open GGUF: %w", err)
+		}
+		tok, err = tokenizer.FromGGUF(gf)
+		if err != nil {
+			fallbackPath := filepath.Join(filepath.Dir(globals.Model), "tokenizer.json")
+			tok, err = tokenizer.Load(fallbackPath)
+			if err != nil {
+				gf.Close()
+				return fmt.Errorf("no tokenizer found in GGUF or %s", fallbackPath)
+			}
+		}
+		gf.Close()
 	}
 
-	tok, err := tokenizer.Load(tokPath)
-	if err != nil {
-		return fmt.Errorf("load tokenizer: %w", err)
+	if tok == nil {
+		return fmt.Errorf("--tokenizer flag is required (or --model to infer)")
 	}
 
 	input := tf.Input

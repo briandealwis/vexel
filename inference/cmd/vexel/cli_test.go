@@ -192,15 +192,12 @@ func TestBenchFlags(t *testing.T) {
 }
 
 func TestTokenizeFlags(t *testing.T) {
-	tf, err := parseTokenizeFlags([]string{"--input", "Hello world", "--tokenizer", "/path/tok.json"})
+	tf, err := parseTokenizeFlags([]string{"--input", "Hello world"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if tf.Input != "Hello world" {
 		t.Errorf("got input=%q, want Hello world", tf.Input)
-	}
-	if tf.Tokenizer != "/path/tok.json" {
-		t.Errorf("got tokenizer=%q, want /path/tok.json", tf.Tokenizer)
 	}
 }
 

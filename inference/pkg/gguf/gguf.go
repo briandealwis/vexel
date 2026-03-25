@@ -629,3 +629,75 @@ func (f *File) GetModelConfig() ModelConfigValues {
 		SlidingWindow:    f.SlidingWindow,
 	}
 }
+
+// TokenizerConfigValues holds extracted tokenizer metadata.
+type TokenizerConfigValues struct {
+	Model          string
+	Tokens         []string
+	Scores         []float32
+	TokenTypes     []int32
+	BOSID          int
+	EOSID          int
+	UnknownID      int
+	SeparatorID    int
+	PaddingID      int
+	HuggingFaceJSON string
+}
+
+// GetTokenizerConfig returns the extracted tokenizer configuration.
+func (f *File) GetTokenizerConfig() TokenizerConfigValues {
+	cfg := TokenizerConfigValues{
+		BOSID:       -1,
+		EOSID:       -1,
+		UnknownID:   -1,
+		SeparatorID: -1,
+		PaddingID:   -1,
+	}
+
+	if v, ok := f.Metadata["tokenizer.ggml.model"]; ok {
+		cfg.Model = v.AsString()
+	}
+
+	if v, ok := f.Metadata["tokenizer.ggml.tokens"]; ok && v.Type == MetaTypeArray {
+		cfg.Tokens = make([]string, len(v.Array))
+		for i, val := range v.Array {
+			cfg.Tokens[i] = val.AsString()
+		}
+	}
+
+	if v, ok := f.Metadata["tokenizer.ggml.scores"]; ok && v.Type == MetaTypeArray {
+		cfg.Scores = make([]float32, len(v.Array))
+		for i, val := range v.Array {
+			cfg.Scores[i] = val.AsFloat32()
+		}
+	}
+
+	if v, ok := f.Metadata["tokenizer.ggml.token_type"]; ok && v.Type == MetaTypeArray {
+		cfg.TokenTypes = make([]int32, len(v.Array))
+		for i, val := range v.Array {
+			cfg.TokenTypes[i] = int32(val.AsUint32())
+		}
+	}
+
+	if v, ok := f.Metadata["tokenizer.ggml.bos_token_id"]; ok {
+		cfg.BOSID = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata["tokenizer.ggml.eos_token_id"]; ok {
+		cfg.EOSID = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata["tokenizer.ggml.unknown_token_id"]; ok {
+		cfg.UnknownID = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata["tokenizer.ggml.separator_token_id"]; ok {
+		cfg.SeparatorID = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata["tokenizer.ggml.padding_token_id"]; ok {
+		cfg.PaddingID = int(v.AsUint32())
+	}
+
+	if v, ok := f.Metadata["tokenizer.huggingface.json"]; ok {
+		cfg.HuggingFaceJSON = v.AsString()
+	}
+
+	return cfg
+}
