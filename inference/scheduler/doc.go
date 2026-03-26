@@ -13,8 +13,8 @@
 //  2. The scheduler tokenizes the prompt, runs batched prefill on the GPU,
 //     and transitions the sequence to decode state.
 //  3. During decode, the scheduler generates tokens one at a time, applies
-//     sampling (temperature, top-k, top-p), and pushes decoded text to the
-//     sequence's token channel.
+//     sampling (temperature, top-k, top-p), and pushes generated tokens
+//     (ID and text) to the sequence's token channel.
 //  4. The caller reads tokens from [Sequence.TokenChan] until the channel closes.
 //
 // # Usage
@@ -37,7 +37,7 @@
 //
 //	// Stream tokens as they are generated
 //	for token := range seq.TokenChan() {
-//	    fmt.Print(token)
+//	    fmt.Print(token.Text)
 //	}
 //
 // # Metrics

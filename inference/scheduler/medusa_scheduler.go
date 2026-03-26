@@ -288,7 +288,7 @@ func (ms *MedusaScheduler) runDecodeStepWithTraining(ctx context.Context, batch 
 		logitsData := ms.getLogitsOnCPU(logits, vocabSize)
 
 		if logitsData == nil {
-			seq.PushToken("?")
+			seq.PushToken(0, "?")
 			continue
 		}
 
@@ -333,7 +333,7 @@ func (ms *MedusaScheduler) runDecodeStepWithTraining(ctx context.Context, batch 
 		} else {
 			text = fmt.Sprintf(" %d", tokenID)
 		}
-		seq.PushToken(text)
+		seq.PushToken(tokenID, text)
 	}
 
 	return nil
@@ -599,7 +599,7 @@ func (ms *MedusaScheduler) runMedusaDecodeStep(ctx context.Context, batch []*Seq
 		} else {
 			text = fmt.Sprintf(" %d", tokenID)
 		}
-		seq.PushToken(text)
+		seq.PushToken(tokenID, text)
 	}
 
 	// Step 8: Use hidden states from VerifySpeculativeWithHidden
@@ -787,7 +787,7 @@ func (ms *MedusaScheduler) runTreeMedusaDecodeStep(ctx context.Context, batch []
 		} else {
 			text = fmt.Sprintf(" %d", tokenID)
 		}
-		seq.PushToken(text)
+		seq.PushToken(tokenID, text)
 	}
 
 	// Step 10: Update hidden state for next speculation

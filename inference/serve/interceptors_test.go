@@ -164,7 +164,7 @@ func TestUnaryInterceptorLogsDuration(t *testing.T) {
 			seqs := sched.GetSequences()
 			if len(seqs) > 0 {
 				time.Sleep(5 * time.Millisecond) // small delay
-				seqs[0].PushToken("done")
+				seqs[0].PushToken(0, "done")
 				seqs[0].Close()
 				return
 			}

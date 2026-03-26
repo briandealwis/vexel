@@ -311,10 +311,16 @@ func runGenerate(globals GlobalFlags, args []string) error {
 
 	tokenCount := 0
 	for token := range seq.TokenChan() {
-		fmt.Print(token)
+		if gf.ShowTokens {
+			fmt.Printf("%d: %q\n", token.ID, token.Text)
+		} else {
+			fmt.Print(token.Text)
+		}
 		tokenCount++
 	}
-	fmt.Println()
+	if !gf.ShowTokens {
+		fmt.Println()
+	}
 
 	if globals.Verbose {
 		m := baseSched.Metrics()

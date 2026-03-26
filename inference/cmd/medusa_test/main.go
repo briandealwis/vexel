@@ -268,7 +268,7 @@ func main() {
 				if !ok {
 					goto promptDone
 				}
-				generated.WriteString(token)
+				generated.WriteString(token.Text)
 				tokenCount++
 
 				// Check phase changes

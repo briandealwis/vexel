@@ -113,7 +113,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 
 	// Stream from Scheduler
 	for token := range seq.TokenChan() {
-		data := map[string]string{"token": token}
+		data := map[string]string{"token": token.Text}
 		buf, _ := json.Marshal(data)
 
 		fmt.Fprintf(w, "data: %s\n\n", buf)
@@ -163,7 +163,7 @@ func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				done = true
 			} else {
-				tokens = append(tokens, token)
+				tokens = append(tokens, token.Text)
 			}
 		case <-ctx.Done():
 			http.Error(w, "Request timed out", http.StatusRequestTimeout)

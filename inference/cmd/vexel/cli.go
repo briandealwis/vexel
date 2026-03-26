@@ -122,6 +122,7 @@ type GenerateFlags struct {
 	Prompt      string
 	MaxTokens   int
 	Temperature float64
+	ShowTokens  bool
 }
 
 // parseGenerateFlags parses generate-specific flags.
@@ -131,6 +132,7 @@ func parseGenerateFlags(args []string) (GenerateFlags, error) {
 	fs.StringVar(&gf.Prompt, "prompt", "", "Input prompt (required)")
 	fs.IntVar(&gf.MaxTokens, "max-tokens", 64, "Maximum tokens to generate")
 	fs.Float64Var(&gf.Temperature, "temperature", 0.0, "Sampling temperature (0=greedy)")
+	fs.BoolVar(&gf.ShowTokens, "show-tokens", false, "Dump token IDs and corresponding text")
 	if err := fs.Parse(args); err != nil {
 		return GenerateFlags{}, err
 	}
@@ -202,6 +204,9 @@ Subcommands:
   bench      Run scheduling benchmarks
   tokenize   Tokenize text to token IDs
 
+Subcommand flags:
+  generate --show-tokens  Dump token IDs and corresponding text
+
 Global flags:
   --model        Path to GGUF model file (required for serve/generate/chat)
   --tokenizer    Path to tokenizer.json (defaults to model's GGUF or folder)
@@ -211,6 +216,7 @@ Global flags:
 Examples:
   vexel --model model.gguf serve --port 8080 --grpc-port 9090
   vexel --model model.gguf --tokenizer tokenizer.json generate --prompt "Hello!"
+  vexel --model model.gguf generate --prompt "Hello!" --show-tokens
   vexel --model model.gguf --draft-model draft.gguf generate --prompt "Hello!"
   vexel --model model.gguf chat`)
 }

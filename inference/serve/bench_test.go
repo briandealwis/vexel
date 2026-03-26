@@ -73,7 +73,7 @@ func continuousTokenFeeder(sched *scheduler.Scheduler) chan struct{} {
 				}
 				handled[id] = true
 				go func(s *scheduler.Sequence) {
-					s.PushToken("tok")
+					s.PushToken(0, "tok")
 					s.Close()
 				}(seq)
 			}

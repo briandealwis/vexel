@@ -87,7 +87,7 @@ func TestUnifiedServerSharedScheduler(t *testing.T) {
 		for {
 			seqs := sched.GetSequences()
 			for _, seq := range seqs {
-				seq.PushToken("shared")
+				seq.PushToken(0, "shared")
 				seq.Close()
 			}
 			time.Sleep(time.Millisecond)

@@ -43,7 +43,7 @@ func simulateTokens(sched *scheduler.Scheduler, tokens []string) {
 			seqs := sched.GetSequences()
 			if len(seqs) > 0 {
 				for _, tok := range tokens {
-					seqs[0].PushToken(tok)
+					seqs[0].PushToken(0, tok)
 				}
 				seqs[0].Close()
 				return

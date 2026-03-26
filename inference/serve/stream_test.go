@@ -32,7 +32,7 @@ func TestStreamEndpoint(t *testing.T) {
 		for {
 			seqs := sched.GetSequences()
 			if len(seqs) > 0 {
-				seqs[0].PushToken("Response")
+				seqs[0].PushToken(0, "Response")
 				seqs[0].Close()
 				break
 			}

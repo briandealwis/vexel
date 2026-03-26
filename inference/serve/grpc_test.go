@@ -61,7 +61,8 @@ func simulateTokens(sched *scheduler.Scheduler, tokens []string) {
 			seqs := sched.GetSequences()
 			if len(seqs) > 0 {
 				for _, tok := range tokens {
-					seqs[0].PushToken(tok)
+					seqs[0].PushToken(0, 
+tok)
 				}
 				seqs[0].Close()
 				return
@@ -163,7 +164,8 @@ func TestGRPCGenerateCleanup(t *testing.T) {
 		for {
 			seqs := sched.GetSequences()
 			if len(seqs) > 0 {
-				seqs[0].PushToken("done")
+				seqs[0].PushToken(0, 
+"done")
 				seqs[0].Close()
 				return
 			}
@@ -257,11 +259,14 @@ func TestGRPCStreamGenerateCancellation(t *testing.T) {
 		for {
 			seqs := sched.GetSequences()
 			if len(seqs) > 0 {
-				seqs[0].PushToken("tok1")
+				seqs[0].PushToken(0, 
+"tok1")
 				time.Sleep(100 * time.Millisecond)
-				seqs[0].PushToken("tok2")
+				seqs[0].PushToken(0, 
+"tok2")
 				time.Sleep(100 * time.Millisecond)
-				seqs[0].PushToken("tok3")
+				seqs[0].PushToken(0, 
+"tok3")
 				seqs[0].Close()
 				return
 			}

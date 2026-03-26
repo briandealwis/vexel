@@ -310,7 +310,7 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 						} else {
 							text = fmt.Sprintf(" %d", tokenID)
 						}
-						seq.PushToken(text)
+						seq.PushToken(tokenID, text)
 					}
 				}
 			}
@@ -360,7 +360,7 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 						} else {
 							text = fmt.Sprintf(" %d", tokenID)
 						}
-						seq.PushToken(text)
+						seq.PushToken(tokenID, text)
 					}
 				}
 			}
@@ -420,7 +420,7 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 				} else {
 					text = fmt.Sprintf(" %d", tokenID)
 				}
-				seq.PushToken(text)
+				seq.PushToken(tokenID, text)
 			}
 		} else {
 			// Multi-sequence or non-greedy: copy logits to CPU
@@ -438,7 +438,7 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 				end := start + vocabSize
 
 				if logitsData == nil || end > len(logitsData) {
-					seq.PushToken("?")
+					seq.PushToken(0, "?")
 					continue
 				}
 
@@ -474,7 +474,7 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 					text = fmt.Sprintf(" %d", tokenID)
 				}
 
-				seq.PushToken(text)
+				seq.PushToken(tokenID, text)
 			}
 		}
 	}
@@ -557,7 +557,7 @@ func (s *Scheduler) runBatchedPrefill(seq *Sequence) error {
 	if debugDecode {
 		fmt.Printf("[SAMPLE-PREFILL] token %d -> %q\n", tokenID, text)
 	}
-	seq.PushToken(text)
+	seq.PushToken(tokenID, text)
 
 	// Transition to decode state
 	seq.SetState(StateDecoding)
@@ -631,7 +631,7 @@ func (s *Scheduler) runGPUPrefill(seq *Sequence) error {
 	} else {
 		text = fmt.Sprintf(" %d", tokenID)
 	}
-	seq.PushToken(text)
+	seq.PushToken(tokenID, text)
 
 	// Transition to decode state
 	seq.SetState(StateDecoding)

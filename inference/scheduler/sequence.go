@@ -34,6 +34,12 @@ func (s SequenceState) String() string {
 	}
 }
 
+// GeneratedToken represents a single generated token with its ID and decoded text.
+type GeneratedToken struct {
+	ID   int
+	Text string
+}
+
 // Sequence represents a single generation request.
 type Sequence struct {
 	id     SequenceID
@@ -54,7 +60,7 @@ type Sequence struct {
 	kvSeqID int64
 
 	// tokenChan creates a stream of generated tokens back to the caller.
-	tokenChan chan string
+	tokenChan chan GeneratedToken
 }
 
 // NewSequence creates a new sequence in the Pending state.
@@ -63,7 +69,7 @@ func NewSequence(id SequenceID, prompt string) *Sequence {
 		id:        id,
 		prompt:    prompt,
 		state:     StatePending,
-		tokenChan: make(chan string, 100), // Buffer to prevent blocking scheduler
+		tokenChan: make(chan GeneratedToken, 100), // Buffer to prevent blocking scheduler
 	}
 }
 
@@ -151,14 +157,14 @@ func (s *Sequence) SetPrefillComplete(numTokens int) {
 }
 
 // TokenChan returns the channel for receiving generated tokens.
-func (s *Sequence) TokenChan() <-chan string {
+func (s *Sequence) TokenChan() <-chan GeneratedToken {
 	return s.tokenChan
 }
 
 // PushToken adds a token to the stream.
-func (s *Sequence) PushToken(token string) {
+func (s *Sequence) PushToken(id int, text string) {
 	select {
-	case s.tokenChan <- token:
+	case s.tokenChan <- GeneratedToken{ID: id, Text: text}:
 	default:
 		// Drop token if channel full? Or block?
 		// Blocking scheduler is bad. Drop or expand buffer.

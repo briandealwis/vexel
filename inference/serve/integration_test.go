@@ -159,7 +159,7 @@ func TestIntegrationStreamCancellation(t *testing.T) {
 		for i := 0; i < 100; i++ {
 			seqs := sched.GetSequences()
 			if len(seqs) > 0 {
-				seqs[0].PushToken("tok")
+				seqs[0].PushToken(0, "tok")
 				time.Sleep(10 * time.Millisecond) // slow enough to cancel mid-stream
 			}
 			time.Sleep(time.Millisecond)
@@ -257,8 +257,10 @@ func TestIntegrationConcurrentGenerates(t *testing.T) {
 				}
 				handled[id] = true
 				go func(s *scheduler.Sequence) {
-					s.PushToken("a")
-					s.PushToken("b")
+					s.PushToken(0, 
+"a")
+					s.PushToken(0, 
+"b")
 					s.Close()
 				}(seq)
 			}

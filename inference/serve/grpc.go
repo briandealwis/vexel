@@ -59,7 +59,7 @@ func (s *GRPCServer) Generate(ctx context.Context, req *pb.GenerateRequest) (*pb
 					FinishReason: "eos",
 				}, nil
 			}
-			tokens = append(tokens, token)
+			tokens = append(tokens, token.Text)
 		case <-ctx.Done():
 			return nil, status.Errorf(codes.DeadlineExceeded, "request timed out")
 		}
@@ -118,7 +118,7 @@ func (s *GRPCServer) StreamGenerate(req *pb.GenerateRequest, stream pb.Inference
 					return err
 				}
 			}
-			t := token
+			t := token.Text
 			pending = &t
 		case <-ctx.Done():
 			return status.Errorf(codes.Canceled, "client cancelled")

@@ -75,7 +75,7 @@ func RunChatLoopWithConfig(r io.Reader, w io.Writer, sched SchedulerInterface, c
 			// Stream response
 			tokenCount := 0
 			for token := range seq.TokenChan() {
-				fmt.Fprint(w, token)
+				fmt.Fprint(w, token.Text)
 				tokenCount++
 			}
 			fmt.Fprintln(w)

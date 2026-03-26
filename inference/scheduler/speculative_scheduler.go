@@ -224,7 +224,7 @@ func (ss *SpeculativeScheduler) runSpeculativeDecodeStep(ctx context.Context, ba
 		} else {
 			text = fmt.Sprintf(" %d", tokenID)
 		}
-		seq.PushToken(text)
+		seq.PushToken(tokenID, text)
 	}
 
 	// Update metrics

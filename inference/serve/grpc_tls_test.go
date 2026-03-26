@@ -120,7 +120,8 @@ func TestGRPCWithTLS(t *testing.T) {
 		for {
 			seqs := sched.GetSequences()
 			if len(seqs) > 0 {
-				seqs[0].PushToken("secure")
+				seqs[0].PushToken(0, 
+"secure")
 				seqs[0].Close()
 				return
 			}
@@ -187,7 +188,8 @@ func TestGRPCWithMutualTLS(t *testing.T) {
 		for {
 			seqs := sched.GetSequences()
 			if len(seqs) > 0 {
-				seqs[0].PushToken("mutual")
+				seqs[0].PushToken(0, 
+"mutual")
 				seqs[0].Close()
 				return
 			}

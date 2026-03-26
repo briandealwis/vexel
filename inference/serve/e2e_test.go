@@ -27,7 +27,7 @@ func TestServer_E2E_Concurrent(t *testing.T) {
 				// Actually, pushing and closing once is enough.
 				// We can use the StateFinished to mark we are done with it here.
 				if seq.State() != scheduler.StateFinished {
-					seq.PushToken("Response for " + seq.ID().String())
+					seq.PushToken(0, "Response for " + seq.ID().String())
 					seq.SetState(scheduler.StateFinished)
 					seq.Close()
 				}

@@ -54,7 +54,7 @@ func TestAdmissionControl(t *testing.T) {
 	// Now close the sequence so handleGenerate can finish
 	seqs := sched.GetSequences()
 	if len(seqs) > 0 {
-		seqs[0].PushToken("OK")
+		seqs[0].PushToken(0, "OK")
 		seqs[0].Close()
 	}
 
