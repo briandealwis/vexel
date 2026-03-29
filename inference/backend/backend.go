@@ -407,3 +407,36 @@ type PagedKVOps interface {
 	// tokensInLastBlock: valid tokens in the last logical block
 	SDPAPagedDecode(q, kvPool, blockTable, out tensor.DevicePtr, numBlocks, blockSize, numQHeads, numKVHeads, headDim int, scale float32, tokensInLastBlock int)
 }
+
+// HybridAttnOps is an optional interface for backends that support hybrid
+// full-attention + Gated DeltaNet operations (Qwen 3.5 / Qwen 4).
+type HybridAttnOps interface {
+	// SplitQGate splits an interleaved fused Q+Gate projection
+	// [seqLen, numHeads, 2, headDim] into separate Q [seqLen, numHeads, headDim]
+	// and Gate [seqLen, numHeads, headDim] buffers.
+	SplitQGate(qGate, qOut, gateOut tensor.DevicePtr, seqLen, numHeads, headDim int)
+
+	// SigmoidMul computes element-wise out[i] = x[i] * sigmoid(gate[i]).
+	// Safe in-place when out == x.
+	SigmoidMul(x, gate, out tensor.DevicePtr, n int)
+
+	// CausalConv1dSiLU applies causal depthwise 1D convolution with kernelSize
+	// and SiLU activation over channels, updating convState in-place.
+	// x: [seqLen, channels] F32
+	// weight: [channels, kernelSize] F32 (tap 0 = oldest, tap kernelSize-1 = current)
+	// convState: [kernelSize-1, channels] F32 (updated in-place)
+	// out: [seqLen, channels] F32 (must not alias x)
+	CausalConv1dSiLU(x, weight, convState, out tensor.DevicePtr, seqLen, channels, kernelSize int)
+
+	// GatedDeltaNet executes the recurrent Gated Delta Rule across seqLen tokens,
+	// updating ssmState in-place.
+	// qkv: [seqLen, 2*numKHeads*headKDim + numVHeads*headVDim] F32 (post-conv1d+SiLU)
+	// alpha: [seqLen, numVHeads] F32 (pre-softplus decay gate projection)
+	// beta: [seqLen, numVHeads] F32 (pre-sigmoid update rate projection)
+	// dtBias: [numVHeads] F32
+	// ssmA: [numVHeads] F32 (negative decay multipliers, -exp(A_log))
+	// ssmState: [numVHeads, headVDim, headKDim] F32 (updated in-place)
+	// out: [seqLen, numVHeads, headVDim] F32
+	GatedDeltaNet(qkv, alpha, beta, dtBias, ssmA, ssmState, out tensor.DevicePtr,
+		seqLen, numKHeads, numVHeads, headKDim, headVDim int, eps float32)
+}

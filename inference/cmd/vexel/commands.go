@@ -111,9 +111,8 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose bo
 	model.CreateGPUKVCache(maxContextLen)
 
 	// Initialize GPU scratch allocator for decode-path bump allocation.
-	// Sized for one layer's intermediates at decode (seqLen=1): normOut + Q + K + V + attnOut + gate + up,
-	// plus alignment padding (7 allocations × 256 bytes).
-	decodeScratchBytes := modelCfg.ScratchBytes(1) + 7*256
+	// Sized for one layer's intermediates at decode (seqLen=1) plus alignment padding (16 allocations × 256 bytes).
+	decodeScratchBytes := modelCfg.ScratchBytes(1) + 16*256
 	if os.Getenv("VEXEL_NO_SCRATCH") != "1" {
 		if err := gpuBackend.InitScratch(int(decodeScratchBytes)); err != nil {
 			log.Printf("[WARNING] GPU scratch allocator init failed, falling back to pool alloc: %v", err)

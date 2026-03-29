@@ -604,6 +604,40 @@ void metal_matmul_bf16_batched_f32(void* queue, void* pipeline,
                                     void* C, uint64_t cOff,
                                     int M, int N, int K);
 
+// =============================================================================
+// Hybrid Attention & Gated DeltaNet Kernels (Qwen 3.5 / Qwen 4)
+// =============================================================================
+
+void metal_split_q_gate_f32(void* queue, void* pipeline,
+                            void* qGate, uint64_t qGateOff,
+                            void* qOut, uint64_t qOutOff,
+                            void* gateOut, uint64_t gateOutOff,
+                            int seqLen, int numHeads, int headDim);
+
+void metal_sigmoid_mul_f32(void* queue, void* pipeline,
+                           void* x, uint64_t xOff,
+                           void* gate, uint64_t gateOff,
+                           void* out, uint64_t outOff,
+                           int n);
+
+void metal_causal_conv1d_silu_f32(void* queue, void* pipeline,
+                                  void* x, uint64_t xOff,
+                                  void* weight, uint64_t weightOff,
+                                  void* convState, uint64_t convStateOff,
+                                  void* out, uint64_t outOff,
+                                  int seqLen, int channels, int kernelSize);
+
+void metal_gated_delta_net_f32(void* queue, void* pipeline,
+                               void* qkv, uint64_t qkvOff,
+                               void* alpha, uint64_t alphaOff,
+                               void* beta, uint64_t betaOff,
+                               void* dtBias, uint64_t dtBiasOff,
+                               void* ssmA, uint64_t ssmAOff,
+                               void* ssmState, uint64_t ssmStateOff,
+                               void* out, uint64_t outOff,
+                               int seqLen, int numKHeads, int numVHeads,
+                               int headKDim, int headVDim, float eps);
+
 #ifdef __cplusplus
 }
 #endif

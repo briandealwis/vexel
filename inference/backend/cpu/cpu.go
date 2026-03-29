@@ -20,6 +20,8 @@ var _ backend.GELUOps = (*CPUBackend)(nil)
 var _ backend.BiasOps = (*CPUBackend)(nil)
 var _ backend.SoftCapAttentionOps = (*CPUBackend)(nil)
 var _ backend.ScaledRoPEOps = (*CPUBackend)(nil)
+var _ backend.HybridAttnOps = (*CPUBackend)(nil)
+var _ backend.KVScatter = (*CPUBackend)(nil)
 
 // CPUBackend implements the Backend interface using CPU execution.
 type CPUBackend struct {
@@ -994,4 +996,177 @@ func float16ToFloat32(h uint16) float32 {
 	frac = frac << 13
 
 	return math.Float32frombits((sign << 31) | (exp << 23) | frac)
+}
+
+// =============================================================================
+// Hybrid Attention & Gated DeltaNet Operations (Qwen 3.5 / Qwen 4)
+// =============================================================================
+
+// ScatterKV transposes KV data from [newTokens, numKVHeads, headDim] to
+// head-major cache layout [numKVHeads, maxSeqLen, headDim] starting at seqPos.
+func (b *CPUBackend) ScatterKV(src, dst tensor.DevicePtr, newTokens, numKVHeads, headDim, maxSeqLen, seqPos int) {
+	srcData := ptrToFloat32Slice(src, newTokens*numKVHeads*headDim)
+	dstData := ptrToFloat32Slice(dst, numKVHeads*maxSeqLen*headDim)
+	for t := 0; t < newTokens; t++ {
+		for h := 0; h < numKVHeads; h++ {
+			srcOff := (t*numKVHeads + h) * headDim
+			dstOff := h*maxSeqLen*headDim + (seqPos+t)*headDim
+			copy(dstData[dstOff:dstOff+headDim], srcData[srcOff:srcOff+headDim])
+		}
+	}
+}
+
+// SplitQGate splits an interleaved fused Q+Gate tensor [seqLen, numHeads, 2, headDim]
+// into separate Q [seqLen, numHeads, headDim] and Gate [seqLen, numHeads, headDim] tensors.
+func (b *CPUBackend) SplitQGate(qGate, qOut, gateOut tensor.DevicePtr, seqLen, numHeads, headDim int) {
+	total := seqLen * numHeads * headDim
+	src := ptrToFloat32Slice(qGate, total*2)
+	qDst := ptrToFloat32Slice(qOut, total)
+	gDst := ptrToFloat32Slice(gateOut, total)
+
+	numVecs := seqLen * numHeads
+	for v := 0; v < numVecs; v++ {
+		srcBase := v * 2 * headDim
+		dstBase := v * headDim
+		copy(qDst[dstBase:dstBase+headDim], src[srcBase:srcBase+headDim])
+		copy(gDst[dstBase:dstBase+headDim], src[srcBase+headDim:srcBase+2*headDim])
+	}
+}
+
+// SigmoidMul computes element-wise out[i] = x[i] * sigmoid(gate[i]).
+func (b *CPUBackend) SigmoidMul(x, gate, out tensor.DevicePtr, n int) {
+	xData := ptrToFloat32Slice(x, n)
+	gData := ptrToFloat32Slice(gate, n)
+	outData := ptrToFloat32Slice(out, n)
+
+	for i := 0; i < n; i++ {
+		sig := float32(1.0 / (1.0 + math.Exp(float64(-gData[i]))))
+		outData[i] = xData[i] * sig
+	}
+}
+
+// CausalConv1dSiLU applies causal depthwise 1D convolution with kernelSize and SiLU
+// activation over channels, updating convState [kernelSize-1, channels] in-place.
+func (b *CPUBackend) CausalConv1dSiLU(x, weight, convState, out tensor.DevicePtr, seqLen, channels, kernelSize int) {
+	xData := ptrToFloat32Slice(x, seqLen*channels)
+	wData := ptrToFloat32Slice(weight, channels*kernelSize)
+	histLen := kernelSize - 1
+	var stateData []float32
+	if histLen > 0 {
+		stateData = ptrToFloat32Slice(convState, histLen*channels)
+	}
+	outData := ptrToFloat32Slice(out, seqLen*channels)
+
+	hist := make([]float32, histLen)
+	for c := 0; c < channels; c++ {
+		for k := 0; k < histLen; k++ {
+			hist[k] = stateData[k*channels+c]
+		}
+		wBase := c * kernelSize
+		for t := 0; t < seqLen; t++ {
+			var acc float32
+			for k := 0; k < histLen; k++ {
+				acc += wData[wBase+k] * hist[k]
+			}
+			xVal := xData[t*channels+c]
+			acc += wData[wBase+histLen] * xVal
+
+			sig := float32(1.0 / (1.0 + math.Exp(float64(-acc))))
+			outData[t*channels+c] = acc * sig
+
+			if histLen > 0 {
+				for k := 0; k < histLen-1; k++ {
+					hist[k] = hist[k+1]
+				}
+				hist[histLen-1] = xVal
+			}
+		}
+		for k := 0; k < histLen; k++ {
+			stateData[k*channels+c] = hist[k]
+		}
+	}
+}
+
+// GatedDeltaNet executes the recurrent Gated Delta Rule across seqLen tokens,
+// updating ssmState [numVHeads, headVDim, headKDim] in-place.
+func (b *CPUBackend) GatedDeltaNet(qkv, alpha, beta, dtBias, ssmA, ssmState, out tensor.DevicePtr,
+	seqLen, numKHeads, numVHeads, headKDim, headVDim int, eps float32) {
+	keyDim := numKHeads * headKDim
+	valueDim := numVHeads * headVDim
+	qkvDim := 2*keyDim + valueDim
+
+	qkvData := ptrToFloat32Slice(qkv, seqLen*qkvDim)
+	alphaData := ptrToFloat32Slice(alpha, seqLen*numVHeads)
+	betaData := ptrToFloat32Slice(beta, seqLen*numVHeads)
+	dtBiasData := ptrToFloat32Slice(dtBias, numVHeads)
+	ssmAData := ptrToFloat32Slice(ssmA, numVHeads)
+	stateData := ptrToFloat32Slice(ssmState, numVHeads*headVDim*headKDim)
+	outData := ptrToFloat32Slice(out, seqLen*valueDim)
+
+	scale := float32(1.0 / math.Sqrt(float64(headKDim)))
+	vPerK := numVHeads / numKHeads
+
+	qNormed := make([]float32, headKDim)
+	kNormed := make([]float32, headKDim)
+
+	for vh := 0; vh < numVHeads; vh++ {
+		kh := vh / vPerK
+		stateHeadBase := vh * headVDim * headKDim
+		aMul := ssmAData[vh]
+		bias := dtBiasData[vh]
+
+		for t := 0; t < seqLen; t++ {
+			// Compute decay = exp(ssmA * softplus(alpha + dtBias))
+			aIn := float64(alphaData[t*numVHeads+vh] + bias)
+			var sp float64
+			if aIn > 20.0 {
+				sp = aIn
+			} else {
+				sp = math.Log1p(math.Exp(aIn))
+			}
+			decay := float32(math.Exp(float64(aMul) * sp))
+			betaVal := float32(1.0 / (1.0 + math.Exp(float64(-betaData[t*numVHeads+vh]))))
+
+			// Slice Q, K, V for this timestep & head
+			tBase := t * qkvDim
+			qRaw := qkvData[tBase+kh*headKDim : tBase+(kh+1)*headKDim]
+			kRaw := qkvData[tBase+keyDim+kh*headKDim : tBase+keyDim+(kh+1)*headKDim]
+			vRaw := qkvData[tBase+2*keyDim+vh*headVDim : tBase+2*keyDim+(vh+1)*headVDim]
+
+			// L2-normalize Q (with 1/sqrt(headKDim) scale) and K
+			var qSq, kSq float32
+			for kd := 0; kd < headKDim; kd++ {
+				qSq += qRaw[kd] * qRaw[kd]
+				kSq += kRaw[kd] * kRaw[kd]
+			}
+			qInv := scale / float32(math.Sqrt(float64(qSq+eps)))
+			kInv := float32(1.0 / math.Sqrt(float64(kSq+eps)))
+			for kd := 0; kd < headKDim; kd++ {
+				qNormed[kd] = qRaw[kd] * qInv
+				kNormed[kd] = kRaw[kd] * kInv
+			}
+
+			outBase := t*valueDim + vh*headVDim
+			for vd := 0; vd < headVDim; vd++ {
+				row := stateData[stateHeadBase+vd*headKDim : stateHeadBase+(vd+1)*headKDim]
+				// 1. Decay state and compute kv_mem = dot(S_decayed[vd, :], k)
+				var kvMem float32
+				for kd := 0; kd < headKDim; kd++ {
+					s := row[kd] * decay
+					row[kd] = s
+					kvMem += s * kNormed[kd]
+				}
+				// 2. Delta update: S[vd, :] += k * ((v[vd] - kv_mem) * beta)
+				delta := (vRaw[vd] - kvMem) * betaVal
+				// 3. Output read: y[vd] = dot(S_new[vd, :], q)
+				var yVal float32
+				for kd := 0; kd < headKDim; kd++ {
+					s := row[kd] + kNormed[kd]*delta
+					row[kd] = s
+					yVal += s * qNormed[kd]
+				}
+				outData[outBase+vd] = yVal
+			}
+		}
+	}
 }

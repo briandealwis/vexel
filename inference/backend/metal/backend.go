@@ -24,6 +24,7 @@ import (
 // Ensure Backend implements the interface
 var _ backend.Backend = (*Backend)(nil)
 var _ backend.ScaledRoPEOps = (*Backend)(nil)
+var _ backend.HybridAttnOps = (*Backend)(nil)
 
 // bufferPool manages a pool of reusable Metal buffers by size.
 type bufferPool struct {
@@ -191,6 +192,12 @@ type Backend struct {
 	deinterleave2WayPipeline   unsafe.Pointer // Deinterleave fused gate_up output into separate gate, up
 	reshapePagedKVPipeline     unsafe.Pointer
 	sdpaPagedDecodePipeline    unsafe.Pointer
+
+	// Hybrid Attention & Gated DeltaNet pipelines (Qwen 3.5 / Qwen 4)
+	splitQGatePipeline       unsafe.Pointer
+	sigmoidMulPipeline       unsafe.Pointer
+	causalConv1dSiLUPipeline unsafe.Pointer
+	gatedDeltaNetPipeline    unsafe.Pointer
 
 	// NWG SDPA scratch buffers (lazy-allocated, reused across calls)
 	nwgPartialsBuf  unsafe.Pointer // partials buffer for multi-TG merge
@@ -373,6 +380,12 @@ func NewBackend(deviceID int) (*Backend, error) {
 	b.deinterleaveQKVPipeline = C.metal_create_pipeline(b.device, b.library, C.CString("deinterleave_qkv_f32"))
 	b.deinterleave2WayPipeline = C.metal_create_pipeline(b.device, b.library, C.CString("deinterleave_2way_f32"))
 	b.reshapePagedKVPipeline = C.metal_create_pipeline(b.device, b.library, C.CString("reshape_paged_kv_f32"))
+
+	// Hybrid Attention & Gated DeltaNet pipelines (Qwen 3.5 / Qwen 4)
+	b.splitQGatePipeline = C.metal_create_pipeline(b.device, b.library, C.CString("split_q_gate_f32"))
+	b.sigmoidMulPipeline = C.metal_create_pipeline(b.device, b.library, C.CString("sigmoid_mul_f32"))
+	b.causalConv1dSiLUPipeline = C.metal_create_pipeline(b.device, b.library, C.CString("causal_conv1d_silu_f32"))
+	b.gatedDeltaNetPipeline = C.metal_create_pipeline(b.device, b.library, C.CString("gated_delta_net_f32"))
 	b.sdpaPagedDecodePipeline = C.metal_create_pipeline(b.device, b.library, C.CString("sdpa_paged_decode_f32"))
 
 	return b, nil
@@ -1517,8 +1530,9 @@ func (b *Backend) SDPA(q, k, v, out tensor.DevicePtr, kvLen, numQHeads, numKVHea
 func (b *Backend) SDPAPrefill(q, k, v, out tensor.DevicePtr, seqLen, numQHeads, numKVHeads, headDim int, scale float32) {
 	b.profiler.RecordDispatch("SDPAPrefill")
 	if seqLen >= flashAttentionMinSeqLen() {
-		// FA2 v2: single-pass, tiled Q, ~11x faster at seq128+ (crossover at ~48 tokens)
-		if b.flashAttention2V2Pipeline != nil && seqLen >= 48 && os.Getenv("VEXEL_FA2_V1") != "1" {
+		// FA2 v2: single-pass, tiled Q, ~11x faster at seq128+ (crossover at ~48 tokens).
+		// Requires headDim <= 128 (q_reg[4]/acc[4] and 32KB threadgroup memory for TILE_KV=32).
+		if b.flashAttention2V2Pipeline != nil && headDim <= 128 && seqLen >= 48 && os.Getenv("VEXEL_FA2_V1") != "1" {
 			C.metal_flash_attention_2_v2_f32(b.queue, b.flashAttention2V2Pipeline,
 				unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()),
 				unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()),
@@ -1528,8 +1542,9 @@ func (b *Backend) SDPAPrefill(q, k, v, out tensor.DevicePtr, seqLen, numQHeads, 
 				C.float(scale))
 			return
 		}
-		// FA2 v1: two-pass, per-Q-position TGs, better for short sequences (16-47)
-		if b.flashAttention2Pipeline != nil {
+		// FA2 v1: two-pass, per-Q-position TGs, better for short sequences (16-47).
+		// Shared memory = 2 * 64 * headDim * 4 bytes, so headDim <= 64 fits in 32KB.
+		if b.flashAttention2Pipeline != nil && headDim <= 64 {
 			C.metal_flash_attention_2_f32(b.queue, b.flashAttention2Pipeline,
 				unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()),
 				unsafe.Pointer(k.Addr()), C.uint64_t(k.Offset()),
@@ -1960,6 +1975,72 @@ func (b *Backend) SDPAPagedDecode(q, kvPool, blockTable, out tensor.DevicePtr, n
 	}
 
 	C.metal_sdpa_paged_decode_f32(b.queue, b.sdpaPagedDecodePipeline, unsafe.Pointer(q.Addr()), C.uint64_t(q.Offset()), unsafe.Pointer(kvPool.Addr()), C.uint64_t(kvPool.Offset()), unsafe.Pointer(blockTable.Addr()), C.uint64_t(blockTable.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(numBlocks), C.int(blockSize), C.int(numQHeads), C.int(numKVHeads), C.int(headDim), C.float(scale), C.int(tokensInLastBlock))
+}
+
+// =============================================================================
+// Hybrid Attention & Gated DeltaNet Operations (Qwen 3.5 / Qwen 4)
+// =============================================================================
+
+// SplitQGate splits an interleaved fused Q+Gate tensor [seqLen, numHeads, 2, headDim]
+// into separate Q [seqLen, numHeads, headDim] and Gate [seqLen, numHeads, headDim] tensors.
+func (b *Backend) SplitQGate(qGate, qOut, gateOut tensor.DevicePtr, seqLen, numHeads, headDim int) {
+	b.profiler.RecordDispatch("SplitQGate")
+	if b.splitQGatePipeline == nil {
+		panic("SplitQGate called but pipeline unavailable")
+	}
+	C.metal_split_q_gate_f32(b.queue, b.splitQGatePipeline,
+		unsafe.Pointer(qGate.Addr()), C.uint64_t(qGate.Offset()),
+		unsafe.Pointer(qOut.Addr()), C.uint64_t(qOut.Offset()),
+		unsafe.Pointer(gateOut.Addr()), C.uint64_t(gateOut.Offset()),
+		C.int(seqLen), C.int(numHeads), C.int(headDim))
+}
+
+// SigmoidMul computes element-wise out[i] = x[i] * sigmoid(gate[i]).
+func (b *Backend) SigmoidMul(x, gate, out tensor.DevicePtr, n int) {
+	b.profiler.RecordDispatch("SigmoidMul")
+	if b.sigmoidMulPipeline == nil {
+		panic("SigmoidMul called but pipeline unavailable")
+	}
+	C.metal_sigmoid_mul_f32(b.queue, b.sigmoidMulPipeline,
+		unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()),
+		unsafe.Pointer(gate.Addr()), C.uint64_t(gate.Offset()),
+		unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
+		C.int(n))
+}
+
+// CausalConv1dSiLU applies causal depthwise 1D convolution + SiLU over [seqLen, channels],
+// updating convState [kernelSize-1, channels] in-place.
+func (b *Backend) CausalConv1dSiLU(x, weight, convState, out tensor.DevicePtr, seqLen, channels, kernelSize int) {
+	b.profiler.RecordDispatch("CausalConv1dSiLU")
+	if b.causalConv1dSiLUPipeline == nil {
+		panic("CausalConv1dSiLU called but pipeline unavailable")
+	}
+	C.metal_causal_conv1d_silu_f32(b.queue, b.causalConv1dSiLUPipeline,
+		unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()),
+		unsafe.Pointer(weight.Addr()), C.uint64_t(weight.Offset()),
+		unsafe.Pointer(convState.Addr()), C.uint64_t(convState.Offset()),
+		unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
+		C.int(seqLen), C.int(channels), C.int(kernelSize))
+}
+
+// GatedDeltaNet executes the recurrent Gated Delta Rule across seqLen tokens,
+// updating ssmState [numVHeads, headVDim, headKDim] in-place.
+func (b *Backend) GatedDeltaNet(qkv, alpha, beta, dtBias, ssmA, ssmState, out tensor.DevicePtr,
+	seqLen, numKHeads, numVHeads, headKDim, headVDim int, eps float32) {
+	b.profiler.RecordDispatch("GatedDeltaNet")
+	if b.gatedDeltaNetPipeline == nil {
+		panic("GatedDeltaNet called but pipeline unavailable")
+	}
+	C.metal_gated_delta_net_f32(b.queue, b.gatedDeltaNetPipeline,
+		unsafe.Pointer(qkv.Addr()), C.uint64_t(qkv.Offset()),
+		unsafe.Pointer(alpha.Addr()), C.uint64_t(alpha.Offset()),
+		unsafe.Pointer(beta.Addr()), C.uint64_t(beta.Offset()),
+		unsafe.Pointer(dtBias.Addr()), C.uint64_t(dtBias.Offset()),
+		unsafe.Pointer(ssmA.Addr()), C.uint64_t(ssmA.Offset()),
+		unsafe.Pointer(ssmState.Addr()), C.uint64_t(ssmState.Offset()),
+		unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
+		C.int(seqLen), C.int(numKHeads), C.int(numVHeads),
+		C.int(headKDim), C.int(headVDim), C.float(eps))
 }
 
 // bytesToFloat32Slice reinterprets bytes as a float32 slice.

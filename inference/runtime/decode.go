@@ -398,7 +398,7 @@ func (m *ModelRuntime) DecodeWithPagedKV(tokens []int, seqID int64, pos int) (te
 	scratchBytes := m.config.ScratchBytes(batchSize)
 	// Add extra space for full KV sequences from cache
 	maxKVLen := pos + batchSize
-	kvHeadDim := m.config.NumKeyValueHeads * (m.config.HiddenSize / m.config.NumAttentionHeads)
+	kvHeadDim := m.config.NumKeyValueHeads * m.config.EffectiveHeadDim()
 	scratchBytes += int64(maxKVLen * kvHeadDim * 4 * 2) // K and V
 	scratchPtr, err := allocPtr(int(scratchBytes))
 	if err != nil {
@@ -570,6 +570,8 @@ func (m *ModelRuntime) DecodeWithGPUKV(tokens []int, pos int) (tensor.Tensor, er
 		if copier, ok := m.backend.(backend.BufferCopier); ok {
 			srcOffset := (batchSize - 1) * hiddenSize * 4
 			copier.CopyBuffer(statePtr, srcOffset, lastStatePtr, 0, hiddenSize*4)
+		} else if statePtr.Location() == tensor.CPU {
+			lastStatePtr = tensor.DevicePtrOffset(statePtr, uintptr((batchSize-1)*hiddenSize*4))
 		} else {
 			return tensor.Tensor{}, fmt.Errorf("backend doesn't support BufferCopier interface")
 		}
@@ -697,6 +699,8 @@ func (m *ModelRuntime) DecodeEarlyExit(tokens []int, pos int, maxLayers int) (te
 		if copier, ok := m.backend.(backend.BufferCopier); ok {
 			srcOffset := (batchSize - 1) * hiddenSize * 4
 			copier.CopyBuffer(statePtr, srcOffset, lastStatePtr, 0, hiddenSize*4)
+		} else if statePtr.Location() == tensor.CPU {
+			lastStatePtr = tensor.DevicePtrOffset(statePtr, uintptr((batchSize-1)*hiddenSize*4))
 		} else {
 			return tensor.Tensor{}, fmt.Errorf("backend doesn't support BufferCopier interface")
 		}

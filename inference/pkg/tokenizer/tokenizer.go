@@ -266,6 +266,14 @@ func (t *Tokenizer) encodeSegment(text string, atWordBoundary bool, isAbsoluteSt
 
 	var tokens []int
 	remaining := text
+	if t.useByteLevel {
+		// ByteLevel BPE (GPT-2 / Phi-2 / Qwen): map raw UTF-8 bytes to GPT-2 unicode
+		// characters (e.g. ' ' -> 'Ġ', '\n' -> 'Ċ', '\t' -> 'ĉ') once up front.
+		remaining = byteLevelEncodeString(text)
+		if id, ok := t.vocab[remaining]; ok {
+			return []int{id}, nil
+		}
+	}
 
 	for len(remaining) > 0 {
 		bestLen := 0
@@ -276,45 +284,20 @@ func (t *Tokenizer) encodeSegment(text string, atWordBoundary bool, isAbsoluteSt
 		hasLeadingSpace := len(remaining) > 0 && remaining[0] == ' '
 
 		startsWithSpecialChar := len(remaining) > 0 && (remaining[0] == '<' || remaining[0] == '[' || remaining[0] == '{')
-		
+
 		if t.useByteLevel {
-			// ByteLevel Logic: Treat space as Ġ
-			// If has leading space, prefix with Ġ
-			if hasLeadingSpace {
-				textAfterSpace := remaining[1:]
-				prefixed := spaceChar + textAfterSpace
-				
-				// Try finding longest match with Ġ prefix
-				foundPrefixed := false
-				for l := min(len(prefixed), 40); l > spLen; l-- {
-					candidate := prefixed[:l]
-					if id, ok := t.vocab[candidate]; ok {
-						actualLen := 1 + (l - spLen)
-						if actualLen > bestLen {
-							bestLen = actualLen
-							bestID = id
-							foundPrefixed = true
-						}
-						break
-					}
+			// Match longest rune-boundary prefix in vocab (up to 64 bytes)
+			maxBytes := min(len(remaining), 64)
+			for l := maxBytes; l > 0; l-- {
+				// Only split on UTF-8 rune boundaries
+				if l < len(remaining) && (remaining[l]&0xC0) == 0x80 {
+					continue
 				}
-				
-				// If no match with suffix, try just Ġ
-				if !foundPrefixed && bestID < 0 {
-					if id, ok := t.vocab[spaceChar]; ok {
-						bestLen = 1 // consume space
-						bestID = id
-					}
-				}
-			} else {
-				// No leading space, standard match
-				for l := min(len(remaining), 40); l > 0; l-- {
-					candidate := remaining[:l]
-					if id, ok := t.vocab[candidate]; ok {
-						bestLen = l
-						bestID = id
-						break
-					}
+				candidate := remaining[:l]
+				if id, ok := t.vocab[candidate]; ok {
+					bestLen = l
+					bestID = id
+					break
 				}
 			}
 		} else {
@@ -426,7 +409,59 @@ func min(a, b int) int {
 	return b
 }
 
-var byteTokenRegex = regexp.MustCompile(`<0x([0-9A-Fa-f]{2})>`) 
+var (
+	gpt2ByteToRune [256]rune
+	gpt2RuneToByte map[rune]byte
+)
+
+func init() {
+	gpt2RuneToByte = make(map[rune]byte, 256)
+	var direct [256]bool
+	for b := 33; b <= 126; b++ {
+		direct[b] = true
+	}
+	for b := 161; b <= 172; b++ {
+		direct[b] = true
+	}
+	for b := 174; b <= 255; b++ {
+		direct[b] = true
+	}
+	n := 0
+	for b := 0; b < 256; b++ {
+		var r rune
+		if direct[b] {
+			r = rune(b)
+		} else {
+			r = rune(256 + n)
+			n++
+		}
+		gpt2ByteToRune[b] = r
+		gpt2RuneToByte[r] = byte(b)
+	}
+}
+
+func byteLevelEncodeString(s string) string {
+	var sb strings.Builder
+	sb.Grow(len(s) * 2)
+	for i := 0; i < len(s); i++ {
+		sb.WriteRune(gpt2ByteToRune[s[i]])
+	}
+	return sb.String()
+}
+
+func byteLevelDecodeString(s string) string {
+	out := make([]byte, 0, len(s))
+	for _, r := range s {
+		if b, ok := gpt2RuneToByte[r]; ok {
+			out = append(out, b)
+		} else {
+			out = append(out, string(r)...)
+		}
+	}
+	return string(out)
+}
+
+var byteTokenRegex = regexp.MustCompile(`<0x([0-9A-Fa-f]{2})>`)
 
 func (t *Tokenizer) Decode(ids []int) (string, error) {
 	var out strings.Builder
@@ -437,8 +472,7 @@ func (t *Tokenizer) Decode(ids []int) (string, error) {
 	}
 	s := out.String()
 	if t.useByteLevel {
-		// Replace Ġ with space for ByteLevel
-		s = strings.ReplaceAll(s, "Ġ", " ")
+		return byteLevelDecodeString(s), nil
 	}
 	return decodeSpecialChars(s), nil
 }

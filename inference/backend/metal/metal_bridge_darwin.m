@@ -1331,11 +1331,30 @@ kernel void matmul_q4_0_simdgroup_f32(
     int out_m = tile_m;
     int out_n = tile_n + sg_col;
 
+    // Reuse shared_B (4096 bytes) as per-SG staging buffer for partial boundary tiles
+    // so simdgroup_store never writes past M rows or N cols.
+    // 4 simdgroups × 64 floats × 4 bytes = 1024 bytes <= 4096 bytes.
+    threadgroup float* sg_tile = ((threadgroup float*)shared_B) + simd_group * 64;
+
     for (int i = 0; i < 8; i++) {
         int m_off = (i / 2) * 8;
         int n_off = (i % 2) * 8;
-        if (out_m + m_off < M && out_n + n_off < N)
-            simdgroup_store(mc[i], C + (out_m + m_off) * N + (out_n + n_off), N);
+        int gm0 = out_m + m_off;
+        int gn0 = out_n + n_off;
+        if (gm0 + 8 <= M && gn0 + 8 <= N) {
+            simdgroup_store(mc[i], C + gm0 * N + gn0, N);
+        } else if (gm0 < M && gn0 < N) {
+            simdgroup_store(mc[i], sg_tile, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (int e = (int)simd_lane; e < 64; e += 32) {
+                int r = e / 8;
+                int c = e % 8;
+                if (gm0 + r < M && gn0 + c < N) {
+                    C[(gm0 + r) * N + (gn0 + c)] = sg_tile[e];
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 }
 
@@ -9920,16 +9939,15 @@ kernel void sdpa_prefill_f32(
             warpScratch[simd_group] = tileMax;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < 2) {
-            tileMax = max(warpScratch[0], warpScratch[1]);
-            warpScratch[0] = tileMax;
+        if (tid == 0) {
+            warpScratch[0] = max(warpScratch[0], warpScratch[1]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         tileMax = warpScratch[0];
 
         // Phase 3: Online softmax update
         float newMax = max(runningMax, tileMax);
-        float rescale = exp(runningMax - newMax);
+        float rescale = (tileStart > 0) ? exp(runningMax - newMax) : 0.0f;
 
         // Rescale existing accumulator
         for (int i = 0; i < 4; i++) {
@@ -9945,18 +9963,17 @@ kernel void sdpa_prefill_f32(
             tileSum += expScore;
         }
 
-        // Reduce tile sum
+        // Reduce tile sum (use warpScratch[2..3] to avoid aliasing warpScratch[0] across simdgroups)
         tileSum = simd_sum(tileSum);
         if (simd_lane == 0) {
-            warpScratch[simd_group] = tileSum;
+            warpScratch[2 + simd_group] = tileSum;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < 2) {
-            tileSum = warpScratch[0] + warpScratch[1];
-            warpScratch[0] = tileSum;
+        if (tid == 0) {
+            warpScratch[2] = warpScratch[2] + warpScratch[3];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        tileSum = warpScratch[0];
+        tileSum = warpScratch[2];
 
         runningSum += tileSum;
         runningMax = newMax;
@@ -10059,16 +10076,15 @@ kernel void sdpa_softcap_prefill_f32(
             warpScratch[simd_group] = tileMax;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < 2) {
-            tileMax = max(warpScratch[0], warpScratch[1]);
-            warpScratch[0] = tileMax;
+        if (tid == 0) {
+            warpScratch[0] = max(warpScratch[0], warpScratch[1]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         tileMax = warpScratch[0];
 
         // Online softmax update
         float newMax = max(runningMax, tileMax);
-        float rescale = exp(runningMax - newMax);
+        float rescale = (tileStart > 0) ? exp(runningMax - newMax) : 0.0f;
 
         for (int i = 0; i < 4; i++) {
             acc[i] *= rescale;
@@ -10084,15 +10100,14 @@ kernel void sdpa_softcap_prefill_f32(
 
         tileSum = simd_sum(tileSum);
         if (simd_lane == 0) {
-            warpScratch[simd_group] = tileSum;
+            warpScratch[2 + simd_group] = tileSum;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < 2) {
-            tileSum = warpScratch[0] + warpScratch[1];
-            warpScratch[0] = tileSum;
+        if (tid == 0) {
+            warpScratch[2] = warpScratch[2] + warpScratch[3];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        tileSum = warpScratch[0];
+        tileSum = warpScratch[2];
 
         runningSum += tileSum;
         runningMax = newMax;
@@ -10777,6 +10792,196 @@ kernel void argmax_f32(
     // Thread 0 writes result
     if (tid == 0) {
         result[0] = shared_idxs[0];
+    }
+}
+
+// =============================================================================
+// Hybrid Attention & Gated DeltaNet Kernels (Qwen 3.5 / Qwen 4)
+// =============================================================================
+
+// Split interleaved fused Q+Gate [seqLen, numHeads, 2, headDim] into
+// separate Q [seqLen, numHeads, headDim] and Gate [seqLen, numHeads, headDim].
+kernel void split_q_gate_f32(
+    device const float* qGate [[buffer(0)]],
+    device float* qOut [[buffer(1)]],
+    device float* gateOut [[buffer(2)]],
+    constant int& totalElems [[buffer(3)]],
+    constant int& headDim [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    int idx = (int)gid;
+    if (idx >= totalElems) return;
+    int vecIdx = idx / headDim;
+    int d = idx % headDim;
+    int srcBase = vecIdx * 2 * headDim;
+    qOut[idx] = qGate[srcBase + d];
+    gateOut[idx] = qGate[srcBase + headDim + d];
+}
+
+// Element-wise out[i] = x[i] * sigmoid(gate[i]). Safe in-place (out == x).
+kernel void sigmoid_mul_f32(
+    device const float* x [[buffer(0)]],
+    device const float* gate [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant int& n [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    int idx = (int)gid;
+    if (idx >= n) return;
+    float g = clamp(gate[idx], -80.0f, 80.0f);
+    float sig = 1.0f / (1.0f + exp(-g));
+    out[idx] = x[idx] * sig;
+}
+
+// Causal depthwise Conv1d + SiLU over [seqLen, channels], updating
+// convState [kernelSize-1, channels] in-place. 1 thread per channel.
+kernel void causal_conv1d_silu_f32(
+    device const float* x [[buffer(0)]],
+    device const float* weight [[buffer(1)]],    // [channels, kernelSize]
+    device float* convState [[buffer(2)]],       // [kernelSize-1, channels]
+    device float* out [[buffer(3)]],             // [seqLen, channels]
+    constant int& seqLen [[buffer(4)]],
+    constant int& channels [[buffer(5)]],
+    constant int& kernelSize [[buffer(6)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    int c = (int)gid;
+    if (c >= channels) return;
+
+    int histLen = kernelSize - 1;
+    float hist[8];
+    for (int k = 0; k < histLen; k++) {
+        hist[k] = convState[k * channels + c];
+    }
+
+    int wBase = c * kernelSize;
+    float w[9];
+    for (int k = 0; k < kernelSize; k++) {
+        w[k] = weight[wBase + k];
+    }
+
+    for (int t = 0; t < seqLen; t++) {
+        float xVal = x[t * channels + c];
+        float acc = w[histLen] * xVal;
+        for (int k = 0; k < histLen; k++) {
+            acc += w[k] * hist[k];
+        }
+        float clamped = clamp(acc, -80.0f, 80.0f);
+        float sig = 1.0f / (1.0f + exp(-clamped));
+        out[t * channels + c] = acc * sig;
+
+        for (int k = 0; k < histLen - 1; k++) {
+            hist[k] = hist[k + 1];
+        }
+        if (histLen > 0) {
+            hist[histLen - 1] = xVal;
+        }
+    }
+
+    for (int k = 0; k < histLen; k++) {
+        convState[k * channels + c] = hist[k];
+    }
+}
+
+// Recurrent Gated DeltaNet across seqLen tokens.
+// 4 simdgroups (128 threads) per threadgroup; each simdgroup owns one (vh, vd)
+// row of ssmState [numVHeads, headVDim, headKDim] in registers across all t.
+constant int GDN_SG_PER_TG = 4;
+
+kernel void gated_delta_net_f32(
+    device const float* qkv [[buffer(0)]],       // [seqLen, 2*keyDim + valueDim]
+    device const float* alpha [[buffer(1)]],     // [seqLen, numVHeads]
+    device const float* beta [[buffer(2)]],      // [seqLen, numVHeads]
+    device const float* dtBias [[buffer(3)]],    // [numVHeads]
+    device const float* ssmA [[buffer(4)]],      // [numVHeads]
+    device float* ssmState [[buffer(5)]],        // [numVHeads, headVDim, headKDim]
+    device float* out [[buffer(6)]],             // [seqLen, numVHeads, headVDim]
+    constant int& seqLen [[buffer(7)]],
+    constant int& numKHeads [[buffer(8)]],
+    constant int& numVHeads [[buffer(9)]],
+    constant int& headKDim [[buffer(10)]],
+    constant int& headVDim [[buffer(11)]],
+    constant float& eps [[buffer(12)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]
+) {
+    int vd = (int)gid.x * GDN_SG_PER_TG + (int)simd_group;
+    int vh = (int)gid.y;
+    if (vh >= numVHeads || vd >= headVDim) return;
+
+    int vPerK = numVHeads / numKHeads;
+    int kh = vh / vPerK;
+    int keyDim = numKHeads * headKDim;
+    int valueDim = numVHeads * headVDim;
+    int qkvDim = 2 * keyDim + valueDim;
+    int dimsPerThread = (headKDim + 31) / 32;
+    float qScale = rsqrt(float(headKDim));
+    float aMul = ssmA[vh];
+    float bias = dtBias[vh];
+
+    int stateRowBase = (vh * headVDim + vd) * headKDim;
+    float s_reg[8];
+    for (int i = 0; i < dimsPerThread; i++) {
+        int kd = (int)simd_lane + i * 32;
+        s_reg[i] = (kd < headKDim) ? ssmState[stateRowBase + kd] : 0.0f;
+    }
+
+    for (int t = 0; t < seqLen; t++) {
+        float aIn = alpha[t * numVHeads + vh] + bias;
+        float sp = (aIn > 20.0f) ? aIn : log(1.0f + exp(clamp(aIn, -80.0f, 20.0f)));
+        float decay = exp(clamp(aMul * sp, -80.0f, 80.0f));
+        float bIn = clamp(beta[t * numVHeads + vh], -80.0f, 80.0f);
+        float bVal = 1.0f / (1.0f + exp(-bIn));
+
+        int tBase = t * qkvDim;
+        int qBase = tBase + kh * headKDim;
+        int kBase = tBase + keyDim + kh * headKDim;
+        float vVal = qkv[tBase + 2 * keyDim + vh * headVDim + vd];
+
+        float q_reg[8];
+        float k_reg[8];
+        float qSq = 0.0f;
+        float kSq = 0.0f;
+        for (int i = 0; i < dimsPerThread; i++) {
+            int kd = (int)simd_lane + i * 32;
+            float qv = (kd < headKDim) ? qkv[qBase + kd] : 0.0f;
+            float kv = (kd < headKDim) ? qkv[kBase + kd] : 0.0f;
+            q_reg[i] = qv;
+            k_reg[i] = kv;
+            qSq += qv * qv;
+            kSq += kv * kv;
+        }
+        float qInv = rsqrt(simd_sum(qSq) + eps) * qScale;
+        float kInv = rsqrt(simd_sum(kSq) + eps);
+
+        float kvPartial = 0.0f;
+        for (int i = 0; i < dimsPerThread; i++) {
+            q_reg[i] *= qInv;
+            k_reg[i] *= kInv;
+            s_reg[i] *= decay;
+            kvPartial += s_reg[i] * k_reg[i];
+        }
+        float kvMem = simd_sum(kvPartial);
+
+        float delta = (vVal - kvMem) * bVal;
+        float yPartial = 0.0f;
+        for (int i = 0; i < dimsPerThread; i++) {
+            s_reg[i] += k_reg[i] * delta;
+            yPartial += s_reg[i] * q_reg[i];
+        }
+        float yVal = simd_sum(yPartial);
+
+        if (simd_lane == 0) {
+            out[t * valueDim + vh * headVDim + vd] = yVal;
+        }
+    }
+
+    for (int i = 0; i < dimsPerThread; i++) {
+        int kd = (int)simd_lane + i * 32;
+        if (kd < headKDim) {
+            ssmState[stateRowBase + kd] = s_reg[i];
+        }
     }
 }
 )";
@@ -14562,6 +14767,131 @@ void metal_matvec_q4k_nr4_add_f32(void* queuePtr, void* pipelinePtr, void* A, ui
     MTLSize threadgroups = MTLSizeMake(numThreadgroups, 1, 1);
     MTLSize threadsPerGroup = MTLSizeMake(256, 1, 1);
 
+    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
+    finish_encode(encoder, cmdBuffer, shouldCommit);
+}
+
+// =============================================================================
+// Hybrid Attention & Gated DeltaNet Dispatch Wrappers (Qwen 3.5 / Qwen 4)
+// =============================================================================
+
+void metal_split_q_gate_f32(void* queuePtr, void* pipelinePtr,
+                            void* qGate, uint64_t qGateOff,
+                            void* qOut, uint64_t qOutOff,
+                            void* gateOut, uint64_t gateOutOff,
+                            int seqLen, int numHeads, int headDim) {
+    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    id<MTLCommandBuffer> cmdBuffer;
+    bool shouldCommit;
+    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
+
+    int totalElems = seqLen * numHeads * headDim;
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)qGate offset:qGateOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)qOut offset:qOutOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)gateOut offset:gateOutOff atIndex:2];
+    [encoder setBytes:&totalElems length:sizeof(totalElems) atIndex:3];
+    [encoder setBytes:&headDim length:sizeof(headDim) atIndex:4];
+
+    int tgSize = 256;
+    MTLSize threadgroups = MTLSizeMake((totalElems + tgSize - 1) / tgSize, 1, 1);
+    MTLSize threadsPerGroup = MTLSizeMake(tgSize, 1, 1);
+    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
+    finish_encode(encoder, cmdBuffer, shouldCommit);
+}
+
+void metal_sigmoid_mul_f32(void* queuePtr, void* pipelinePtr,
+                           void* x, uint64_t xOff,
+                           void* gate, uint64_t gateOff,
+                           void* out, uint64_t outOff,
+                           int n) {
+    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    id<MTLCommandBuffer> cmdBuffer;
+    bool shouldCommit;
+    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
+
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)gate offset:gateOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:2];
+    [encoder setBytes:&n length:sizeof(n) atIndex:3];
+
+    int tgSize = 256;
+    MTLSize threadgroups = MTLSizeMake((n + tgSize - 1) / tgSize, 1, 1);
+    MTLSize threadsPerGroup = MTLSizeMake(tgSize, 1, 1);
+    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
+    finish_encode(encoder, cmdBuffer, shouldCommit);
+}
+
+void metal_causal_conv1d_silu_f32(void* queuePtr, void* pipelinePtr,
+                                  void* x, uint64_t xOff,
+                                  void* weight, uint64_t weightOff,
+                                  void* convState, uint64_t convStateOff,
+                                  void* out, uint64_t outOff,
+                                  int seqLen, int channels, int kernelSize) {
+    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    id<MTLCommandBuffer> cmdBuffer;
+    bool shouldCommit;
+    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
+
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)weight offset:weightOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)convState offset:convStateOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:3];
+    [encoder setBytes:&seqLen length:sizeof(seqLen) atIndex:4];
+    [encoder setBytes:&channels length:sizeof(channels) atIndex:5];
+    [encoder setBytes:&kernelSize length:sizeof(kernelSize) atIndex:6];
+
+    int tgSize = 256;
+    MTLSize threadgroups = MTLSizeMake((channels + tgSize - 1) / tgSize, 1, 1);
+    MTLSize threadsPerGroup = MTLSizeMake(tgSize, 1, 1);
+    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
+    finish_encode(encoder, cmdBuffer, shouldCommit);
+}
+
+void metal_gated_delta_net_f32(void* queuePtr, void* pipelinePtr,
+                               void* qkv, uint64_t qkvOff,
+                               void* alpha, uint64_t alphaOff,
+                               void* beta, uint64_t betaOff,
+                               void* dtBias, uint64_t dtBiasOff,
+                               void* ssmA, uint64_t ssmAOff,
+                               void* ssmState, uint64_t ssmStateOff,
+                               void* out, uint64_t outOff,
+                               int seqLen, int numKHeads, int numVHeads,
+                               int headKDim, int headVDim, float eps) {
+    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    id<MTLCommandBuffer> cmdBuffer;
+    bool shouldCommit;
+    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
+
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)qkv offset:qkvOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)alpha offset:alphaOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)beta offset:betaOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)dtBias offset:dtBiasOff atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)ssmA offset:ssmAOff atIndex:4];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)ssmState offset:ssmStateOff atIndex:5];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:6];
+    [encoder setBytes:&seqLen length:sizeof(seqLen) atIndex:7];
+    [encoder setBytes:&numKHeads length:sizeof(numKHeads) atIndex:8];
+    [encoder setBytes:&numVHeads length:sizeof(numVHeads) atIndex:9];
+    [encoder setBytes:&headKDim length:sizeof(headKDim) atIndex:10];
+    [encoder setBytes:&headVDim length:sizeof(headVDim) atIndex:11];
+    [encoder setBytes:&eps length:sizeof(eps) atIndex:12];
+
+    int sgPerTG = 4; // GDN_SG_PER_TG
+    int numVBlocks = (headVDim + sgPerTG - 1) / sgPerTG;
+    MTLSize threadgroups = MTLSizeMake(numVBlocks, numVHeads, 1);
+    MTLSize threadsPerGroup = MTLSizeMake(sgPerTG * 32, 1, 1);
     [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }

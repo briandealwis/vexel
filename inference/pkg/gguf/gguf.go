@@ -113,6 +113,8 @@ func (t TensorType) BytesPerBlock() int {
 		return 2
 	case TensorTypeQ4_0:
 		return 2 + 16 // scale (f16) + 32 * 4 bits
+	case TensorTypeQ4_1:
+		return 2 + 2 + 16 // scale (f16) + min (f16) + 32 * 4 bits
 	case TensorTypeQ5_0:
 		return 22 // scale (f16) + qh(4) + 32 * 4 bits
 	case TensorTypeQ5_1:
@@ -220,18 +222,27 @@ type File struct {
 	DataOffset int64 // Offset to tensor data section
 
 	// Cached model config values
-	Architecture    string
-	NumLayers       int
-	HiddenSize      int
-	NumHeads        int
-	NumKVHeads      int
-	VocabSize       int
-	IntermediateSize int
-	ContextLength   int
-	RoPETheta       float32
-	RoPEDimCount    int // Dimensions for RoPE (0 = full headDim). For partial RoPE like Phi-2.
-	SlidingWindow   int // Sliding window size
-	file *os.File // Underlying file for mmap access
+	Architecture          string
+	NumLayers             int
+	HiddenSize            int
+	NumHeads              int
+	NumKVHeads            int
+	KeyLength             int     // Explicit key head dim (0 = HiddenSize / NumHeads)
+	ValueLength           int     // Explicit value head dim (0 = HiddenSize / NumHeads)
+	VocabSize             int
+	IntermediateSize      int
+	ContextLength         int
+	RoPETheta             float32
+	RoPEDimCount          int     // Dimensions for RoPE (0 = full headDim). For partial RoPE like Phi-2/Qwen3.5.
+	RMSNormEPS            float32 // LayerNorm/RMSNorm epsilon (0 = use architecture default)
+	SlidingWindow         int     // Sliding window size
+	FullAttentionInterval int     // Hybrid models (Qwen3.5): interval of full-attention layers (0 = all full attention)
+	SSMConvKernel         int     // Linear attention / SSM conv1d kernel size
+	SSMStateSize          int     // Linear attention / SSM state size (head_k_dim)
+	SSMGroupCount         int     // Linear attention / SSM key head group count (num_k_heads)
+	SSMTimeStepRank       int     // Linear attention / SSM value head count (num_v_heads)
+	SSMInnerSize          int     // Linear attention / SSM value inner dim (num_v_heads * head_v_dim)
+	file                  *os.File // Underlying file for mmap access
 }
 
 // Open opens and parses a GGUF file.
@@ -518,6 +529,17 @@ func (f *File) extractModelConfig() {
 	} else {
 		f.NumKVHeads = f.NumHeads // Default to MHA
 	}
+	if v, ok := f.Metadata[prefix+"attention.key_length"]; ok {
+		f.KeyLength = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"attention.value_length"]; ok {
+		f.ValueLength = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"attention.layer_norm_rms_epsilon"]; ok {
+		f.RMSNormEPS = v.AsFloat32()
+	} else if v, ok := f.Metadata[prefix+"attention.layer_norm_epsilon"]; ok {
+		f.RMSNormEPS = v.AsFloat32()
+	}
 	if v, ok := f.Metadata[prefix+"feed_forward_length"]; ok {
 		f.IntermediateSize = int(v.AsUint32())
 	}
@@ -529,13 +551,31 @@ func (f *File) extractModelConfig() {
 	} else {
 		f.RoPETheta = 10000.0 // Default
 	}
-	// RoPE dimension count (for partial rotary like Phi-2)
+	// RoPE dimension count (for partial rotary like Phi-2/Qwen3.5)
 	// 0 means full head dimension (default for LLaMA-style)
 	if v, ok := f.Metadata[prefix+"rope.dimension_count"]; ok {
 		f.RoPEDimCount = int(v.AsUint32())
 	}
 	if v, ok := f.Metadata[prefix+"attention.sliding_window"]; ok {
 		f.SlidingWindow = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"full_attention_interval"]; ok {
+		f.FullAttentionInterval = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"ssm.conv_kernel"]; ok {
+		f.SSMConvKernel = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"ssm.state_size"]; ok {
+		f.SSMStateSize = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"ssm.group_count"]; ok {
+		f.SSMGroupCount = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"ssm.time_step_rank"]; ok {
+		f.SSMTimeStepRank = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"ssm.inner_size"]; ok {
+		f.SSMInnerSize = int(v.AsUint32())
 	}
 
 	// Vocab size from tokenizer
@@ -600,33 +640,51 @@ func (f *File) PrintSummary() {
 // ModelConfigValues returns the extracted model configuration values.
 // This can be used to initialize a runtime.ModelConfig.
 type ModelConfigValues struct {
-	Architecture     string
-	NumLayers        int
-	HiddenSize       int
-	IntermediateSize int
-	NumHeads         int
-	NumKVHeads       int
-	VocabSize        int
-	ContextLength    int
-	RoPETheta        float32
-	RoPEDimCount     int // Dimensions for RoPE (0 = full headDim)
-	SlidingWindow    int // Sliding window size
+	Architecture          string
+	NumLayers             int
+	HiddenSize            int
+	IntermediateSize      int
+	NumHeads              int
+	NumKVHeads            int
+	KeyLength             int     // Explicit key head dim (0 = HiddenSize / NumHeads)
+	ValueLength           int     // Explicit value head dim (0 = HiddenSize / NumHeads)
+	VocabSize             int
+	ContextLength         int
+	RoPETheta             float32
+	RoPEDimCount          int     // Dimensions for RoPE (0 = full headDim)
+	RMSNormEPS            float32 // Norm epsilon (0 = use default)
+	SlidingWindow         int     // Sliding window size
+	FullAttentionInterval int     // Hybrid models: interval of full-attention layers
+	SSMConvKernel         int     // Linear attention / SSM conv1d kernel size
+	SSMStateSize          int     // Linear attention / SSM state size (head_k_dim)
+	SSMGroupCount         int     // Linear attention / SSM key head count
+	SSMTimeStepRank       int     // Linear attention / SSM value head count
+	SSMInnerSize          int     // Linear attention / SSM inner dim (num_v_heads * head_v_dim)
 }
 
 // GetModelConfig returns the extracted model configuration.
 func (f *File) GetModelConfig() ModelConfigValues {
 	return ModelConfigValues{
-		Architecture:     f.Architecture,
-		NumLayers:        f.NumLayers,
-		HiddenSize:       f.HiddenSize,
-		IntermediateSize: f.IntermediateSize,
-		NumHeads:         f.NumHeads,
-		NumKVHeads:       f.NumKVHeads,
-		VocabSize:        f.VocabSize,
-		ContextLength:    f.ContextLength,
-		RoPETheta:        f.RoPETheta,
-		RoPEDimCount:     f.RoPEDimCount,
-		SlidingWindow:    f.SlidingWindow,
+		Architecture:          f.Architecture,
+		NumLayers:             f.NumLayers,
+		HiddenSize:            f.HiddenSize,
+		IntermediateSize:      f.IntermediateSize,
+		NumHeads:              f.NumHeads,
+		NumKVHeads:            f.NumKVHeads,
+		KeyLength:             f.KeyLength,
+		ValueLength:           f.ValueLength,
+		VocabSize:             f.VocabSize,
+		ContextLength:         f.ContextLength,
+		RoPETheta:             f.RoPETheta,
+		RoPEDimCount:          f.RoPEDimCount,
+		RMSNormEPS:            f.RMSNormEPS,
+		SlidingWindow:         f.SlidingWindow,
+		FullAttentionInterval: f.FullAttentionInterval,
+		SSMConvKernel:         f.SSMConvKernel,
+		SSMStateSize:          f.SSMStateSize,
+		SSMGroupCount:         f.SSMGroupCount,
+		SSMTimeStepRank:       f.SSMTimeStepRank,
+		SSMInnerSize:          f.SSMInnerSize,
 	}
 }
 

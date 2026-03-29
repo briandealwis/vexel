@@ -55,6 +55,50 @@ func DequantizeQ4_0(data []byte, numElements int) []float32 {
 	return result
 }
 
+// DequantizeQ4_1 converts Q4_1 quantized data to float32.
+// Q4_1 format: 32 4-bit unsigned weights per block with f16 scale (d) and f16 min (m).
+// Block layout: [d:f16][m:f16][16 bytes of packed 4-bit weights]
+// Total: 20 bytes per 32 elements.
+// Value: float32(q) * d + m
+// Low nibbles go to positions 0..15, high nibbles go to positions 16..31.
+func DequantizeQ4_1(data []byte, numElements int) []float32 {
+	const blockSize = 32
+	const bytesPerBlock = 20 // 2 (d) + 2 (m) + 16 (32 nibbles)
+
+	numBlocks := (numElements + blockSize - 1) / blockSize
+	result := make([]float32, numElements)
+
+	for b := 0; b < numBlocks; b++ {
+		blockOffset := b * bytesPerBlock
+		if blockOffset+bytesPerBlock > len(data) {
+			break
+		}
+
+		dU16 := binary.LittleEndian.Uint16(data[blockOffset:])
+		mU16 := binary.LittleEndian.Uint16(data[blockOffset+2:])
+		d := float16ToFloat32(dU16)
+		m := float16ToFloat32(mU16)
+
+		for i := 0; i < 16; i++ {
+			byteVal := data[blockOffset+4+i]
+
+			idx := b*blockSize + i
+			if idx < numElements {
+				q := int(byteVal & 0x0F)
+				result[idx] = float32(q)*d + m
+			}
+
+			idx = b*blockSize + i + 16
+			if idx < numElements {
+				q := int((byteVal >> 4) & 0x0F)
+				result[idx] = float32(q)*d + m
+			}
+		}
+	}
+
+	return result
+}
+
 // DequantizeQ8_0 converts Q8_0 quantized data to float32.
 // Q8_0 format: 32 8-bit weights per block with one f16 scale.
 // Block layout: [scale:f16][32 int8 weights]
@@ -519,6 +563,8 @@ func Dequantize(data []byte, tensorType TensorType, numElements int) []float32 {
 		return DequantizeBF16(data, numElements)
 	case TensorTypeQ4_0:
 		return DequantizeQ4_0(data, numElements)
+	case TensorTypeQ4_1:
+		return DequantizeQ4_1(data, numElements)
 	case TensorTypeQ5_0:
 		return DequantizeQ5_0(data, numElements)
 	case TensorTypeQ5_1:

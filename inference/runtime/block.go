@@ -241,8 +241,27 @@ type BlockRuntime struct {
 	// Weights (stored as DevicePtr for GPU execution)
 	AttnNorm     tensor.Tensor
 	Wq, Wk, Wv   tensor.Tensor
-	Wqkv         tensor.Tensor // Combined QKV projection (optional, for Phi-2 optimization)
+	Wqkv         tensor.Tensor // Combined QKV projection (optional, for Phi-2 optimization or DeltaNet)
+	Wgate        tensor.Tensor // SSM gate (Qwen 3.5 DeltaNet)
 	Wo           tensor.Tensor
+
+	// QK-Norm weights (Qwen 3 / 3.5 / 4 full-attention layers)
+	QNorm tensor.Tensor // Per-head RMSNorm on Q [headDim]
+	KNorm tensor.Tensor // Per-head RMSNorm on K [headDim]
+
+	// Gated DeltaNet / SSM config & weights (Qwen 3.5 / Qwen 4 linear-attention layers)
+	IsLinearAttn    bool
+	SSMConvKernel   int
+	SSMStateSize    int
+	SSMGroupCount   int
+	SSMTimeStepRank int
+	SSMInnerSize    int
+	SSMConv1d       tensor.Tensor // [qkvDim, convKernel] F32
+	SSMA            tensor.Tensor // [numVHeads] F32 (-exp(A_log))
+	SSMDtBias       tensor.Tensor // [numVHeads] F32
+	SSMAlpha        tensor.Tensor // [numVHeads, hiddenSize]
+	SSMBeta         tensor.Tensor // [numVHeads, hiddenSize]
+	SSMNorm         tensor.Tensor // [headVDim] F32
 
 	FFNNorm      tensor.Tensor
 	PostAttnNorm tensor.Tensor // Post-attention RMSNorm weight (Gemma 2)
@@ -300,6 +319,9 @@ type BlockRuntime struct {
 	// Cached interface for scratch buffer sub-allocation (Metal GPU)
 	scratchAlloc backend.ScratchAllocator
 
+	// Cached interface for hybrid attention / Gated DeltaNet operations (Qwen 3.5 / Qwen 4)
+	hybridOps backend.HybridAttnOps
+
 	// Pre-allocated FP16 decode buffers (reused across all layers to avoid GPU TLB pressure).
 	// Allocating fresh pool buffers per-layer causes 128 distinct Metal buffer objects per token,
 	// which thrashes the GPU's TLB and adds ~1.7ms of GPU execution overhead.
@@ -329,24 +351,29 @@ func (b *BlockRuntime) SetPlan(plan *ExecutionPlan) {
 
 // NewBlockRuntime creates a new block runtime with config.
 func NewBlockRuntime(b backend.Backend, config ModelConfig) *BlockRuntime {
-	headDim := config.HiddenSize / config.NumAttentionHeads
+	headDim := config.EffectiveHeadDim()
 	br := &BlockRuntime{
-		backend:           b,
-		NumAttentionHeads: config.NumAttentionHeads,
-		NumKeyValueHeads:  config.NumKeyValueHeads,
-		HeadDim:           headDim,
-		HiddenSize:        config.HiddenSize,
-		IntermediateSize:  config.IntermediateSize,
-		RoPETheta:         config.RoPETheta,
-		RoPEDim:           config.RoPEDim,  // 0 = full headDim (LLaMA), otherwise partial (Phi-2)
-		RoPENeox:          config.RoPENeox, // NEOX-style (Phi) vs LLaMA-style RoPE
+		backend:             b,
+		NumAttentionHeads:   config.NumAttentionHeads,
+		NumKeyValueHeads:    config.NumKeyValueHeads,
+		HeadDim:             headDim,
+		HiddenSize:          config.HiddenSize,
+		IntermediateSize:    config.IntermediateSize,
+		RoPETheta:           config.RoPETheta,
+		RoPEDim:             config.RoPEDim,  // 0 = full headDim (LLaMA), otherwise partial (Phi-2/Qwen3.5)
+		RoPENeox:            config.RoPENeox, // NEOX-style (Phi/Qwen3.5) vs LLaMA-style RoPE
 		SlidingWindow:       config.SlidingWindow,
 		AttentionWindowType: config.AttentionWindowType,
-		RMSNormEPS:        config.RMSNormEPS,
-		NormType:          config.NormType,
-		MLPType:           config.MLPType,
-		HasBias:           config.HasBias,
-		ParallelResidual:  config.ParallelResidual,
+		RMSNormEPS:          config.RMSNormEPS,
+		NormType:            config.NormType,
+		MLPType:             config.MLPType,
+		HasBias:             config.HasBias,
+		ParallelResidual:    config.ParallelResidual,
+		SSMConvKernel:       config.SSMConvKernel,
+		SSMStateSize:        config.SSMStateSize,
+		SSMGroupCount:       config.SSMGroupCount,
+		SSMTimeStepRank:     config.SSMTimeStepRank,
+		SSMInnerSize:        config.SSMInnerSize,
 	}
 
 	// Cache quantized matmul interface check
@@ -375,6 +402,7 @@ func NewBlockRuntime(b backend.Backend, config ModelConfig) *BlockRuntime {
 	br.softCapOps, _ = b.(backend.SoftCapAttentionOps)
 	br.scaledRoPEOps, _ = b.(backend.ScaledRoPEOps)
 	br.scratchAlloc, _ = b.(backend.ScratchAllocator)
+	br.hybridOps, _ = b.(backend.HybridAttnOps)
 
 	// Gemma 2 attention config
 	br.AttentionLogitSoftCap = config.AttentionLogitSoftCap
@@ -1086,6 +1114,7 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 	// falling back to pool Alloc. Scratch-allocated DevicePtrs have non-zero offsets which
 	// are transparently handled by auto-detecting offset-aware kernel dispatch.
 	var normOutPtr, qPtr, kPtr, vPtr, attnOutPtr, gatePtr, upPtr, fusedMLPTempPtr tensor.DevicePtr
+	var cpuScratchOffset uintptr
 
 	if scratchPtr.Location() == tensor.CPU {
 		offset := uintptr(0)
@@ -1104,9 +1133,13 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 		upPtr = tensor.DevicePtrOffset(scratchPtr, offset)
 		offset += uintptr(upBytes)
 		fusedMLPTempPtr = tensor.DevicePtrOffset(scratchPtr, offset)
-		_ = fusedMLPTempBytes
-	} else if b.scratchAlloc != nil {
-		// Reset scratch allocator for this layer (reuses the same pre-allocated buffer).
+		offset += uintptr(fusedMLPTempBytes)
+		cpuScratchOffset = offset
+	} else if b.scratchAlloc != nil && seqLen == 1 {
+		// Reset scratch allocator for this layer (reuses the same pre-allocated decode buffer).
+		// Insert a barrier first so the previous layer's residual Add finishes reading scratch
+		// before this layer overwrites offset 0 within the same command buffer batch.
+		barrier()
 		b.scratchAlloc.ScratchReset()
 		normOutPtr = b.scratchAlloc.ScratchAlloc(normOutBytes)
 		qPtr = b.scratchAlloc.ScratchAlloc(qBytes)
@@ -1117,7 +1150,7 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 		upPtr = b.scratchAlloc.ScratchAlloc(upBytes)
 		fusedMLPTempPtr = b.scratchAlloc.ScratchAlloc(fusedMLPTempBytes)
 	} else {
-		// Fallback: individual pool allocations (no scratch allocator available).
+		// Prefill (seqLen > 1) or no scratch allocator: individual pool allocations.
 		normOutPtr = b.backend.Alloc(normOutBytes)
 		qPtr = b.backend.Alloc(qBytes)
 		kPtr = b.backend.Alloc(kvBytes)
@@ -1127,6 +1160,108 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 		upPtr = b.backend.Alloc(upBytes)
 		fusedMLPTempPtr = b.backend.Alloc(fusedMLPTempBytes)
 	}
+
+	// Helper to allocate additional layer-specific temporary buffers (e.g. Gated DeltaNet / gated Q).
+	allocExtra := func(bytes int) tensor.DevicePtr {
+		if scratchPtr.Location() == tensor.CPU {
+			ptr := tensor.DevicePtrOffset(scratchPtr, cpuScratchOffset)
+			cpuScratchOffset += uintptr(bytes)
+			return ptr
+		}
+		if b.scratchAlloc != nil && seqLen == 1 {
+			return b.scratchAlloc.ScratchAlloc(bytes)
+		}
+		return b.backend.Alloc(bytes)
+	}
+
+	// Output projection target and residual fusion state shared by both linear and full attention.
+	woOutputPtr := normOutPtr
+	if b.ParallelResidual {
+		woOutputPtr = upPtr
+	}
+	didFuseWoAdd := false
+	debugThisLayerPost := debugDecode && (seqLen == 1 || layerIdx <= 1 || layerIdx >= 30)
+
+	if b.IsLinearAttn {
+		// =========================================================================
+		// Gated DeltaNet Linear-Attention Block (Qwen 3.5 / Qwen 4)
+		// =========================================================================
+		if b.hybridOps == nil {
+			return x, fmt.Errorf("layer %d: backend does not implement HybridAttnOps for Gated DeltaNet", layerIdx)
+		}
+		if gpuCache == nil {
+			return x, fmt.Errorf("layer %d: Gated DeltaNet requires GPUKVCache with SSM state", layerIdx)
+		}
+		convState, ssmState := gpuCache.GetSSMState(layerIdx)
+		if ssmState.IsNil() {
+			return x, fmt.Errorf("layer %d: SSM state not initialized in GPUKVCache", layerIdx)
+		}
+
+		numKHeads := b.SSMGroupCount
+		numVHeads := b.SSMTimeStepRank
+		headKDim := b.SSMStateSize
+		valueDim := b.SSMInnerSize
+		headVDim := valueDim / numVHeads
+		keyDim := numKHeads * headKDim
+		qkvDim := 2*keyDim + valueDim
+		convKernel := b.SSMConvKernel
+
+		qkvRawPtr := allocExtra(seqLen * qkvDim * 4)
+		qkvConvPtr := allocExtra(seqLen * qkvDim * 4)
+		zPtr := allocExtra(seqLen * valueDim * 4)
+		yPtr := allocExtra(seqLen * valueDim * 4)
+		alphaPtr := allocExtra(seqLen * numVHeads * 4)
+		betaPtr := allocExtra(seqLen * numVHeads * 4)
+
+		// 1. Attention normalization
+		profileOp("AttnNorm", func() {
+			if !b.AttnNorm.DevicePtr().IsNil() {
+				b.applyNorm(xPtr, b.AttnNorm.DevicePtr(), b.AttnNormBias.DevicePtr(), normOutPtr, seqLen, hiddenSize)
+			}
+		})
+		barrier()
+
+		// 2. Linear projections (all read normOutPtr, write disjoint buffers)
+		profileOp("DeltaNetProj", func() {
+			b.matMulTransposed(normOutPtr, b.Wqkv, qkvRawPtr, seqLen, qkvDim, hiddenSize)
+			b.matMulTransposed(normOutPtr, b.Wgate, zPtr, seqLen, valueDim, hiddenSize)
+			b.matMulTransposed(normOutPtr, b.SSMAlpha, alphaPtr, seqLen, numVHeads, hiddenSize)
+			b.matMulTransposed(normOutPtr, b.SSMBeta, betaPtr, seqLen, numVHeads, hiddenSize)
+		})
+		barrier()
+
+		// 3. Causal depthwise Conv1d + SiLU (updates convState in-place)
+		profileOp("CausalConv1dSiLU", func() {
+			b.hybridOps.CausalConv1dSiLU(qkvRawPtr, b.SSMConv1d.DevicePtr(), convState, qkvConvPtr, seqLen, qkvDim, convKernel)
+		})
+		barrier()
+
+		// 4. Recurrent Gated DeltaNet (updates ssmState in-place)
+		profileOp("GatedDeltaNet", func() {
+			b.hybridOps.GatedDeltaNet(qkvConvPtr, alphaPtr, betaPtr, b.SSMDtBias.DevicePtr(), b.SSMA.DevicePtr(), ssmState, yPtr,
+				seqLen, numKHeads, numVHeads, headKDim, headVDim, float32(b.RMSNormEPS))
+		})
+		barrier()
+
+		// 5. Gated RMSNorm: RMSNorm(y, ssm_norm, eps) * SiLU(z)
+		profileOp("SSMNormGated", func() {
+			b.backend.RMSNorm(yPtr, b.SSMNorm.DevicePtr(), yPtr, seqLen*numVHeads, headVDim, float32(b.RMSNormEPS))
+			barrier()
+			b.backend.SiLUMul(zPtr, yPtr, yPtr, seqLen*valueDim)
+		})
+		barrier()
+
+		// 6. Output projection: woOutputPtr = y @ ssm_out^T
+		profileOp("SSMOut", func() {
+			if !b.Wo.DevicePtr().IsNil() {
+				oDim := b.Wo.Shape().Dims()[0]
+				b.matMulTransposed(yPtr, b.Wo, woOutputPtr, seqLen, oDim, valueDim)
+			}
+		})
+
+		// Advance KV cache seqLen if this happens to be the last layer
+		gpuCache.AdvanceSeqLen(layerIdx, seqLen)
+	} else {
 
 	// FP16/Q8_0 KV cache support: use pre-allocated buffers for decode, pool for prefill.
 	// Pre-allocated buffers avoid GPU TLB thrashing from 128 distinct Metal buffer objects
@@ -1160,6 +1295,18 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 		vQ8Ptr = b.backend.Alloc(q8Size)
 	}
 
+	// Detect Qwen 3.5/4 full-attention features: fused Q+Gate projection and per-head QK-Norm
+	hasGatedQ := !b.Wq.DevicePtr().IsNil() && b.Wq.Shape().Dims()[0] == 2*numHeads*headDim
+	hasQKNorm := !b.QNorm.DevicePtr().IsNil() || !b.KNorm.DevicePtr().IsNil()
+	var qGateRawPtr, qGateOnlyPtr tensor.DevicePtr
+	if hasGatedQ {
+		if b.hybridOps == nil {
+			return x, fmt.Errorf("layer %d: backend does not implement HybridAttnOps for gated Q", layerIdx)
+		}
+		qGateRawPtr = allocExtra(qBytes * 2)
+		qGateOnlyPtr = allocExtra(qBytes)
+	}
+
 	// KV cache pointers — declared early so fused QKV+RoPE+Scatter can set them.
 	var fullKPtr, fullVPtr tensor.DevicePtr
 	var fullSeqLen int
@@ -1167,9 +1314,9 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 
 	// 1. RMSNorm + Q/K/V Projections
 	// Try to use fused RMSNorm+MatMul for Decode (seqLen=1) if weights are Q4_0 or Q4_K
-	// Note: Fused kernels assume RMSNorm, so disable for LayerNorm models (Phi, GPT-2)
+	// Note: Fused kernels assume RMSNorm and standard non-gated Q without QK-Norm
 	attnQuantProfile := b.Wq.QuantProfile()
-	canFuseAttn := seqLen == 1 && b.NormType == NormRMSNorm &&
+	canFuseAttn := seqLen == 1 && b.NormType == NormRMSNorm && !hasGatedQ && !hasQKNorm &&
 		attnQuantProfile == b.Wk.QuantProfile() && attnQuantProfile == b.Wv.QuantProfile() &&
 		((attnQuantProfile == tensor.Q4_0 && b.fusedOps != nil) ||
 			attnQuantProfile == tensor.Q4_K)
@@ -1289,6 +1436,9 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 			b.debugBlockTensor(fmt.Sprintf("L%d AttnNorm weights", layerIdx), b.AttnNorm.DevicePtr(), hiddenSize)
 		}
 
+		// Barrier: QKV projections read normOutPtr written by AttnNorm
+		barrier()
+
 		profileOp("Wqkv", func() {
 			if !b.Wqkv.DevicePtr().IsNil() && seqLen > 1 && b.qkvDeinterleaver != nil {
 				// Fused QKV prefill path: single matmul → temp → deinterleave
@@ -1308,7 +1458,11 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 			} else {
 				if !b.Wq.DevicePtr().IsNil() {
 					qDim := b.Wq.Shape().Dims()[0]
-					b.matMulTransposedWithBias(normOutPtr, b.Wq, b.WqBias, qPtr, seqLen, qDim, hiddenSize)
+					if hasGatedQ {
+						b.matMulTransposedWithBias(normOutPtr, b.Wq, b.WqBias, qGateRawPtr, seqLen, qDim, hiddenSize)
+					} else {
+						b.matMulTransposedWithBias(normOutPtr, b.Wq, b.WqBias, qPtr, seqLen, qDim, hiddenSize)
+					}
 				}
 				if !b.Wk.DevicePtr().IsNil() {
 					kDim := b.Wk.Shape().Dims()[0]
@@ -1318,6 +1472,23 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 					vDim := b.Wv.Shape().Dims()[0]
 					b.matMulTransposedWithBias(normOutPtr, b.Wv, b.WvBias, vPtr, seqLen, vDim, hiddenSize)
 				}
+				if hasGatedQ {
+					barrier()
+					b.hybridOps.SplitQGate(qGateRawPtr, qPtr, qGateOnlyPtr, seqLen, numHeads, headDim)
+				}
+			}
+		})
+	}
+
+	// Optional per-head QK-Norm (Qwen 3 / 3.5 / 4) applied to Q and K before RoPE
+	if hasQKNorm {
+		barrier()
+		profileOp("QKNorm", func() {
+			if !b.QNorm.DevicePtr().IsNil() {
+				b.backend.RMSNorm(qPtr, b.QNorm.DevicePtr(), qPtr, seqLen*numHeads, headDim, float32(b.RMSNormEPS))
+			}
+			if !b.KNorm.DevicePtr().IsNil() {
+				b.backend.RMSNorm(kPtr, b.KNorm.DevicePtr(), kPtr, seqLen*numKVHeads, headDim, float32(b.RMSNormEPS))
 			}
 		})
 	}
@@ -1416,13 +1587,16 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 			// This is required because SDPAPrefillF16 needs [seqLen, numKVHeads, headDim] in F16
 			b.fp16Ops.ConvertF32ToF16(kPtr, kF16Ptr, kvSize)
 			b.fp16Ops.ConvertF32ToF16(vPtr, vF16Ptr, kvSize)
-			
+			// Barrier: AppendKV reads kF16Ptr/vF16Ptr written by ConvertF32ToF16
+			barrier()
+
 			// Use F16 scatter (since we now have F16 source)
 			fullKPtr, fullVPtr, fullSeqLen = gpuCache.AppendKV(layerIdx, kF16Ptr, vF16Ptr, tensor.Float16, seqLen)
 		} else if useQ8KVCache {
 			// Quantize FP32 K/V to Q8_0 before storing in cache
 			b.q8Ops.QuantizeF32ToQ8_0(kPtr, kQ8Ptr, kvSize)
 			b.q8Ops.QuantizeF32ToQ8_0(vPtr, vQ8Ptr, kvSize)
+			barrier()
 			// AppendKV uses CopyBufferBatched - no explicit sync needed
 			// Q8 path handles its own types implicitly via buffer size
 			fullKPtr, fullVPtr, fullSeqLen = gpuCache.AppendKV(layerIdx, kQ8Ptr, vQ8Ptr, tensor.Uint8, seqLen)
@@ -1499,18 +1673,24 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 				}
 				// FP16 KV cache but Q is FP32: convert Q to FP16
 				b.fp16Ops.ConvertF32ToF16(qPtr, qF16Ptr, qSize)
+				// Barrier: SDPAF16 reads qF16Ptr (from ConvertF32ToF16) and fullK/fullV (from AppendKV)
+				barrier()
 				b.fp16Ops.SDPAF16(qF16Ptr, fullKPtr, fullVPtr, attnOutF16Ptr, fullSeqLen, numHeads, numKVHeads, headDim, scale, gpuCache.KVHeadStride())
+				// Barrier: ConvertF16ToF32 reads attnOutF16Ptr written by SDPAF16
+				barrier()
 				b.fp16Ops.ConvertF16ToF32(attnOutF16Ptr, attnOutPtr, qSize)
 			} else if useQ8KVCache {
 				if debugDecode && layerIdx == 0 {
 					fmt.Printf("Q8KVCache\n")
 				}
+				barrier()
 				// Q8_0 path: use Q8_0 SDPA with FP32 Q and Q8_0 K/V
 				b.q8Ops.SDPAQ8_0(qPtr, fullKPtr, fullVPtr, attnOutPtr, fullSeqLen, numHeads, numKVHeads, headDim, scale)
 			} else {
 				if debugDecode && layerIdx == 0 {
 					fmt.Printf("FP32 (stride=%d)\n", gpuCache.KVHeadStride())
 				}
+				barrier()
 				// Compute effective KV length (may be reduced by sliding window)
 				effKVLen, kvStartPos := b.effectiveKVLen(layerIdx, fullSeqLen)
 				sdpaKPtr, sdpaVPtr := fullKPtr, fullVPtr
@@ -1550,27 +1730,22 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 	capture("sdpa", "attnOut", attnOutPtr, qSize)
 
 	// Debug: dump attention output after SDPA
-	// Debug all layers for decode (seqLen==1) to find NaN source
-	debugThisLayerPost := debugDecode && (seqLen == 1 || layerIdx <= 1 || layerIdx >= 30)
 	if debugThisLayerPost {
 		b.backend.Sync()
 		b.debugBlockTensor(fmt.Sprintf("L%d AttnOut after SDPA", layerIdx), attnOutPtr, qSize)
 	}
 
-	// 6. Output Projection
-	// For parallel residual (Phi): Wo writes to upPtr (not used in GELU path) to preserve normOutPtr for MLP
-	// For serial residual (LLaMA): Wo writes to normOutPtr, then we add to x
-	woOutputPtr := normOutPtr
-	if b.ParallelResidual {
-		// Can't reuse attnOutPtr since Wo reads from it
-		// Use upPtr instead - it's not used in the GELU MLP path (only SwiGLU uses it)
-		// upPtr capacity is intermediateSize which is larger than hiddenSize
-		woOutputPtr = upPtr
+	// Optional attention output gate (Qwen 3.5 / Qwen 4): attnOut *= sigmoid(qGate)
+	if hasGatedQ {
+		barrier()
+		profileOp("AttnGate", func() {
+			b.hybridOps.SigmoidMul(attnOutPtr, qGateOnlyPtr, attnOutPtr, qSize)
+		})
 	}
 
-	// Barrier: Wo reads attnOutPtr written by SDPA (scratch buffer)
+	// 6. Output Projection
+	// Barrier: Wo reads attnOutPtr written by SDPA / AttnGate (scratch buffer)
 	barrier()
-	didFuseWoAdd := false // true when Wo+Add fused: x += Wo @ attn (residual already in x)
 	profileOp("Wo", func() {
 		if !b.Wo.DevicePtr().IsNil() {
 			oDim := b.Wo.Shape().Dims()[0]
@@ -1645,6 +1820,7 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 		b.debugBlockTensor(fmt.Sprintf("L%d After Wo (attn output)", layerIdx), woOutputPtr, seqLen*hiddenSize)
 		b.debugBlockTensor(fmt.Sprintf("L%d x before Add1", layerIdx), xPtr, seqLen*hiddenSize)
 	}
+	} // end !b.IsLinearAttn (full-attention branch)
 
 	// 7. Add1 (serial residual only)
 	// For parallel residual, we skip Add1 and do a combined add at the end
@@ -2083,7 +2259,8 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 		type fusedAddNormMLP interface {
 			MatMulQ4_0_FusedAddRMSNormMLP(x, woOutput, normWeight, w1, w3, out tensor.DevicePtr, n, k int, eps float32)
 		}
-		if !usedFullFusion && canFuseFFN && canFuseAdd1Norm && mlpQuantProfile == tensor.Q4_0 {
+		if !usedFullFusion && canFuseFFN && canFuseAdd1Norm && mlpQuantProfile == tensor.Q4_0 &&
+			b.W2.IsQuantized() && b.W2.QuantProfile() == tensor.Q4_0 {
 			if fanm, ok := b.backend.(fusedAddNormMLP); ok {
 				if add2, ok2 := b.backend.(matMulQ4Add2); ok2 {
 					// Full fusion: AddRMSNorm+FusedMLP → 1 dispatch (saves 1 dispatch + 1 barrier per layer)

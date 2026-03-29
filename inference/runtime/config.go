@@ -89,6 +89,7 @@ type ModelConfig struct {
 	NumHiddenLayers   int
 	NumAttentionHeads int
 	NumKeyValueHeads  int
+	HeadDim           int // Explicit attention head dim (0 = HiddenSize / NumAttentionHeads)
 	VocabSize         int
 	MaxSeqLen         int
 	RoPETheta         float64
@@ -111,6 +112,42 @@ type ModelConfig struct {
 	AttentionLogitSoftCap float32   // Logit soft-capping value (0 = disabled, typically 30.0 for Gemma 2)
 	HasPostNorms          bool      // Apply RMSNorm after attention and MLP (before residual). Gemma 2 only.
 	RoPEFreqScales        []float32 // Per-dimension inverse frequency values for learned RoPE (nil = use theta-based)
+
+	// Hybrid full-attention + Gated DeltaNet / SSM settings (Qwen 3.5 / Qwen 4)
+	FullAttentionInterval int // Full attention every Nth layer (1-indexed: (layer+1)%N == 0); 0 = all full attention
+	SSMConvKernel         int // Causal depthwise conv1d kernel size (e.g. 4)
+	SSMStateSize          int // Linear attention head key dim (e.g. 128)
+	SSMGroupCount         int // Linear attention key head count (e.g. 16)
+	SSMTimeStepRank       int // Linear attention value head count (e.g. 16 or 32)
+	SSMInnerSize          int // Linear attention total value dim = numVHeads * headVDim (e.g. 2048 or 4096)
+
+	Architecture string // Architecture name from GGUF (e.g., "llama", "phi2", "qwen35")
+}
+
+// EffectiveHeadDim returns the attention head dimension, preferring explicit HeadDim
+// over HiddenSize / NumAttentionHeads (e.g. Qwen3.5-0.8B has HiddenSize=1024, Heads=8, HeadDim=256).
+func (c ModelConfig) EffectiveHeadDim() int {
+	if c.HeadDim > 0 {
+		return c.HeadDim
+	}
+	if c.NumAttentionHeads > 0 {
+		return c.HiddenSize / c.NumAttentionHeads
+	}
+	return 0
+}
+
+// HasLinearAttn returns true if the model uses hybrid Gated DeltaNet / SSM layers.
+func (c ModelConfig) HasLinearAttn() bool {
+	return c.SSMStateSize > 0 && c.SSMInnerSize > 0 && c.SSMGroupCount > 0 && c.SSMTimeStepRank > 0
+}
+
+// IsLinearAttnLayer returns true if layerIdx uses linear attention (Gated DeltaNet)
+// rather than full softmax attention.
+func (c ModelConfig) IsLinearAttnLayer(layerIdx int) bool {
+	if !c.HasLinearAttn() || c.FullAttentionInterval <= 0 {
+		return false
+	}
+	return (layerIdx+1)%c.FullAttentionInterval != 0
 }
 
 // MemoryPlan holds the estimated memory usage breakdown.
@@ -211,7 +248,7 @@ func (c ModelConfig) ApproxParams() int64 {
 	// V: Hidden * HeadDim * KV
 	// O: Hidden * Hidden
 	
-	headDim := int64(c.HiddenSize) / int64(c.NumAttentionHeads)
+	headDim := int64(c.EffectiveHeadDim())
 	kvSize := headDim * int64(c.NumKeyValueHeads)
 	
 	attn := int64(c.HiddenSize)*int64(c.HiddenSize) + // Q
@@ -256,8 +293,7 @@ func (c ModelConfig) WeightsBytes(profile tensor.QuantProfile) int64 {
 
 // KVBytes calculates the memory required for the KV cache.
 func (c ModelConfig) KVBytes(activeSequences int, contextLen int, profile tensor.QuantProfile) int64 {
-	// Head Dim = Hidden / Heads
-	headDim := int64(c.HiddenSize) / int64(c.NumAttentionHeads)
+	headDim := int64(c.EffectiveHeadDim())
 	
 	// Elements per token = 2 (Key + Value) * Layers * KVHeads * HeadDim
 	elementsPerToken := 2 * int64(c.NumHiddenLayers) * int64(c.NumKeyValueHeads) * headDim
@@ -277,7 +313,7 @@ func (c ModelConfig) ScratchBytes(maxBatchSize int) int64 {
 	}
 
 	// Calculate GQA-aware sizes
-	headDim := int64(c.HiddenSize) / int64(c.NumAttentionHeads)
+	headDim := int64(c.EffectiveHeadDim())
 	qSize := int64(maxBatchSize) * int64(c.NumAttentionHeads) * headDim     // Q buffer
 	kvSize := int64(maxBatchSize) * int64(c.NumKeyValueHeads) * headDim     // K and V buffers (each)
 
@@ -293,6 +329,22 @@ func (c ModelConfig) ScratchBytes(maxBatchSize int) int64 {
 
 	// Total scratch needed for BlockRuntime.Execute
 	blockScratch := normOut + qSize + kvSize + kvSize + attnOut + scores + gate + up + fusedMLPTemp
+
+	// Hybrid attention models (Qwen 3.5 / Qwen 4) need extra scratch for:
+	// - Full attention gated Q: qGateRaw [batch, 2*qDim] + qGateOnly [batch, qDim]
+	// - Gated DeltaNet: qkvRaw [batch, qkvDim] + qkvConv [batch, qkvDim] + z [batch, valDim] + y [batch, valDim] + alpha + beta
+	if c.HasLinearAttn() {
+		keyDim := int64(c.SSMGroupCount) * int64(c.SSMStateSize)
+		valDim := int64(c.SSMInnerSize)
+		qkvDim := 2*keyDim + valDim
+		ssmElems := int64(maxBatchSize) * (2*qkvDim + 2*valDim + 2*int64(c.SSMTimeStepRank))
+		gatedQElems := int64(maxBatchSize) * 3 * int64(c.NumAttentionHeads) * headDim
+		extra := ssmElems
+		if gatedQElems > extra {
+			extra = gatedQElems
+		}
+		blockScratch += extra
+	}
 
 	// Logits calculation needs separate buffer (in DecodeStep)
 	logits := int64(maxBatchSize) * int64(c.VocabSize)
@@ -396,37 +448,56 @@ func ModelConfigFromGGUF(g gguf.ModelConfigValues) ModelConfig {
 		attnWindowType = WindowAlternating // Even layers=global, odd layers=sliding window
 		hasPostNorms = true                // Gemma 2 applies RMSNorm after attn and MLP
 		// Gemma 2 uses LLaMA-style RoPE (interleaved pairs)
-	case "llama", "mistral", "qwen2":
+	case "llama", "mistral", "qwen", "qwen2":
 		// Default LLaMA-family settings
 		normType = NormRMSNorm
 		mlpType = MLPSwiGLU
 		hasBias = false
-		// LLaMA uses LLaMA-style RoPE (interleaved pairs)
+		// LLaMA-style RoPE (interleaved pairs)
+	case "qwen35":
+		// Qwen 3.5 hybrid architecture: RMSNorm, SwiGLU, partial NeoX RoPE, Gated DeltaNet
+		normType = NormRMSNorm
+		mlpType = MLPSwiGLU
+		hasBias = false
+		ropeNeox = true
 	}
 
-	fmt.Printf("[CONFIG] Architecture=%s: NormType=%v, MLPType=%v, HasBias=%v, ParallelResidual=%v, RoPENeox=%v\n",
-		g.Architecture, normType, mlpType, hasBias, parallelResidual, ropeNeox)
+	rmsNormEPS := 1e-5
+	if g.RMSNormEPS > 0 {
+		rmsNormEPS = float64(g.RMSNormEPS)
+	}
+
+	fmt.Printf("[CONFIG] Architecture=%s: NormType=%v, MLPType=%v, HasBias=%v, ParallelResidual=%v, RoPENeox=%v, HeadDim=%d, RoPEDim=%d, EPS=%g\n",
+		g.Architecture, normType, mlpType, hasBias, parallelResidual, ropeNeox, g.KeyLength, g.RoPEDimCount, rmsNormEPS)
 
 	return ModelConfig{
-		HiddenSize:        g.HiddenSize,
-		IntermediateSize:  g.IntermediateSize,
-		NumHiddenLayers:   g.NumLayers,
-		NumAttentionHeads: g.NumHeads,
-		NumKeyValueHeads:  g.NumKVHeads,
-		VocabSize:         g.VocabSize,
-		MaxSeqLen:         maxSeqLen,
-		RoPETheta:         ropeTheta,
-		RMSNormEPS:        1e-5, // Standard default
-		DType:             tensor.Float32, // We dequantize to F32 for CPU
-		NormType:          normType,
-		MLPType:           mlpType,
-		HasBias:           hasBias,
-		ParallelResidual:  parallelResidual,
-		RoPEDim:           g.RoPEDimCount, // 0 = full headDim, otherwise partial RoPE
+		HiddenSize:            g.HiddenSize,
+		IntermediateSize:      g.IntermediateSize,
+		NumHiddenLayers:       g.NumLayers,
+		NumAttentionHeads:     g.NumHeads,
+		NumKeyValueHeads:      g.NumKVHeads,
+		HeadDim:               g.KeyLength, // 0 falls back to HiddenSize / NumAttentionHeads via EffectiveHeadDim()
+		VocabSize:             g.VocabSize,
+		MaxSeqLen:             maxSeqLen,
+		RoPETheta:             ropeTheta,
+		RMSNormEPS:            rmsNormEPS,
+		DType:                 tensor.Float32, // We dequantize to F32 for CPU
+		NormType:              normType,
+		MLPType:               mlpType,
+		HasBias:               hasBias,
+		ParallelResidual:      parallelResidual,
+		RoPEDim:               g.RoPEDimCount, // 0 = full headDim, otherwise partial RoPE
 		RoPENeox:              ropeNeox,       // NEOX-style (split) vs LLaMA-style (interleaved) RoPE
 		SlidingWindow:         g.SlidingWindow,
 		AttentionWindowType:   attnWindowType,
 		AttentionLogitSoftCap: attnLogitSoftCap,
 		HasPostNorms:          hasPostNorms,
+		FullAttentionInterval: g.FullAttentionInterval,
+		SSMConvKernel:         g.SSMConvKernel,
+		SSMStateSize:          g.SSMStateSize,
+		SSMGroupCount:         g.SSMGroupCount,
+		SSMTimeStepRank:       g.SSMTimeStepRank,
+		SSMInnerSize:          g.SSMInnerSize,
+		Architecture:          g.Architecture,
 	}
 }

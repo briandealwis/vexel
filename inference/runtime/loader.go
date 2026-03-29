@@ -43,7 +43,7 @@ func (m *ModelRuntime) LoadWeightsGGUF(path string) error {
 	loader.PrintTensorStats()
 
 	// Load each required tensor
-	tensorNames := m.requiredTensorNames()
+	tensorNames := m.requiredTensorNames(loader)
 	loadedCount := 0
 	q4Count := 0
 	for _, hfName := range tensorNames {
@@ -63,13 +63,22 @@ func (m *ModelRuntime) LoadWeightsGGUF(path string) error {
 				}
 			}
 		}
+	// Handle weight tying for lm_head.weight (output.weight)
+	if hfName == "lm_head.weight" && !found {
+		ggufName = "token_embd.weight"
+		info, found = loader.GetTensorInfo(ggufName)
 		if found {
-			fmt.Printf("Loading %s (%s): Type=%v\n", hfName, ggufName, info.Type)
+			fmt.Printf("Using weight tying for lm_head.weight -> %s\n", ggufName)
 		}
-		if !found {
-			fmt.Printf("Warning: tensor %s (%s) not found\n", hfName, ggufName)
-			continue
-		}
+	}
+
+	if found {
+		fmt.Printf("Loading %s (%s): Type=%v\n", hfName, ggufName, info.Type)
+	}
+	if !found {
+		fmt.Printf("Warning: tensor %s (%s) not found\n", hfName, ggufName)
+		continue
+	}
 
 
 		var t tensor.Tensor
@@ -204,7 +213,7 @@ func (m *ModelRuntime) LoadWeightsF32(path string) error {
 
 	loader.PrintTensorStats()
 
-	tensorNames := m.requiredTensorNames()
+	tensorNames := m.requiredTensorNames(loader)
 	loadedCount := 0
 	for _, hfName := range tensorNames {
 		ggufName := gguf.GetLayerTensorName(hfName)
@@ -218,6 +227,13 @@ func (m *ModelRuntime) LoadWeightsF32(path string) error {
 					ggufName = altName
 					break
 				}
+			}
+		}
+		if !found && hfName == "lm_head.weight" {
+			ggufName = "token_embd.weight"
+			info, found = loader.GetTensorInfo(ggufName)
+			if found {
+				fmt.Printf("Using weight tying for lm_head.weight -> %s\n", ggufName)
 			}
 		}
 		if !found {
@@ -249,24 +265,29 @@ func (m *ModelRuntime) LoadWeightsF32(path string) error {
 }
 
 // isWeightMatrix returns true for tensors that can use quantized matmul.
-// These are the projection matrices (Q/K/V/O, FFN), not embeddings or norms.
+// These are the projection matrices (Q/K/V/O, FFN, linear_attn projections), not embeddings, norms, or 1D params.
 func (m *ModelRuntime) isWeightMatrix(name string) bool {
 	// Embeddings and norms should be F32
 	if name == "model.embed_tokens.weight" || name == "lm_head.weight" {
 		return false
 	}
-	if strings.HasSuffix(name, "_layernorm.weight") || strings.HasSuffix(name, ".norm.weight") {
+	if strings.HasSuffix(name, "_layernorm.weight") || strings.HasSuffix(name, ".norm.weight") ||
+		strings.HasSuffix(name, "_norm.weight") {
+		return false
+	}
+	if strings.HasSuffix(name, "conv1d.weight") || strings.HasSuffix(name, ".A") || strings.HasSuffix(name, "dt_bias") {
 		return false
 	}
 	// Layer weight matrices
-	if strings.Contains(name, "self_attn.") || strings.Contains(name, "mlp.") {
+	if strings.Contains(name, "self_attn.") || strings.Contains(name, "mlp.") || strings.Contains(name, "linear_attn.") {
 		return true
 	}
 	return false
 }
 
 // requiredTensorNames returns the list of tensor names needed for the model.
-func (m *ModelRuntime) requiredTensorNames() []string {
+// The optional loader is used to check for architecture-specific tensor variants (e.g., hybrid Attention/SSM).
+func (m *ModelRuntime) requiredTensorNames(loader *gguf.TensorLoader) []string {
 	names := []string{
 		"model.embed_tokens.weight",
 		"model.norm.weight",
@@ -305,18 +326,79 @@ func (m *ModelRuntime) requiredTensorNames() []string {
 				)
 			}
 		} else {
-			// LLaMA-style architecture: separate Q/K/V, gate/up/down MLP
+			// LLaMA-style / Qwen hybrid architecture
+			isLinearLayer := false
+			hasCombined := false
+			if loader != nil {
+				ggufPrefix := fmt.Sprintf("blk.%d.", i)
+				_, isLinearLayer = loader.GetTensorInfo(ggufPrefix + "ssm_a")
+				_, hasCombined = loader.GetTensorInfo(ggufPrefix + "attn_qkv.weight")
+			}
+
+			if isLinearLayer {
+				// Qwen 3.5 / Qwen 4 Gated DeltaNet layer
+				names = append(names,
+					prefix+"self_attn.qkv_proj.weight",
+					prefix+"self_attn.gate_proj.weight",
+					prefix+"linear_attn.conv1d.weight",
+					prefix+"linear_attn.A",
+					prefix+"linear_attn.dt_bias",
+					prefix+"linear_attn.in_proj_a.weight",
+					prefix+"linear_attn.in_proj_b.weight",
+					prefix+"linear_attn.norm.weight",
+					prefix+"linear_attn.out_proj.weight",
+				)
+			} else if hasCombined {
+				names = append(names,
+					prefix+"self_attn.qkv_proj.weight",
+					prefix+"self_attn.o_proj.weight",
+				)
+			} else {
+				names = append(names,
+					prefix+"self_attn.q_proj.weight",
+					prefix+"self_attn.k_proj.weight",
+					prefix+"self_attn.v_proj.weight",
+					prefix+"self_attn.o_proj.weight",
+				)
+				if loader != nil {
+					ggufPrefix := fmt.Sprintf("blk.%d.", i)
+					if _, ok := loader.GetTensorInfo(ggufPrefix + "attn_q_norm.weight"); ok {
+						names = append(names, prefix+"self_attn.q_norm.weight")
+					}
+					if _, ok := loader.GetTensorInfo(ggufPrefix + "attn_k_norm.weight"); ok {
+						names = append(names, prefix+"self_attn.k_norm.weight")
+					}
+				}
+			}
+
 			names = append(names,
-				prefix+"self_attn.q_proj.weight",
-				prefix+"self_attn.k_proj.weight",
-				prefix+"self_attn.v_proj.weight",
-				prefix+"self_attn.o_proj.weight",
 				prefix+"mlp.gate_proj.weight",
 				prefix+"mlp.up_proj.weight",
 				prefix+"mlp.down_proj.weight",
 				prefix+"input_layernorm.weight",
-				prefix+"post_attention_layernorm.weight",
 			)
+
+			// Check for additional optional tensors (post-norms, etc.)
+			if loader != nil {
+				ggufPrefix := fmt.Sprintf("blk.%d.", i)
+
+				// Optional Attention gate for non-linear layers
+				if !isLinearLayer {
+					if _, ok := loader.GetTensorInfo(ggufPrefix + "attn_gate.weight"); ok {
+						names = append(names, prefix+"self_attn.gate_proj.weight")
+					}
+				}
+
+				// Optional post-attention norm (can be ffn_norm or post_attention_norm)
+				_, hasFFNNorm := loader.GetTensorInfo(ggufPrefix + "ffn_norm.weight")
+				_, hasPostAttnNorm := loader.GetTensorInfo(ggufPrefix + "post_attention_norm.weight")
+				if hasFFNNorm || hasPostAttnNorm {
+					names = append(names, prefix+"post_attention_layernorm.weight")
+				}
+			} else {
+				// Safetensors fallback - assume standard LLaMA layout
+				names = append(names, prefix+"post_attention_layernorm.weight")
+			}
 		}
 	}
 
@@ -336,6 +418,19 @@ func (m *ModelRuntime) alternativeGGUFNames(name string) []string {
 	// Try with model. prefix
 	if !strings.HasPrefix(name, "model.") {
 		alts = append(alts, "model."+name)
+	}
+
+	// Handle post_attention_norm vs ffn_norm (Qwen 3.5)
+	if strings.HasSuffix(name, ".ffn_norm.weight") {
+		alts = append(alts, strings.Replace(name, ".ffn_norm.weight", ".post_attention_norm.weight", 1))
+	}
+	if strings.HasSuffix(name, ".ffn_norm.bias") {
+		alts = append(alts, strings.Replace(name, ".ffn_norm.bias", ".post_attention_norm.bias", 1))
+	}
+
+	// Handle ssm_out vs attn_output (Qwen 3.5 DeltaNet layers)
+	if strings.HasSuffix(name, ".attn_output.weight") {
+		alts = append(alts, strings.Replace(name, ".attn_output.weight", ".ssm_out.weight", 1))
 	}
 
 	return alts
@@ -467,6 +562,10 @@ func (m *ModelRuntime) CopyWeightsToDevice() error {
 				// Q4_K: 144 bytes per 256 elements
 				numBlocks := (numElements + 255) / 256
 				sizeBytes = numBlocks * 144
+			case tensor.Q5_K:
+				// Q5_K: 176 bytes per 256 elements
+				numBlocks := (numElements + 255) / 256
+				sizeBytes = numBlocks * 176
 			case tensor.Q6_K:
 				// Q6_K: 210 bytes per 256 elements
 				numBlocks := (numElements + 255) / 256
@@ -533,50 +632,113 @@ func (m *ModelRuntime) CopyWeightsToDevice() error {
 		if err := copyToDevice(&layer.AttnNormBias); err != nil {
 			return fmt.Errorf("layer %d attn_norm_bias: %w", i, err)
 		}
-		if err := copyToDevice(&layer.Wq); err != nil {
-			return fmt.Errorf("layer %d wq: %w", i, err)
+
+		// Attention weights
+		if !layer.Wqkv.DevicePtr().IsNil() {
+			// Combined QKV (Phi-style or Qwen hybrid)
+			if err := copyToDevice(&layer.Wqkv); err != nil {
+				return fmt.Errorf("layer %d wqkv: %w", i, err)
+			}
+			if err := copyToDevice(&layer.WqkvBias); err != nil {
+				return fmt.Errorf("layer %d wqkv_bias: %w", i, err)
+			}
+			// Update views (only for standard attention combined QKV, not DeltaNet)
+			if !layer.IsLinearAttn {
+				m.splitQKVWeight(layer, layer.Wqkv)
+				if !layer.WqkvBias.DevicePtr().IsNil() && len(layer.WqkvBias.Shape().Dims()) == 1 {
+					m.splitQKVBias(layer, layer.WqkvBias)
+				}
+			}
+		} else {
+			// Separate Q/K/V
+			if err := copyToDevice(&layer.Wq); err != nil {
+				return fmt.Errorf("layer %d wq: %w", i, err)
+			}
+			if err := copyToDevice(&layer.WqBias); err != nil {
+				return fmt.Errorf("layer %d wq_bias: %w", i, err)
+			}
+			if err := copyToDevice(&layer.Wk); err != nil {
+				return fmt.Errorf("layer %d wk: %w", i, err)
+			}
+			if err := copyToDevice(&layer.WkBias); err != nil {
+				return fmt.Errorf("layer %d wk_bias: %w", i, err)
+			}
+			if err := copyToDevice(&layer.Wv); err != nil {
+				return fmt.Errorf("layer %d wv: %w", i, err)
+			}
+			if err := copyToDevice(&layer.WvBias); err != nil {
+				return fmt.Errorf("layer %d wv_bias: %w", i, err)
+			}
 		}
-		if err := copyToDevice(&layer.WqBias); err != nil {
-			return fmt.Errorf("layer %d wq_bias: %w", i, err)
+
+		// QK-Norm weights (Qwen 3 / 3.5 / 4)
+		if err := copyToDevice(&layer.QNorm); err != nil {
+			return fmt.Errorf("layer %d q_norm: %w", i, err)
 		}
-		if err := copyToDevice(&layer.Wk); err != nil {
-			return fmt.Errorf("layer %d wk: %w", i, err)
+		if err := copyToDevice(&layer.KNorm); err != nil {
+			return fmt.Errorf("layer %d k_norm: %w", i, err)
 		}
-		if err := copyToDevice(&layer.WkBias); err != nil {
-			return fmt.Errorf("layer %d wk_bias: %w", i, err)
+
+		// Hybrid Attention/SSM weights (Qwen 3.5 / Qwen 4 Gated DeltaNet)
+		if err := copyToDevice(&layer.Wgate); err != nil {
+			return fmt.Errorf("layer %d wgate: %w", i, err)
 		}
-		if err := copyToDevice(&layer.Wv); err != nil {
-			return fmt.Errorf("layer %d wv: %w", i, err)
+		if err := copyToDevice(&layer.SSMConv1d); err != nil {
+			return fmt.Errorf("layer %d ssm_conv1d: %w", i, err)
 		}
-		if err := copyToDevice(&layer.WvBias); err != nil {
-			return fmt.Errorf("layer %d wv_bias: %w", i, err)
+		if err := copyToDevice(&layer.SSMA); err != nil {
+			return fmt.Errorf("layer %d ssm_a: %w", i, err)
 		}
+		if err := copyToDevice(&layer.SSMDtBias); err != nil {
+			return fmt.Errorf("layer %d ssm_dt_bias: %w", i, err)
+		}
+		if err := copyToDevice(&layer.SSMAlpha); err != nil {
+			return fmt.Errorf("layer %d ssm_alpha: %w", i, err)
+		}
+		if err := copyToDevice(&layer.SSMBeta); err != nil {
+			return fmt.Errorf("layer %d ssm_beta: %w", i, err)
+		}
+		if err := copyToDevice(&layer.SSMNorm); err != nil {
+			return fmt.Errorf("layer %d ssm_norm: %w", i, err)
+		}
+
 		if err := copyToDevice(&layer.Wo); err != nil {
 			return fmt.Errorf("layer %d wo: %w", i, err)
 		}
 		if err := copyToDevice(&layer.WoBias); err != nil {
 			return fmt.Errorf("layer %d wo_bias: %w", i, err)
 		}
+
+		// FFN weights
 		if err := copyToDevice(&layer.FFNNorm); err != nil {
 			return fmt.Errorf("layer %d ffn_norm: %w", i, err)
 		}
 		if err := copyToDevice(&layer.FFNNormBias); err != nil {
 			return fmt.Errorf("layer %d ffn_norm_bias: %w", i, err)
 		}
-		if err := copyToDevice(&layer.W1); err != nil {
-			return fmt.Errorf("layer %d w1: %w", i, err)
-		}
-		if err := copyToDevice(&layer.W1Bias); err != nil {
-			return fmt.Errorf("layer %d w1_bias: %w", i, err)
-		}
-		if err := copyToDevice(&layer.W2); err != nil {
-			return fmt.Errorf("layer %d w2: %w", i, err)
-		}
-		if err := copyToDevice(&layer.W2Bias); err != nil {
-			return fmt.Errorf("layer %d w2_bias: %w", i, err)
-		}
-		if err := copyToDevice(&layer.W3); err != nil {
-			return fmt.Errorf("layer %d w3: %w", i, err)
+
+		if !layer.W1W3.DevicePtr().IsNil() {
+			// Fused gate+up projection
+			if err := copyToDevice(&layer.W1W3); err != nil {
+				return fmt.Errorf("layer %d w1w3: %w", i, err)
+			}
+			// (Future: update W1/W3 views if we implement splitGateUp)
+		} else {
+			if err := copyToDevice(&layer.W1); err != nil {
+				return fmt.Errorf("layer %d w1: %w", i, err)
+			}
+			if err := copyToDevice(&layer.W1Bias); err != nil {
+				return fmt.Errorf("layer %d w1_bias: %w", i, err)
+			}
+			if err := copyToDevice(&layer.W2); err != nil {
+				return fmt.Errorf("layer %d w2: %w", i, err)
+			}
+			if err := copyToDevice(&layer.W2Bias); err != nil {
+				return fmt.Errorf("layer %d w2_bias: %w", i, err)
+			}
+			if err := copyToDevice(&layer.W3); err != nil {
+				return fmt.Errorf("layer %d w3: %w", i, err)
+			}
 		}
 		// Post-norm weights (Gemma 2)
 		if err := copyToDevice(&layer.PostAttnNorm); err != nil {
@@ -609,12 +771,20 @@ func (m *ModelRuntime) FuseQKVWeights() error {
 	allocPerm, hasPerm := m.backend.(interface{ AllocPermanent(int) tensor.DevicePtr })
 
 	for i, layer := range m.layers {
+		// Skip linear-attention layers or layers with fused Q+gate / QK-Norm
+		if layer.IsLinearAttn || !layer.QNorm.DevicePtr().IsNil() || !layer.KNorm.DevicePtr().IsNil() {
+			continue
+		}
 		// Skip if already has fused QKV (e.g., Phi-2)
 		if !layer.Wqkv.DevicePtr().IsNil() {
 			continue
 		}
 		// Skip if missing any of Q/K/V
 		if layer.Wq.DevicePtr().IsNil() || layer.Wk.DevicePtr().IsNil() || layer.Wv.DevicePtr().IsNil() {
+			continue
+		}
+		// Skip if Wq has fused Q+Gate (2 * numHeads * headDim rows)
+		if layer.Wq.Shape().Dims()[0] != layer.NumAttentionHeads*layer.HeadDim {
 			continue
 		}
 		// Only fuse Q4_0 weights (the only quant profile used for prefill GEMM)
@@ -833,6 +1003,29 @@ func (m *ModelRuntime) mapTensor(name string, t tensor.Tensor) {
 		layer.WqkvBias = t
 		m.splitQKVBias(layer, t)
 
+	// Qwen 3.5 QK-Norm & Gated DeltaNet tensors
+	case "self_attn.q_norm.weight", "attn_q_norm.weight":
+		layer.QNorm = t
+	case "self_attn.k_norm.weight", "attn_k_norm.weight":
+		layer.KNorm = t
+	case "self_attn.gate_proj.weight", "attn_gate.weight":
+		layer.Wgate = t
+	case "linear_attn.conv1d.weight", "ssm_conv1d.weight":
+		layer.SSMConv1d = t
+	case "linear_attn.A", "ssm_a":
+		layer.SSMA = t
+		layer.IsLinearAttn = true
+	case "linear_attn.dt_bias", "ssm_dt.bias":
+		layer.SSMDtBias = t
+	case "linear_attn.in_proj_a.weight", "ssm_alpha.weight":
+		layer.SSMAlpha = t
+	case "linear_attn.in_proj_b.weight", "ssm_beta.weight":
+		layer.SSMBeta = t
+	case "linear_attn.norm.weight", "ssm_norm.weight":
+		layer.SSMNorm = t
+	case "linear_attn.out_proj.weight", "ssm_out.weight":
+		layer.Wo = t
+
 	// Output projection
 	case "self_attn.o_proj.weight", "attn_output.weight":
 		layer.Wo = t
@@ -890,15 +1083,18 @@ func (m *ModelRuntime) splitQKVWeight(layer *BlockRuntime, combined tensor.Tenso
 	cols := dims[1]      // hidden
 
 	// Calculate Q, K, V sizes based on head configuration
-	headDim := m.config.HiddenSize / m.config.NumAttentionHeads
+	headDim := m.config.EffectiveHeadDim()
 	qRows := m.config.NumAttentionHeads * headDim    // Q uses all heads
 	kvRows := m.config.NumKeyValueHeads * headDim   // K, V may use fewer heads (GQA)
 
-	// Verify total matches
-	expectedRows := qRows + kvRows + kvRows
+	expectedRows := qRows + 2*kvRows
 	if totalRows != expectedRows {
-		fmt.Printf("Warning: QKV weight rows %d != expected %d (Q=%d, KV=%d each)\n",
-			totalRows, expectedRows, qRows, kvRows)
+		// Log the mismatch as debug or a generic warning.
+		// Some models (e.g. Qwen 3.5 hybrid) use non-standard QKV layouts for certain layers.
+		// Vexel currently only supports splitting standard Multi-Head or GQA layouts.
+		if debugDecode {
+			fmt.Printf("Note: skipping QKV split for non-standard shape %d (expected %d for standard GQA)\n", totalRows, expectedRows)
+		}
 		return
 	}
 
@@ -978,7 +1174,7 @@ func (m *ModelRuntime) splitQKVBias(layer *BlockRuntime, combined tensor.Tensor)
 	totalSize := dims[0]
 
 	// Calculate Q, K, V sizes based on head configuration
-	headDim := m.config.HiddenSize / m.config.NumAttentionHeads
+	headDim := m.config.EffectiveHeadDim()
 	qSize := m.config.NumAttentionHeads * headDim
 	kvSize := m.config.NumKeyValueHeads * headDim
 

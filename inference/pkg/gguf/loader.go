@@ -38,7 +38,9 @@ func (l *TensorLoader) Architecture() string {
 var SupportedArchitectures = map[string]bool{
 	"llama":   true, // LLaMA 2/3, TinyLlama, Mistral, Codestral
 	"mistral": true, // Some Mistral models use this
+	"qwen":    true, // Qwen 1.5
 	"qwen2":   true, // Qwen 2 is LLaMA-compatible
+	"qwen35":  true, // Qwen 3.5 (hybrid Attention/SSM)
 	"phi":     true, // Phi-2/3 (LayerNorm, GELU MLP, combined QKV)
 	"phi2":    true, // Some Phi-2 models use this identifier
 	"phi3":    true, // Phi-3 identifier
@@ -159,6 +161,28 @@ func GetLayerTensorName(hfName string) string {
 		ggufSuffix = "attn_qkv.weight"
 	case "self_attn.qkv_proj.bias":
 		ggufSuffix = "attn_qkv.bias"
+
+	// Qwen 3.5 QK-Norm & Gated DeltaNet tensors
+	case "self_attn.q_norm.weight":
+		ggufSuffix = "attn_q_norm.weight"
+	case "self_attn.k_norm.weight":
+		ggufSuffix = "attn_k_norm.weight"
+	case "self_attn.gate_proj.weight":
+		ggufSuffix = "attn_gate.weight"
+	case "linear_attn.conv1d.weight":
+		ggufSuffix = "ssm_conv1d.weight"
+	case "linear_attn.A":
+		ggufSuffix = "ssm_a"
+	case "linear_attn.dt_bias":
+		ggufSuffix = "ssm_dt.bias"
+	case "linear_attn.in_proj_a.weight":
+		ggufSuffix = "ssm_alpha.weight"
+	case "linear_attn.in_proj_b.weight":
+		ggufSuffix = "ssm_beta.weight"
+	case "linear_attn.norm.weight":
+		ggufSuffix = "ssm_norm.weight"
+	case "linear_attn.out_proj.weight":
+		ggufSuffix = "ssm_out.weight"
 
 	// Output projection (same for LLaMA and Phi)
 	case "self_attn.o_proj.weight":

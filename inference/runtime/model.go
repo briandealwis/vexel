@@ -91,7 +91,7 @@ func (m *ModelRuntime) SetupRoPEFreqs() {
 		return // No learned frequencies, use standard theta-based RoPE
 	}
 
-	headDim := m.config.HiddenSize / m.config.NumAttentionHeads
+	headDim := m.config.EffectiveHeadDim()
 	halfDim := headDim / 2
 
 	if len(m.config.RoPEFreqScales) != halfDim {
@@ -125,7 +125,7 @@ func (m *ModelRuntime) SetupRoPEFreqs() {
 
 // ModelMeta extracts model metadata from the runtime config.
 func (m *ModelRuntime) ModelMeta() ModelMeta {
-	headDim := m.config.HiddenSize / m.config.NumAttentionHeads
+	headDim := m.config.EffectiveHeadDim()
 
 	// Build quant format stats from loaded tensors
 	quantFormats := make(map[string]int)
@@ -204,7 +204,7 @@ func (m *ModelRuntime) PagedKVCache() *kv.PagedKVCache {
 
 // CreatePagedKVCache creates and sets a new paged KV cache based on model config.
 func (m *ModelRuntime) CreatePagedKVCache(maxBlocks int) *kv.PagedKVCache {
-	headDim := m.config.HiddenSize / m.config.NumAttentionHeads
+	headDim := m.config.EffectiveHeadDim()
 	config := kv.PagedKVConfig{
 		NumLayers:  m.config.NumHiddenLayers,
 		NumKVHeads: m.config.NumKeyValueHeads,
@@ -222,7 +222,7 @@ func (m *ModelRuntime) CreatePagedKVCache(maxBlocks int) *kv.PagedKVCache {
 // Automatically uses FP16 storage if the backend supports it (2x memory savings).
 // Set VEXEL_KV_FP32=1 to force FP32 KV cache for testing.
 func (m *ModelRuntime) CreateGPUKVCache(maxSeqLen int) *GPUKVCache {
-	headDim := m.config.HiddenSize / m.config.NumAttentionHeads
+	headDim := m.config.EffectiveHeadDim()
 
 	// Auto-enable FP16 if backend supports it (2x memory bandwidth savings)
 	useFP16 := false
@@ -242,6 +242,9 @@ func (m *ModelRuntime) CreateGPUKVCache(maxSeqLen int) *GPUKVCache {
 		maxSeqLen,
 		useFP16,
 	)
+	if m.config.HasLinearAttn() {
+		cache.InitSSMState(m.config)
+	}
 	m.gpuCache = cache
 	return cache
 }
@@ -258,7 +261,7 @@ func (m *ModelRuntime) CreateGPUBlockPool(maxBlocksPerLayer int) *GPUBlockPool {
 	if !ok {
 		return nil
 	}
-	headDim := m.config.HiddenSize / m.config.NumAttentionHeads
+	headDim := m.config.EffectiveHeadDim()
 	pool := NewGPUBlockPool(
 		m.backend, pagedOps,
 		m.config.NumHiddenLayers,

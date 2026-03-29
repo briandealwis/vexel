@@ -40,6 +40,14 @@ type GPUKVCache struct {
 	kBuffers []tensor.DevicePtr
 	vBuffers []tensor.DevicePtr
 
+	// Optional per-layer SSM / Gated DeltaNet recurrent states (hybrid models like Qwen 3.5 / Qwen 4).
+	// convStates[i]: [convKernel-1, qkvDim] F32 (rolling causal conv1d history)
+	// ssmStates[i]:  [numVHeads, headVDim, headKDim] F32 (recurrent delta-rule state matrix)
+	convStates     []tensor.DevicePtr
+	ssmStates      []tensor.DevicePtr
+	convStateBytes int
+	ssmStateBytes  int
+
 	// Current sequence length (same for all layers in single-sequence case)
 	seqLen int
 }
@@ -108,11 +116,103 @@ func newGPUKVCacheWithKVPrecision(b backend.Backend, numLayers, numKVHeads, head
 	return cache
 }
 
-// Reset clears the cache for a new sequence.
+// InitSSMState allocates and zeroes per-layer Gated DeltaNet / SSM recurrent state
+// buffers for all linear-attention layers in a hybrid model.
+func (c *GPUKVCache) InitSSMState(cfg ModelConfig) {
+	if !cfg.HasLinearAttn() {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	keyDim := cfg.SSMGroupCount * cfg.SSMStateSize
+	valDim := cfg.SSMInnerSize
+	qkvDim := 2*keyDim + valDim
+	histLen := cfg.SSMConvKernel - 1
+	if histLen < 0 {
+		histLen = 0
+	}
+	headVDim := cfg.SSMInnerSize / cfg.SSMTimeStepRank
+
+	c.convStateBytes = histLen * qkvDim * 4
+	c.ssmStateBytes = cfg.SSMTimeStepRank * headVDim * cfg.SSMStateSize * 4
+	c.convStates = make([]tensor.DevicePtr, c.numLayers)
+	c.ssmStates = make([]tensor.DevicePtr, c.numLayers)
+
+	var convZeros, ssmZeros []byte
+	if c.convStateBytes > 0 {
+		convZeros = make([]byte, c.convStateBytes)
+	}
+	if c.ssmStateBytes > 0 {
+		ssmZeros = make([]byte, c.ssmStateBytes)
+	}
+
+	for i := 0; i < c.numLayers; i++ {
+		if !cfg.IsLinearAttnLayer(i) {
+			continue
+		}
+		if c.convStateBytes > 0 {
+			c.convStates[i] = c.backend.Alloc(c.convStateBytes)
+			c.backend.ToDevice(c.convStates[i], convZeros)
+		}
+		if c.ssmStateBytes > 0 {
+			c.ssmStates[i] = c.backend.Alloc(c.ssmStateBytes)
+			c.backend.ToDevice(c.ssmStates[i], ssmZeros)
+		}
+	}
+	c.backend.Sync()
+}
+
+// GetSSMState returns the conv1d rolling history and recurrent state matrix for layerIdx.
+func (c *GPUKVCache) GetSSMState(layerIdx int) (convState, ssmState tensor.DevicePtr) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if layerIdx >= 0 && layerIdx < len(c.convStates) {
+		convState = c.convStates[layerIdx]
+	}
+	if layerIdx >= 0 && layerIdx < len(c.ssmStates) {
+		ssmState = c.ssmStates[layerIdx]
+	}
+	return convState, ssmState
+}
+
+// AdvanceSeqLen updates seqLen for non-KV layers (e.g. linear attention) when they are
+// the final layer in the model.
+func (c *GPUKVCache) AdvanceSeqLen(layerIdx, newTokens int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if layerIdx == c.numLayers-1 {
+		c.seqLen += newTokens
+	}
+}
+
+// Reset clears the cache (and any SSM recurrent state) for a new sequence.
 func (c *GPUKVCache) Reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.seqLen = 0
+
+	if len(c.convStates) > 0 || len(c.ssmStates) > 0 {
+		// Wait for any pending GPU work before zeroing recurrent state buffers.
+		c.backend.Sync()
+		var convZeros, ssmZeros []byte
+		if c.convStateBytes > 0 {
+			convZeros = make([]byte, c.convStateBytes)
+		}
+		if c.ssmStateBytes > 0 {
+			ssmZeros = make([]byte, c.ssmStateBytes)
+		}
+		for i := range c.convStates {
+			if !c.convStates[i].IsNil() && len(convZeros) > 0 {
+				c.backend.ToDevice(c.convStates[i], convZeros)
+			}
+		}
+		for i := range c.ssmStates {
+			if !c.ssmStates[i].IsNil() && len(ssmZeros) > 0 {
+				c.backend.ToDevice(c.ssmStates[i], ssmZeros)
+			}
+		}
+	}
 }
 
 // SeqLen returns the current sequence length.
@@ -292,5 +392,15 @@ func (c *GPUKVCache) Free() {
 	for i := 0; i < c.numLayers; i++ {
 		c.backend.Free(c.kBuffers[i])
 		c.backend.Free(c.vBuffers[i])
+	}
+	for i := range c.convStates {
+		if !c.convStates[i].IsNil() {
+			c.backend.Free(c.convStates[i])
+		}
+	}
+	for i := range c.ssmStates {
+		if !c.ssmStates[i].IsNil() {
+			c.backend.Free(c.ssmStates[i])
+		}
 	}
 }
