@@ -52,6 +52,11 @@ type Backend struct {
 	// Buffer pool for temporary allocations
 	pool *bufferPool
 
+	// Track all live MTLBuffers allocated via Alloc/AllocPermanent so Close()
+	// can release them cleanly and Free() cannot double-release.
+	bufMu       sync.Mutex
+	liveBuffers map[unsafe.Pointer]struct{}
+
 	// Dispatch profiler for kernel counting and allocation tracking
 	profiler *DispatchProfiler
 
@@ -219,9 +224,10 @@ func flashAttentionMinSeqLen() int {
 // NewBackend creates a new Metal backend.
 func NewBackend(deviceID int) (*Backend, error) {
 	b := &Backend{
-		deviceID: deviceID,
-		pool:     newBufferPool(),
-		profiler: NewDispatchProfiler(),
+		deviceID:    deviceID,
+		pool:        newBufferPool(),
+		liveBuffers: make(map[unsafe.Pointer]struct{}),
+		profiler:    NewDispatchProfiler(),
 	}
 
 	// Initialize Metal device
@@ -374,21 +380,48 @@ func NewBackend(deviceID int) (*Backend, error) {
 
 // Close releases all Metal resources.
 func (b *Backend) Close() {
+	// Ensure any in-flight GPU work finishes before releasing buffers.
+	if b.queue != nil {
+		b.Sync()
+	}
+
+	// Release all live buffers allocated via Alloc / AllocPermanent.
+	b.bufMu.Lock()
+	for buf := range b.liveBuffers {
+		C.metal_release(buf)
+	}
+	b.liveBuffers = nil
+	if b.pool != nil {
+		b.pool.inUse = nil
+		b.pool.available = nil
+	}
+	b.bufMu.Unlock()
+
+	// Release scratch allocator buffer
+	if b.scratch != nil {
+		b.scratch.Release()
+		b.scratch = nil
+	}
 	// Release NWG scratch buffers
 	if b.nwgPartialsBuf != nil {
 		C.metal_release(b.nwgPartialsBuf)
+		b.nwgPartialsBuf = nil
 	}
 	if b.nwgCountersBuf != nil {
 		C.metal_release(b.nwgCountersBuf)
+		b.nwgCountersBuf = nil
 	}
 	if b.library != nil {
 		C.metal_release(b.library)
+		b.library = nil
 	}
 	if b.queue != nil {
 		C.metal_release(b.queue)
+		b.queue = nil
 	}
 	if b.device != nil {
 		C.metal_release(b.device)
+		b.device = nil
 	}
 }
 
@@ -458,24 +491,33 @@ func (b *Backend) Alloc(bytes int) tensor.DevicePtr {
 		start = time.Now()
 	}
 
-	// Check if we have a buffer of this exact size in the pool
-	if buffers, ok := b.pool.available[bytes]; ok && len(buffers) > 0 {
+	b.bufMu.Lock()
+	// Check if we have a live buffer of this exact size in the pool
+	for buffers, ok := b.pool.available[bytes]; ok && len(buffers) > 0; buffers = b.pool.available[bytes] {
 		// Pop from available pool
 		buf := buffers[len(buffers)-1]
 		b.pool.available[bytes] = buffers[:len(buffers)-1]
+		if _, live := b.liveBuffers[buf]; !live {
+			continue
+		}
 		b.pool.inUse = append(b.pool.inUse, buf)
+		b.bufMu.Unlock()
 		if profiling {
 			b.profiler.RecordAlloc(bytes, true, time.Since(start))
 		}
 		return tensor.NewDevicePtr(tensor.Metal, uintptr(buf))
 	}
+	b.bufMu.Unlock()
 
 	// No pooled buffer available, allocate new one
 	buf := C.metal_alloc_buffer(b.device, C.size_t(bytes))
 	if buf == nil {
 		return tensor.DevicePtr{}
 	}
+	b.bufMu.Lock()
+	b.liveBuffers[buf] = struct{}{}
 	b.pool.inUse = append(b.pool.inUse, buf)
+	b.bufMu.Unlock()
 	if profiling {
 		b.profiler.RecordAlloc(bytes, false, time.Since(start))
 	}
@@ -488,6 +530,9 @@ func (b *Backend) AllocPermanent(bytes int) tensor.DevicePtr {
 	if buf == nil {
 		return tensor.DevicePtr{}
 	}
+	b.bufMu.Lock()
+	b.liveBuffers[buf] = struct{}{}
+	b.bufMu.Unlock()
 	return tensor.NewDevicePtr(tensor.Metal, uintptr(buf))
 }
 
@@ -501,13 +546,26 @@ func (b *Backend) Free(ptr tensor.DevicePtr) {
 	if b.scratch != nil && b.scratch.Contains(ptr) {
 		return
 	}
-	C.metal_release(unsafe.Pointer(ptr.Addr()))
+	buf := unsafe.Pointer(ptr.Addr())
+	b.bufMu.Lock()
+	if _, live := b.liveBuffers[buf]; !live {
+		b.bufMu.Unlock()
+		return
+	}
+	delete(b.liveBuffers, buf)
+	b.bufMu.Unlock()
+	C.metal_release(buf)
 }
 
 // ResetPool returns all in-use buffers to the pool for reuse.
 // Call this at the start of each forward pass.
 func (b *Backend) ResetPool() {
+	b.bufMu.Lock()
+	defer b.bufMu.Unlock()
 	for _, buf := range b.pool.inUse {
+		if _, live := b.liveBuffers[buf]; !live {
+			continue
+		}
 		// Get buffer size to categorize it
 		size := int(C.metal_buffer_size(buf))
 		b.pool.available[size] = append(b.pool.available[size], buf)

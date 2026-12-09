@@ -8678,7 +8678,11 @@ kernel void sdpa_flash_decode_f16_nwg(
     device const half* K [[buffer(1)]],         // [numKVHeads, maxSeqLen, headDim] in FP16
     device const half* V [[buffer(2)]],         // [numKVHeads, maxSeqLen, headDim] in FP16
     device half* out [[buffer(3)]],             // [numQHeads, headDim] in FP16
+#if defined(__HAVE_COHERENT__)
+    device coherent(device) float* partials [[buffer(4)]], // [numQHeads * numTGs, 2 + headDim] temp
+#else
     device float* partials [[buffer(4)]],       // [numQHeads * numTGs, 2 + headDim] temp
+#endif
     device atomic_uint* counters [[buffer(5)]], // [numQHeads] atomic counters
     constant int& kvLen [[buffer(6)]],
     constant int& numQHeads [[buffer(7)]],
@@ -8719,6 +8723,12 @@ kernel void sdpa_flash_decode_f16_nwg(
             for (int e = 0; e < headDim; e++) {
                 partials[partialBase + 2 + e] = 0.0f;
             }
+            // Device-scope fence so empty partial writes are visible before signaling
+#if defined(__HAVE_ATOMIC_FENCE__) && defined(__HAVE_PARTIAL_ORDER_ATOMIC__)
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+#elif defined(__HAVE_ATOMIC_FENCE__)
+            atomic_thread_fence(mem_flags::mem_device, memory_order_relaxed, thread_scope_device);
+#endif
             // Signal completion
             atomic_fetch_add_explicit(&counters[qHead], 1, memory_order_relaxed);
         }
@@ -8867,25 +8877,34 @@ kernel void sdpa_flash_decode_f16_nwg(
             partials[partialBase + 2 + threadBase + e] = tg_result[e];
         }
 
-        // Memory fence: ensure partial writes are visible before counter increment
-        threadgroup_barrier(mem_flags::mem_device);
+        // Ensure all lanes in simdgroup 0 finish writing partials before signaling,
+        // and issue a device-scope fence so other threadgroups observe the writes.
+        // Note: use simdgroup_barrier (not threadgroup_barrier) inside `if (simd_group == 0)`.
+        simdgroup_barrier(mem_flags::mem_device);
+#if defined(__HAVE_ATOMIC_FENCE__) && defined(__HAVE_PARTIAL_ORDER_ATOMIC__)
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+#elif defined(__HAVE_ATOMIC_FENCE__)
+        atomic_thread_fence(mem_flags::mem_device, memory_order_relaxed, thread_scope_device);
+#endif
 
         // Atomic increment: last TG to arrive does the cross-TG merge
+        uint completed = 0;
         if (simd_lane == 0) {
-            uint completed = atomic_fetch_add_explicit(&counters[qHead], 1, memory_order_relaxed);
-
-            // Store in shared so all threads in SG0 can see it
-            sg_maxs[0] = as_type<float>(completed);
+            completed = atomic_fetch_add_explicit(&counters[qHead], 1, memory_order_relaxed);
         }
 
-        // Broadcast completed count to all threads in simdgroup 0
-        uint completed = as_type<uint>(sg_maxs[0]);
+        // Broadcast completed count cleanly to all lanes in simdgroup 0
+        completed = simd_broadcast(completed, 0);
 
         if (completed == uint(numTGs - 1)) {
-            // We are the last TG — merge all partials
-            // First, device memory fence to see all other TGs' writes
-            // (atomic_fetch_add with relaxed ordering doesn't guarantee visibility)
-            threadgroup_barrier(mem_flags::mem_device);
+            // We are the last TG — merge all partials.
+            // Device-scope fence ensures visibility of all other TGs' partial writes.
+#if defined(__HAVE_ATOMIC_FENCE__) && defined(__HAVE_PARTIAL_ORDER_ATOMIC__)
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+#elif defined(__HAVE_ATOMIC_FENCE__)
+            atomic_thread_fence(mem_flags::mem_device, memory_order_relaxed, thread_scope_device);
+#endif
+            simdgroup_barrier(mem_flags::mem_device);
 
             float global_max = -INFINITY;
             int baseIdx = qHead * numTGs;
@@ -10870,8 +10889,9 @@ void metal_copy_buffer_batched(void* queue, void* srcBuffer, size_t srcOffset,
 
         id<MTLBlitCommandEncoder> blit = [g_batchCmdBuffer blitCommandEncoder];
         [blit copyFromBuffer:src sourceOffset:srcOffset toBuffer:dst destinationOffset:dstOffset size:size];
-        // Ensure dst buffer is visible to subsequent compute encoder
-        [blit synchronizeResource:dst];
+        // Note: all buffers use MTLResourceStorageModeShared (unified memory);
+        // synchronizeResource: is only for Managed storage and deprecated in macOS 27.0.
+        // Sequential encoders on the same command buffer guarantee GPU visibility.
         [blit endEncoding];
 
         // Resume compute encoding on the same command buffer

@@ -1,3 +1,5 @@
+//go:build metal && darwin && cgo
+
 package metal
 
 import (

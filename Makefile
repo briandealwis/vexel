@@ -7,6 +7,26 @@ GOGET=$(GOCMD) get
 BINARY_NAME=vexel
 METAL_TAGS=-tags metal
 
+# On macOS, detect an Xcode vs. CommandLineTools SDK mismatch (e.g. Xcode 26.x
+# selected on macOS 27+ where CLT's MacOSX.sdk uses arm64e.x1-macos that older
+# Xcode ld/tapi cannot parse) and fall back to CommandLineTools when neither
+# DEVELOPER_DIR nor SDKROOT is explicitly set.
+ifeq ($(shell uname -s),Darwin)
+ifndef DEVELOPER_DIR
+ifndef SDKROOT
+_XCODE_DEV_DIR := $(shell xcode-select -p 2>/dev/null)
+_XCRUN_SDK_PATH := $(shell xcrun --show-sdk-path 2>/dev/null)
+ifneq ($(findstring /Library/Developer/CommandLineTools,$(_XCRUN_SDK_PATH)),)
+ifeq ($(findstring /Library/Developer/CommandLineTools,$(_XCODE_DEV_DIR)),)
+ifneq ($(wildcard /Library/Developer/CommandLineTools/usr/bin/clang),)
+export DEVELOPER_DIR := /Library/Developer/CommandLineTools
+endif
+endif
+endif
+endif
+endif
+endif
+
 # Default target
 all: test build
 

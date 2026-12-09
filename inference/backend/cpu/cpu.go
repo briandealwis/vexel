@@ -22,11 +22,16 @@ var _ backend.SoftCapAttentionOps = (*CPUBackend)(nil)
 var _ backend.ScaledRoPEOps = (*CPUBackend)(nil)
 
 // CPUBackend implements the Backend interface using CPU execution.
-type CPUBackend struct{}
+type CPUBackend struct {
+	mu     sync.Mutex
+	allocs map[uintptr][]byte
+}
 
 // NewBackend creates a new CPU backend.
 func NewCPUBackend() *CPUBackend {
-	return &CPUBackend{}
+	return &CPUBackend{
+		allocs: make(map[uintptr][]byte),
+	}
 }
 
 // Device returns the CPU device description.
@@ -43,14 +48,27 @@ func (b *CPUBackend) Alloc(bytes int) tensor.DevicePtr {
 	if bytes <= 0 {
 		return tensor.DevicePtr{}
 	}
-	// Allocate aligned memory for better performance
+	// Allocate aligned memory and retain the Go slice so the GC cannot collect
+	// it while referenced only via DevicePtr's uintptr (including across cgo calls).
 	data := make([]byte, bytes)
-	return tensor.NewDevicePtr(tensor.CPU, uintptr(unsafe.Pointer(&data[0])))
+	addr := uintptr(unsafe.Pointer(&data[0]))
+	b.mu.Lock()
+	if b.allocs == nil {
+		b.allocs = make(map[uintptr][]byte)
+	}
+	b.allocs[addr] = data
+	b.mu.Unlock()
+	return tensor.NewDevicePtr(tensor.CPU, addr)
 }
 
-// Free is a no-op on CPU (GC handles it).
+// Free releases the retained Go slice reference for a CPU allocation.
 func (b *CPUBackend) Free(ptr tensor.DevicePtr) {
-	// No-op: Go GC handles CPU memory
+	if ptr.IsNil() {
+		return
+	}
+	b.mu.Lock()
+	delete(b.allocs, ptr.Addr())
+	b.mu.Unlock()
 }
 
 // ToDevice is a no-op on CPU (memory is already accessible).
