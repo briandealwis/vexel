@@ -1292,15 +1292,15 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 		profileOp("Wqkv", func() {
 			if !b.Wqkv.DevicePtr().IsNil() && seqLen > 1 && b.qkvDeinterleaver != nil {
 				// Fused QKV prefill path: single matmul → temp → deinterleave
-				// Uses gate+up scratch space as temp buffer (contiguous via ScratchAlloc).
-				// gateBytes+upBytes = seqLen*intermediateSize*4*2 ≥ seqLen*qkvDim*4 for all models.
+				// Uses fusedMLPTempPtr (seqLen*intermediateSize*2*4 >= seqLen*qkvDim*4),
+				// which is a single contiguous buffer even without ScratchAlloc.
 				qkvDim := b.Wqkv.Shape().Dims()[0]
-				b.matMulTransposedWithBias(normOutPtr, b.Wqkv, b.WqkvBias, gatePtr, seqLen, qkvDim, hiddenSize)
-				// Barrier: deinterleave reads gatePtr written by fused matmul
+				b.matMulTransposedWithBias(normOutPtr, b.Wqkv, b.WqkvBias, fusedMLPTempPtr, seqLen, qkvDim, hiddenSize)
+				// Barrier: deinterleave reads fusedMLPTempPtr written by fused matmul
 				barrier()
 				qDim := numHeads * headDim
 				kvDim := numKVHeads * headDim
-				b.qkvDeinterleaver.DeinterleaveQKV(gatePtr, qPtr, kPtr, vPtr, seqLen, qDim, kvDim)
+				b.qkvDeinterleaver.DeinterleaveQKV(fusedMLPTempPtr, qPtr, kPtr, vPtr, seqLen, qDim, kvDim)
 			} else if !b.Wqkv.DevicePtr().IsNil() {
 				// Fused QKV decode path (seqLen==1): output lands directly in Q|K|V scratch
 				qkvDim := b.Wqkv.Shape().Dims()[0]
