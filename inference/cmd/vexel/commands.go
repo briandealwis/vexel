@@ -275,11 +275,13 @@ func runGenerate(globals GlobalFlags, args []string) error {
 		return fmt.Errorf("--prompt is required")
 	}
 
+	totalStart := time.Now()
 	model, tok, gpuBackend, err := initModel(globals.Model, globals.Tokenizer, gf.MaxTokens, globals.Verbose)
 	if err != nil {
 		return err
 	}
 	defer gpuBackend.Close()
+	loadDuration := time.Since(totalStart)
 
 	samplerCfg := sampler.DefaultConfig()
 	samplerCfg.Temperature = float32(gf.Temperature)
@@ -344,13 +346,17 @@ func runGenerate(globals GlobalFlags, args []string) error {
 		fmt.Println()
 	}
 
-	if globals.Verbose > 0 {
+	if globals.Stats || gf.Stats || globals.Verbose > 0 {
 		m := baseSched.Metrics()
-		log.Printf("[%d tokens | prefill: %.1f tok/s | decode: %.1f tok/s]",
-			tokenCount, m.PrefillTokensPerSecond(), m.TokensPerSecond())
+		totalDuration := time.Since(totalStart)
+		fmt.Fprintf(os.Stderr, "[stats] load: %.1f ms | prefill: %d tok (%.1f ms, %.1f tok/s) | decode: %d tok (%.1f ms, %.1f tok/s) | total: %.1f ms\n",
+			float64(loadDuration.Microseconds())/1000.0,
+			m.PrefillTokens, float64(m.PrefillTime.Microseconds())/1000.0, m.PrefillTokensPerSecond(),
+			m.DecodeTokens, float64(m.DecodeTime.Microseconds())/1000.0, m.TokensPerSecond(),
+			float64(totalDuration.Microseconds())/1000.0)
 		if specSched != nil {
 			sm := specSched.SpecMetrics()
-			log.Printf("[speculative: acceptance=%.1f%% speedup=%.1fx generated=%d accepted=%d]",
+			fmt.Fprintf(os.Stderr, "[stats] speculative: acceptance=%.1f%% speedup=%.1fx generated=%d accepted=%d\n",
 				sm.AcceptanceRate()*100, sm.Speedup(), sm.DraftTokensGenerated, sm.DraftTokensAccepted)
 		}
 	}

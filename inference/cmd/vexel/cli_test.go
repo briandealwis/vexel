@@ -108,6 +108,29 @@ func TestGlobalFlags(t *testing.T) {
 	}
 }
 
+func TestStatsFlag(t *testing.T) {
+	// Global --stats flag before subcommand
+	cmd, globals, err := parseArgs([]string{"vexel", "--stats", "--model", "m.gguf", "generate", "--prompt", "hi"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cmd != "generate" {
+		t.Errorf("got cmd=%q, want generate", cmd)
+	}
+	if !globals.Stats {
+		t.Error("expected global Stats=true")
+	}
+
+	// Subcommand generate --stats flag
+	gf, err := parseGenerateFlags([]string{"--prompt", "hi", "--stats"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !gf.Stats {
+		t.Error("expected generate Stats=true")
+	}
+}
+
 func TestVerboseLevels(t *testing.T) {
 	tests := []struct {
 		name    string

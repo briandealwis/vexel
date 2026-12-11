@@ -14,6 +14,7 @@ type GlobalFlags struct {
 	Tokenizer  string // Path to tokenizer.json or GGUF
 	DraftModel string // Optional: path to draft model for speculative decoding
 	Verbose    int    // Verbosity level: 0=quiet, 1=stats/loading, >2=dump tokenizer vocab
+	Stats      bool   // Print performance statistics (load/prefill/decode timing and tok/s)
 }
 
 // validSubcommands lists the recognized subcommand names.
@@ -59,6 +60,9 @@ func parseArgs(args []string) (string, GlobalFlags, error) {
 			}
 			globals.DraftModel = args[i+1]
 			i += 2
+		case "--stats":
+			globals.Stats = true
+			i++
 		case "--verbose":
 			// Optional integer level: --verbose [N]; without N, increments verbosity.
 			if i+1 < len(args) {
@@ -143,6 +147,7 @@ type GenerateFlags struct {
 	MaxTokens   int
 	Temperature float64
 	ShowTokens  bool
+	Stats       bool
 }
 
 // parseGenerateFlags parses generate-specific flags.
@@ -153,6 +158,7 @@ func parseGenerateFlags(args []string) (GenerateFlags, error) {
 	fs.IntVar(&gf.MaxTokens, "max-tokens", 64, "Maximum tokens to generate")
 	fs.Float64Var(&gf.Temperature, "temperature", 0.0, "Sampling temperature (0=greedy)")
 	fs.BoolVar(&gf.ShowTokens, "show-tokens", false, "Dump token IDs and corresponding text")
+	fs.BoolVar(&gf.Stats, "stats", false, "Print load, prefill, and decode performance statistics")
 	if err := fs.Parse(args); err != nil {
 		return GenerateFlags{}, err
 	}
@@ -226,11 +232,13 @@ Subcommands:
 
 Subcommand flags:
   generate --show-tokens  Dump token IDs and corresponding text
+  generate --stats        Print load, prefill, and decode tok/s statistics
 
 Global flags:
   --model        Path to GGUF model file (required for serve/generate/chat)
   --tokenizer    Path to tokenizer.json (defaults to model's GGUF or folder)
   --draft-model  Path to draft model for speculative decoding (optional)
+  --stats        Print performance statistics (load/prefill/decode tok/s)
   --verbose [N]  Enable verbose logging (optional level N; >2 dumps tokenizer vocab)
 
 Examples:
