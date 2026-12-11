@@ -42,11 +42,12 @@ type GPUKVCache struct {
 
 	// Optional per-layer SSM / Gated DeltaNet recurrent states (hybrid models like Qwen 3.5 / Qwen 4).
 	// convStates[i]: [convKernel-1, qkvDim] F32 (rolling causal conv1d history)
-	// ssmStates[i]:  [numVHeads, headVDim, headKDim] F32 (recurrent delta-rule state matrix)
+	// ssmStates[i]:  [numVHeads, headVDim, headKDim] F16 (when useFP16SSM) or F32
 	convStates     []tensor.DevicePtr
 	ssmStates      []tensor.DevicePtr
 	convStateBytes int
 	ssmStateBytes  int
+	useFP16SSM     bool
 
 	// Current sequence length (same for all layers in single-sequence case)
 	seqLen int
@@ -134,8 +135,22 @@ func (c *GPUKVCache) InitSSMState(cfg ModelConfig) {
 	}
 	headVDim := cfg.SSMInnerSize / cfg.SSMTimeStepRank
 
+	// Use FP16 ssmState when FP16 KV cache is enabled and the backend supports FP16-state DeltaNet.
+	// Halves ssmState DRAM traffic per token (36 MB -> 18 MB on Qwen3.5-0.8B) with FP32 compute.
+	type f16SSMBackend interface {
+		GatedDeltaNetF16State(qkv, alpha, beta, dtBias, ssmA, ssmStateF16, out tensor.DevicePtr,
+			seqLen, numKHeads, numVHeads, headKDim, headVDim int, eps float32)
+	}
+	elemBytes := 4
+	if c.useFP16 {
+		if _, ok := c.backend.(f16SSMBackend); ok {
+			c.useFP16SSM = true
+			elemBytes = 2
+		}
+	}
+
 	c.convStateBytes = histLen * qkvDim * 4
-	c.ssmStateBytes = cfg.SSMTimeStepRank * headVDim * cfg.SSMStateSize * 4
+	c.ssmStateBytes = cfg.SSMTimeStepRank * headVDim * cfg.SSMStateSize * elemBytes
 	c.convStates = make([]tensor.DevicePtr, c.numLayers)
 	c.ssmStates = make([]tensor.DevicePtr, c.numLayers)
 
@@ -161,6 +176,11 @@ func (c *GPUKVCache) InitSSMState(cfg ModelConfig) {
 		}
 	}
 	c.backend.Sync()
+}
+
+// UseFP16SSMState returns true if Gated DeltaNet recurrent ssmStates are stored as FP16.
+func (c *GPUKVCache) UseFP16SSMState() bool {
+	return c.useFP16SSM
 }
 
 // GetSSMState returns the conv1d rolling history and recurrent state matrix for layerIdx.

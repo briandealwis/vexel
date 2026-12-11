@@ -665,71 +665,45 @@ kernel void matvec_q4_0_v2_f32(
     if (r0 >= N) return;
 
     int numBlocks = (K + Q4_BLOCK_SIZE - 1) / Q4_BLOCK_SIZE;
+    size_t rowStride = (size_t)numBlocks * Q4_BYTES_PER_BLOCK;
 
-    // Thread mapping: 2 threads per block, 16 blocks per iteration
-    // ix: block index within the 16-block chunk (0..15)
-    // il: element offset within block (0 = low half, 8 = high half)
-    short ix = simd_lane / 2;     // 0..15
+    short ix = simd_lane / 2;        // 0..15
     short il = (simd_lane % 2) * 8;  // 0 or 8
-
-    // Row pointers for NR0=4 weight rows
-    device const uchar* rows[MV2_NR0];
-    for (int row = 0; row < MV2_NR0; row++) {
-        rows[row] = (r0 + row < N) ? B + (r0 + row) * numBlocks * Q4_BYTES_PER_BLOCK : nullptr;
-    }
 
     float sumf[MV2_NR0] = {0.f, 0.f, 0.f, 0.f};
 
-    // Process MV2_NQ=16 blocks per iteration
     for (int ib0 = ix; ib0 < numBlocks; ib0 += MV2_NQ) {
         int base_k = ib0 * Q4_BLOCK_SIZE + il;
 
-        // Load 16 activation elements into registers (this thread's half of the block)
-        // Pre-scale activations for fused nibble-masking:
-        //   yl[i+0]  = yb[i]      (multiplied by low nibble mask 0x000F)
-        //   yl[i+1]  = yb[i+1]/256 (multiplied by mask 0x0F00 = nibble at bit 8)
-        //   yl[i+8]  = yb[i+16]/16  (multiplied by mask 0x00F0 = nibble at bit 4)
-        //   yl[i+9]  = yb[i+17]/4096 (multiplied by mask 0xF000 = nibble at bit 12)
-        device const float* yb = A + base_k;
-        float yl[16];
-        float sumy0 = 0.f, sumy1 = 0.f;
+        // Coalesced float4 activation loads + shift-free fused nibble-masking (packed_ushort4)
+        device const float4* yb4 = (device const float4*)(A + base_k);
+        float4 a0 = yb4[0];
+        float4 a1 = yb4[1];
+        float4 a2 = yb4[4];
+        float4 a3 = yb4[5];
 
-        for (short i = 0; i < 8; i += 2) {
-            sumy0  += yb[i + 0] + yb[i + 1];
-            yl[i+0] = yb[i + 0];
-            yl[i+1] = yb[i + 1] / 256.f;
+        float sumy = (a0.x + a0.y + a0.z + a0.w) + (a1.x + a1.y + a1.z + a1.w) +
+                     (a2.x + a2.y + a2.z + a2.w) + (a3.x + a3.y + a3.z + a3.w);
 
-            sumy1  += yb[i + 16] + yb[i + 17];
-            yl[i+8] = yb[i + 16] / 16.f;
-            yl[i+9] = yb[i + 17] / 4096.f;
-        }
+        float4 y_l0 = float4(a0.x, a0.z, a1.x, a1.z);
+        float4 y_l1 = float4(a0.y, a0.w, a1.y, a1.w) * (1.0f / 256.0f);
+        float4 y_h0 = float4(a2.x, a2.z, a3.x, a3.z) * (1.0f / 16.0f);
+        float4 y_h1 = float4(a2.y, a2.w, a3.y, a3.w) * (1.0f / 4096.0f);
 
-        float sumy = sumy0 + sumy1;
-
-        // For each of NR0=4 rows, compute dot product using fused nibble masking
+        device const uchar* bp = B + (size_t)r0 * rowStride + (size_t)ib0 * Q4_BYTES_PER_BLOCK;
         for (short row = 0; row < MV2_NR0; row++) {
-            if (!rows[row]) continue;
-
-            device const uchar* blockPtr = rows[row] + ib0 * Q4_BYTES_PER_BLOCK;
-            float d = float(as_type<half>(*((device const ushort*)blockPtr)));
-
-            // uint16_t reads: each uint16 contains 4 nibbles (2 bytes = 2 elements low + 2 elements high)
-            // qs data starts at byte 2 (after 2-byte half scale); il=0/8 gives byte offset into 16-byte qs array
-            device const ushort* qs = (device const ushort*)(blockPtr + 2 + il);
-
-            float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
-            for (short i = 0; i < 8; i += 2) {
-                acc0 += yl[i + 0] * (qs[i / 2] & 0x000F);
-                acc1 += yl[i + 1] * (qs[i / 2] & 0x0F00);
-                acc2 += yl[i + 8] * (qs[i / 2] & 0x00F0);
-                acc3 += yl[i + 9] * (qs[i / 2] & 0xF000);
-            }
-
-            sumf[row] += d * (sumy * -8.f + acc0 + acc1 + acc2 + acc3);
+            if (r0 + row >= N) break;
+            float d = float(as_type<half>(*((device const ushort*)bp)));
+            ushort4 qv = *(device const packed_ushort4*)(bp + 2 + il);
+            float acc = dot(y_l0, float4(qv & 0x000F))
+                      + dot(y_l1, float4(qv & 0x0F00))
+                      + dot(y_h0, float4(qv & 0x00F0))
+                      + dot(y_h1, float4(qv & 0xF000));
+            sumf[row] += d * (sumy * -8.f + acc);
+            bp += rowStride;
         }
     }
 
-    // Simdgroup reduction and output
     for (short row = 0; row < MV2_NR0; row++) {
         float tot = simd_sum(sumf[row]);
         if (simd_lane == 0 && r0 + row < N) {
@@ -754,46 +728,39 @@ kernel void matvec_q4_0_v2_add_f32(
     if (r0 >= N) return;
 
     int numBlocks = (K + Q4_BLOCK_SIZE - 1) / Q4_BLOCK_SIZE;
+    size_t rowStride = (size_t)numBlocks * Q4_BYTES_PER_BLOCK;
     short ix = simd_lane / 2;
     short il = (simd_lane % 2) * 8;
-
-    device const uchar* rows[MV2_NR0];
-    for (int row = 0; row < MV2_NR0; row++) {
-        rows[row] = (r0 + row < N) ? B + (r0 + row) * numBlocks * Q4_BYTES_PER_BLOCK : nullptr;
-    }
 
     float sumf[MV2_NR0] = {0.f, 0.f, 0.f, 0.f};
 
     for (int ib0 = ix; ib0 < numBlocks; ib0 += MV2_NQ) {
         int base_k = ib0 * Q4_BLOCK_SIZE + il;
-        device const float* yb = A + base_k;
-        float yl[16];
-        float sumy0 = 0.f, sumy1 = 0.f;
+        device const float4* yb4 = (device const float4*)(A + base_k);
+        float4 a0 = yb4[0];
+        float4 a1 = yb4[1];
+        float4 a2 = yb4[4];
+        float4 a3 = yb4[5];
 
-        for (short i = 0; i < 8; i += 2) {
-            sumy0  += yb[i + 0] + yb[i + 1];
-            yl[i+0] = yb[i + 0];
-            yl[i+1] = yb[i + 1] / 256.f;
-            sumy1  += yb[i + 16] + yb[i + 17];
-            yl[i+8] = yb[i + 16] / 16.f;
-            yl[i+9] = yb[i + 17] / 4096.f;
-        }
-        float sumy = sumy0 + sumy1;
+        float sumy = (a0.x + a0.y + a0.z + a0.w) + (a1.x + a1.y + a1.z + a1.w) +
+                     (a2.x + a2.y + a2.z + a2.w) + (a3.x + a3.y + a3.z + a3.w);
 
+        float4 y_l0 = float4(a0.x, a0.z, a1.x, a1.z);
+        float4 y_l1 = float4(a0.y, a0.w, a1.y, a1.w) * (1.0f / 256.0f);
+        float4 y_h0 = float4(a2.x, a2.z, a3.x, a3.z) * (1.0f / 16.0f);
+        float4 y_h1 = float4(a2.y, a2.w, a3.y, a3.w) * (1.0f / 4096.0f);
+
+        device const uchar* bp = B + (size_t)r0 * rowStride + (size_t)ib0 * Q4_BYTES_PER_BLOCK;
         for (short row = 0; row < MV2_NR0; row++) {
-            if (!rows[row]) continue;
-            device const uchar* blockPtr = rows[row] + ib0 * Q4_BYTES_PER_BLOCK;
-            float d = float(as_type<half>(*((device const ushort*)blockPtr)));
-            device const ushort* qs = (device const ushort*)(blockPtr + 2 + il);
-
-            float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
-            for (short i = 0; i < 8; i += 2) {
-                acc0 += yl[i + 0] * (qs[i / 2] & 0x000F);
-                acc1 += yl[i + 1] * (qs[i / 2] & 0x0F00);
-                acc2 += yl[i + 8] * (qs[i / 2] & 0x00F0);
-                acc3 += yl[i + 9] * (qs[i / 2] & 0xF000);
-            }
-            sumf[row] += d * (sumy * -8.f + acc0 + acc1 + acc2 + acc3);
+            if (r0 + row >= N) break;
+            float d = float(as_type<half>(*((device const ushort*)bp)));
+            ushort4 qv = *(device const packed_ushort4*)(bp + 2 + il);
+            float acc = dot(y_l0, float4(qv & 0x000F))
+                      + dot(y_l1, float4(qv & 0x0F00))
+                      + dot(y_h0, float4(qv & 0x00F0))
+                      + dot(y_h1, float4(qv & 0xF000));
+            sumf[row] += d * (sumy * -8.f + acc);
+            bp += rowStride;
         }
     }
 
@@ -825,50 +792,42 @@ kernel void matvec_q4_0_v2_add2_f32(
     if (r0 >= N) return;
 
     int numBlocks = (K + Q4_BLOCK_SIZE - 1) / Q4_BLOCK_SIZE;
+    size_t rowStride = (size_t)numBlocks * Q4_BYTES_PER_BLOCK;
     short ix = simd_lane / 2;
     short il = (simd_lane % 2) * 8;
-
-    device const uchar* rows[MV2_NR0];
-    for (int row = 0; row < MV2_NR0; row++) {
-        rows[row] = (r0 + row < N) ? B + (r0 + row) * numBlocks * Q4_BYTES_PER_BLOCK : nullptr;
-    }
 
     float sumf[MV2_NR0] = {0.f, 0.f, 0.f, 0.f};
 
     for (int ib0 = ix; ib0 < numBlocks; ib0 += MV2_NQ) {
         int base_k = ib0 * Q4_BLOCK_SIZE + il;
-        device const float* yb = A + base_k;
-        float yl[16];
-        float sumy0 = 0.f, sumy1 = 0.f;
+        device const float4* yb4 = (device const float4*)(A + base_k);
+        float4 a0 = yb4[0];
+        float4 a1 = yb4[1];
+        float4 a2 = yb4[4];
+        float4 a3 = yb4[5];
 
-        for (short i = 0; i < 8; i += 2) {
-            sumy0  += yb[i + 0] + yb[i + 1];
-            yl[i+0] = yb[i + 0];
-            yl[i+1] = yb[i + 1] / 256.f;
-            sumy1  += yb[i + 16] + yb[i + 17];
-            yl[i+8] = yb[i + 16] / 16.f;
-            yl[i+9] = yb[i + 17] / 4096.f;
-        }
-        float sumy = sumy0 + sumy1;
+        float sumy = (a0.x + a0.y + a0.z + a0.w) + (a1.x + a1.y + a1.z + a1.w) +
+                     (a2.x + a2.y + a2.z + a2.w) + (a3.x + a3.y + a3.z + a3.w);
 
+        float4 y_l0 = float4(a0.x, a0.z, a1.x, a1.z);
+        float4 y_l1 = float4(a0.y, a0.w, a1.y, a1.w) * (1.0f / 256.0f);
+        float4 y_h0 = float4(a2.x, a2.z, a3.x, a3.z) * (1.0f / 16.0f);
+        float4 y_h1 = float4(a2.y, a2.w, a3.y, a3.w) * (1.0f / 4096.0f);
+
+        device const uchar* bp = B + (size_t)r0 * rowStride + (size_t)ib0 * Q4_BYTES_PER_BLOCK;
         for (short row = 0; row < MV2_NR0; row++) {
-            if (!rows[row]) continue;
-            device const uchar* blockPtr = rows[row] + ib0 * Q4_BYTES_PER_BLOCK;
-            float d = float(as_type<half>(*((device const ushort*)blockPtr)));
-            device const ushort* qs = (device const ushort*)(blockPtr + 2 + il);
-
-            float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
-            for (short i = 0; i < 8; i += 2) {
-                acc0 += yl[i + 0] * (qs[i / 2] & 0x000F);
-                acc1 += yl[i + 1] * (qs[i / 2] & 0x0F00);
-                acc2 += yl[i + 8] * (qs[i / 2] & 0x00F0);
-                acc3 += yl[i + 9] * (qs[i / 2] & 0xF000);
-            }
-            sumf[row] += d * (sumy * -8.f + acc0 + acc1 + acc2 + acc3);
+            if (r0 + row >= N) break;
+            float d = float(as_type<half>(*((device const ushort*)bp)));
+            ushort4 qv = *(device const packed_ushort4*)(bp + 2 + il);
+            float acc = dot(y_l0, float4(qv & 0x000F))
+                      + dot(y_l1, float4(qv & 0x0F00))
+                      + dot(y_h0, float4(qv & 0x00F0))
+                      + dot(y_h1, float4(qv & 0xF000));
+            sumf[row] += d * (sumy * -8.f + acc);
+            bp += rowStride;
         }
     }
 
-    // Add to output including deferred residual (attention output)
     for (short row = 0; row < MV2_NR0; row++) {
         float tot = simd_sum(sumf[row]);
         if (simd_lane == 0 && r0 + row < N) {
@@ -2059,9 +2018,6 @@ kernel void matvec_q6k_nr2_f32(
     float sumf0 = 0.0f;
     float sumf1 = 0.0f;
 
-    // Vectorized activation cache
-    float yl[16];
-
     // Thread collaboration: 2 threads per block
     // tid: 0-15 (32 lanes / 2)
     // ix: 0 or 1 (which half of block pair)
@@ -2083,82 +2039,63 @@ kernel void matvec_q6k_nr2_f32(
     short q_offset_h = 32 * ip + l0;
 
     // Row pointers
-    device const uchar* row0 = B + first_row * numBlocks * Q6K_BYTES_PER_BLOCK;
-    device const uchar* row1 = (first_row + 1 < N) ? B + (first_row + 1) * numBlocks * Q6K_BYTES_PER_BLOCK : nullptr;
+    size_t rowStride = (size_t)numBlocks * Q6K_BYTES_PER_BLOCK;
+    device const uchar* row0 = B + (size_t)first_row * rowStride;
+    device const uchar* row1 = (first_row + 1 < N) ? row0 + rowStride : nullptr;
 
     // Process blocks with stride 2 (thread collaboration)
     for (int i = ix; i < numBlocks; i += 2) {
-        // Block base pointer for row 0
-        device const uchar* blockPtr0 = row0 + i * Q6K_BYTES_PER_BLOCK;
-        device const uchar* ql0 = blockPtr0;
-        device const uchar* qh0 = blockPtr0 + 128;
-        device const char* sc0 = (device const char*)(blockPtr0 + 192);
-        float d0 = float(as_type<half>(*((device const ushort*)(blockPtr0 + 208))));
-
-        // Load vectorized activations for this block
+        // Load vectorized activations for this block (4x 128-bit float4 loads, pure FP32)
         int base_k = i * Q6K_BLOCK_SIZE + y_offset;
+        float4 y0, y1, y2, y3;
         if (base_k + 96 + 4 <= K) {
-            // Full load
-            for (short l = 0; l < 4; ++l) {
-                yl[4*l + 0] = A[base_k + l + 0];
-                yl[4*l + 1] = A[base_k + l + 32];
-                yl[4*l + 2] = A[base_k + l + 64];
-                yl[4*l + 3] = A[base_k + l + 96];
-            }
+            y0 = *(device const float4*)(A + base_k +  0);
+            y1 = *(device const float4*)(A + base_k + 32);
+            y2 = *(device const float4*)(A + base_k + 64);
+            y3 = *(device const float4*)(A + base_k + 96);
         } else {
-            // Partial load with bounds checking
-            for (short l = 0; l < 4; ++l) {
-                int k0 = base_k + l;
-                int k1 = base_k + l + 32;
-                int k2 = base_k + l + 64;
-                int k3 = base_k + l + 96;
-                yl[4*l + 0] = (k0 < K) ? A[k0] : 0.0f;
-                yl[4*l + 1] = (k1 < K) ? A[k1] : 0.0f;
-                yl[4*l + 2] = (k2 < K) ? A[k2] : 0.0f;
-                yl[4*l + 3] = (k3 < K) ? A[k3] : 0.0f;
-            }
+            y0 = float4((base_k+ 0<K)?A[base_k+ 0]:0.f, (base_k+ 1<K)?A[base_k+ 1]:0.f, (base_k+ 2<K)?A[base_k+ 2]:0.f, (base_k+ 3<K)?A[base_k+ 3]:0.f);
+            y1 = float4((base_k+32<K)?A[base_k+32]:0.f, (base_k+33<K)?A[base_k+33]:0.f, (base_k+34<K)?A[base_k+34]:0.f, (base_k+35<K)?A[base_k+35]:0.f);
+            y2 = float4((base_k+64<K)?A[base_k+64]:0.f, (base_k+65<K)?A[base_k+65]:0.f, (base_k+66<K)?A[base_k+66]:0.f, (base_k+67<K)?A[base_k+67]:0.f);
+            y3 = float4((base_k+96<K)?A[base_k+96]:0.f, (base_k+97<K)?A[base_k+97]:0.f, (base_k+98<K)?A[base_k+98]:0.f, (base_k+99<K)?A[base_k+99]:0.f);
         }
 
-        // Process row 0
+        // Process row 0 (3x 32-bit packed_uchar4 loads + FP32 float4 dots)
         {
-            device const uchar* q1 = ql0 + q_offset_l;
-            device const uchar* q2 = q1 + 32;
-            device const uchar* qh_ptr = qh0 + q_offset_h;
+            device const uchar* blockPtr0 = row0 + (size_t)i * Q6K_BYTES_PER_BLOCK;
+            device const char* sc0 = (device const char*)(blockPtr0 + 192);
+            float d0 = float(as_type<half>(*((device const ushort*)(blockPtr0 + 208))));
 
-            float4 sums = {0.f, 0.f, 0.f, 0.f};
-            for (short l = 0; l < 4; ++l) {
-                uchar qhv = qh_ptr[l];
-                sums[0] += yl[4*l + 0] * float((char)((q1[l] & 0xF) | ((qhv & kmask1) << 4)) - 32);
-                sums[1] += yl[4*l + 1] * float((char)((q2[l] & 0xF) | ((qhv & kmask2) << 2)) - 32);
-                sums[2] += yl[4*l + 2] * float((char)((q1[l] >> 4)  | ((qhv & kmask3) << 0)) - 32);
-                sums[3] += yl[4*l + 3] * float((char)((q2[l] >> 4)  | ((qhv & kmask4) >> 2)) - 32);
-            }
-            sumf0 += d0 * (sums[0] * float(sc0[is + 0]) + sums[1] * float(sc0[is + 2]) +
-                           sums[2] * float(sc0[is + 4]) + sums[3] * float(sc0[is + 6]));
+            uchar4 q1v = *(device const packed_uchar4*)(blockPtr0 + q_offset_l);
+            uchar4 q2v = *(device const packed_uchar4*)(blockPtr0 + q_offset_l + 32);
+            uchar4 qhv = *(device const packed_uchar4*)(blockPtr0 + 128 + q_offset_h);
+
+            float s0 = dot(y0, float4(char4((q1v & 0xF) | ((qhv & kmask1) << 4)) - 32));
+            float s1 = dot(y1, float4(char4((q2v & 0xF) | ((qhv & kmask2) << 2)) - 32));
+            float s2 = dot(y2, float4(char4((q1v >> 4)  | ((qhv & kmask3) << 0)) - 32));
+            float s3 = dot(y3, float4(char4((q2v >> 4)  | ((qhv & kmask4) >> 2)) - 32));
+
+            sumf0 += d0 * (s0 * float(sc0[is + 0]) + s1 * float(sc0[is + 2]) +
+                           s2 * float(sc0[is + 4]) + s3 * float(sc0[is + 6]));
         }
 
         // Process row 1 (if valid)
         if (row1) {
-            device const uchar* blockPtr1 = row1 + i * Q6K_BYTES_PER_BLOCK;
-            device const uchar* ql1 = blockPtr1;
-            device const uchar* qh1 = blockPtr1 + 128;
+            device const uchar* blockPtr1 = row1 + (size_t)i * Q6K_BYTES_PER_BLOCK;
             device const char* sc1 = (device const char*)(blockPtr1 + 192);
             float d1 = float(as_type<half>(*((device const ushort*)(blockPtr1 + 208))));
 
-            device const uchar* q1 = ql1 + q_offset_l;
-            device const uchar* q2 = q1 + 32;
-            device const uchar* qh_ptr = qh1 + q_offset_h;
+            uchar4 q1v = *(device const packed_uchar4*)(blockPtr1 + q_offset_l);
+            uchar4 q2v = *(device const packed_uchar4*)(blockPtr1 + q_offset_l + 32);
+            uchar4 qhv = *(device const packed_uchar4*)(blockPtr1 + 128 + q_offset_h);
 
-            float4 sums = {0.f, 0.f, 0.f, 0.f};
-            for (short l = 0; l < 4; ++l) {
-                uchar qhv = qh_ptr[l];
-                sums[0] += yl[4*l + 0] * float((char)((q1[l] & 0xF) | ((qhv & kmask1) << 4)) - 32);
-                sums[1] += yl[4*l + 1] * float((char)((q2[l] & 0xF) | ((qhv & kmask2) << 2)) - 32);
-                sums[2] += yl[4*l + 2] * float((char)((q1[l] >> 4)  | ((qhv & kmask3) << 0)) - 32);
-                sums[3] += yl[4*l + 3] * float((char)((q2[l] >> 4)  | ((qhv & kmask4) >> 2)) - 32);
-            }
-            sumf1 += d1 * (sums[0] * float(sc1[is + 0]) + sums[1] * float(sc1[is + 2]) +
-                           sums[2] * float(sc1[is + 4]) + sums[3] * float(sc1[is + 6]));
+            float s0 = dot(y0, float4(char4((q1v & 0xF) | ((qhv & kmask1) << 4)) - 32));
+            float s1 = dot(y1, float4(char4((q2v & 0xF) | ((qhv & kmask2) << 2)) - 32));
+            float s2 = dot(y2, float4(char4((q1v >> 4)  | ((qhv & kmask3) << 0)) - 32));
+            float s3 = dot(y3, float4(char4((q2v >> 4)  | ((qhv & kmask4) >> 2)) - 32));
+
+            sumf1 += d1 * (s0 * float(sc1[is + 0]) + s1 * float(sc1[is + 2]) +
+                           s2 * float(sc1[is + 4]) + s3 * float(sc1[is + 6]));
         }
     }
 
@@ -6558,129 +6495,102 @@ kernel void matvec_q4_0_fused_addrmsnorm_mlp_f32(
     constant int& N [[buffer(6)]],                   // Intermediate size
     constant int& K [[buffer(7)]],                   // Hidden size
     constant float& eps [[buffer(8)]],               // RMSNorm epsilon
-    threadgroup half* shared_half [[threadgroup(0)]], // K * sizeof(half) + 8 * sizeof(float)
+    threadgroup float* shared_f32 [[threadgroup(0)]], // (K + 8) * sizeof(float)
     uint gid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint simd_lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]
 ) {
-    // Phase 1: Cooperative Load, Add, & RMSNorm (identical for all TGs)
-    // Compute x_new = x + woOutput, store as FP16 in shared memory, compute RMS.
+    // 128 threads (4 simdgroups) per TG, 2 outputs per SG = 8 outputs/TG.
+    // Phase 1: Cooperative Add + RMSNorm + normWeight multiply ONCE in full FP32 into shared_f32.
     float localSumSq = 0.0f;
-    for (int i = tid; i < K; i += 256) {
+    for (int i = (int)tid; i < K; i += 128) {
         float val = x[i] + woOutput[i];
-        shared_half[i] = half(val);
+        shared_f32[i] = val;
         localSumSq += val * val;
     }
     localSumSq = simd_sum(localSumSq);
-    threadgroup float* scratch = (threadgroup float*)(shared_half + K);
+    threadgroup float* scratch = shared_f32 + K;
     if (simd_lane == 0) {
         scratch[simd_group] = localSumSq;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float totalSumSq = 0.0f;
-    if (simd_group == 0) {
-        float val = (simd_lane < 8) ? scratch[simd_lane] : 0.0f;
-        totalSumSq = simd_sum(val);
-    }
-    if (tid == 0) {
-        scratch[0] = rsqrt(totalSumSq / float(K) + eps);
+    float totalSumSq = scratch[0] + scratch[1] + scratch[2] + scratch[3];
+    float rms = rsqrt(totalSumSq / float(K) + eps);
+    for (int i = (int)tid; i < K; i += 128) {
+        shared_f32[i] = shared_f32[i] * rms * normWeight[i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float rms = scratch[0];
 
-    // Phase 2: Dual W1/W3 Matvec with RMSNorm-scaled activations + SiLU activation
-    int base_output = gid * 32 + simd_group * 4;
+    // Phase 2: Dual W1/W3 matvec using v2 2-threads-per-block packed_ushort4 fused nibble-masking.
+    // Each SG computes 2 W1 rows + 2 W3 rows = 4 Q4_0 rows total (matches v2 register sweet spot).
+    int r0 = (int)(gid * 4 + simd_group) * 2;
+    if (r0 >= N) return;
 
-    float sumGate0 = 0.0f, sumGate1 = 0.0f, sumGate2 = 0.0f, sumGate3 = 0.0f;
-    float sumUp0 = 0.0f, sumUp1 = 0.0f, sumUp2 = 0.0f, sumUp3 = 0.0f;
+    int numBlocks = (K + Q4_BLOCK_SIZE - 1) / Q4_BLOCK_SIZE;
+    size_t rowStride = (size_t)numBlocks * Q4_BYTES_PER_BLOCK;
+    short ix = simd_lane / 2;        // 0..15
+    short il = (simd_lane % 2) * 8;  // 0 or 8
 
-    int numBlocks = (K + 32 - 1) / 32;
+    float sumG0 = 0.0f, sumG1 = 0.0f;
+    float sumU0 = 0.0f, sumU1 = 0.0f;
+    bool hasR1 = (r0 + 1 < N);
 
-    // W1 (Gate) rows
-    device const uchar* w1_row0 = (base_output + 0 < N) ? W1 + (base_output + 0) * numBlocks * 18 : nullptr;
-    device const uchar* w1_row1 = (base_output + 1 < N) ? W1 + (base_output + 1) * numBlocks * 18 : nullptr;
-    device const uchar* w1_row2 = (base_output + 2 < N) ? W1 + (base_output + 2) * numBlocks * 18 : nullptr;
-    device const uchar* w1_row3 = (base_output + 3 < N) ? W1 + (base_output + 3) * numBlocks * 18 : nullptr;
+    for (int ib0 = ix; ib0 < numBlocks; ib0 += MV2_NQ) {
+        int base_k = ib0 * Q4_BLOCK_SIZE + il;
+        threadgroup const float4* f4 = (threadgroup const float4*)(shared_f32 + base_k);
+        float4 a0 = f4[0];
+        float4 a1 = f4[1];
+        float4 a2 = f4[4];
+        float4 a3 = f4[5];
 
-    // W3 (Up) rows
-    device const uchar* w3_row0 = (base_output + 0 < N) ? W3 + (base_output + 0) * numBlocks * 18 : nullptr;
-    device const uchar* w3_row1 = (base_output + 1 < N) ? W3 + (base_output + 1) * numBlocks * 18 : nullptr;
-    device const uchar* w3_row2 = (base_output + 2 < N) ? W3 + (base_output + 2) * numBlocks * 18 : nullptr;
-    device const uchar* w3_row3 = (base_output + 3 < N) ? W3 + (base_output + 3) * numBlocks * 18 : nullptr;
+        float sumy = (a0.x + a0.y + a0.z + a0.w) + (a1.x + a1.y + a1.z + a1.w) +
+                     (a2.x + a2.y + a2.z + a2.w) + (a3.x + a3.y + a3.z + a3.w);
+        float neg8 = sumy * -8.0f;
 
-    for (int block = simd_lane; block < numBlocks; block += 32) {
-        int base_k = block * 32;
-        if (base_k >= K) break;
+        float4 y_l0 = float4(a0.x, a0.z, a1.x, a1.z);
+        float4 y_l1 = float4(a0.y, a0.w, a1.y, a1.w) * (1.0f / 256.0f);
+        float4 y_h0 = float4(a2.x, a2.z, a3.x, a3.z) * (1.0f / 16.0f);
+        float4 y_h1 = float4(a2.y, a2.w, a3.y, a3.w) * (1.0f / 4096.0f);
 
-        // Read normWeight for this block
-        device const float4* w_ptr = (device const float4*)(normWeight + base_k);
-        float4 w0 = w_ptr[0], w1 = w_ptr[1], w2 = w_ptr[2], w3 = w_ptr[3];
-        float4 w4 = w_ptr[4], w5 = w_ptr[5], w6 = w_ptr[6], w7 = w_ptr[7];
-
-        // Read activations from FP16 shared memory, apply RMSNorm: a = x_new * rms * weight
-        threadgroup const half4* hx_ptr = (threadgroup const half4*)(shared_half + base_k);
-        float4 a0 = float4(hx_ptr[0]) * rms * w0, a1 = float4(hx_ptr[1]) * rms * w1;
-        float4 a2 = float4(hx_ptr[2]) * rms * w2, a3 = float4(hx_ptr[3]) * rms * w3;
-        float4 a4 = float4(hx_ptr[4]) * rms * w4, a5 = float4(hx_ptr[5]) * rms * w5;
-        float4 a6 = float4(hx_ptr[6]) * rms * w6, a7 = float4(hx_ptr[7]) * rms * w7;
-
-        // Dequant + dot product for both W1 and W3
-        #define PROCESS_ROW_ANMLP(row_ptr, sum_var) \
-        if (row_ptr) { \
-            device const uchar* blockPtr = row_ptr + block * 18; \
-            float scale = as_type<half>(*((device const ushort*)blockPtr)); \
-            device const uchar* qs = blockPtr + 2; \
-            float4 q_lo_0 = float4(qs[0] & 0xF, qs[1] & 0xF, qs[2] & 0xF, qs[3] & 0xF) - 8.0f; \
-            float4 q_hi_0 = float4(qs[0] >> 4, qs[1] >> 4, qs[2] >> 4, qs[3] >> 4) - 8.0f; \
-            float4 q_lo_1 = float4(qs[4] & 0xF, qs[5] & 0xF, qs[6] & 0xF, qs[7] & 0xF) - 8.0f; \
-            float4 q_hi_1 = float4(qs[4] >> 4, qs[5] >> 4, qs[6] >> 4, qs[7] >> 4) - 8.0f; \
-            float4 q_lo_2 = float4(qs[8] & 0xF, qs[9] & 0xF, qs[10] & 0xF, qs[11] & 0xF) - 8.0f; \
-            float4 q_hi_2 = float4(qs[8] >> 4, qs[9] >> 4, qs[10] >> 4, qs[11] >> 4) - 8.0f; \
-            float4 q_lo_3 = float4(qs[12] & 0xF, qs[13] & 0xF, qs[14] & 0xF, qs[15] & 0xF) - 8.0f; \
-            float4 q_hi_3 = float4(qs[12] >> 4, qs[13] >> 4, qs[14] >> 4, qs[15] >> 4) - 8.0f; \
-            sum_var += scale * (dot(a0, q_lo_0) + dot(a4, q_hi_0) + \
-                                dot(a1, q_lo_1) + dot(a5, q_hi_1) + \
-                                dot(a2, q_lo_2) + dot(a6, q_hi_2) + \
-                                dot(a3, q_lo_3) + dot(a7, q_hi_3)); \
+        size_t off0 = (size_t)r0 * rowStride + (size_t)ib0 * Q4_BYTES_PER_BLOCK;
+        {
+            device const uchar* bp = W1 + off0;
+            float d = float(as_type<half>(*((device const ushort*)bp)));
+            ushort4 qv = *(device const packed_ushort4*)(bp + 2 + il);
+            sumG0 += d * (neg8 + dot(y_l0, float4(qv & 0x000F)) + dot(y_l1, float4(qv & 0x0F00))
+                               + dot(y_h0, float4(qv & 0x00F0)) + dot(y_h1, float4(qv & 0xF000)));
+            if (hasR1) {
+                bp += rowStride;
+                d = float(as_type<half>(*((device const ushort*)bp)));
+                qv = *(device const packed_ushort4*)(bp + 2 + il);
+                sumG1 += d * (neg8 + dot(y_l0, float4(qv & 0x000F)) + dot(y_l1, float4(qv & 0x0F00))
+                                   + dot(y_h0, float4(qv & 0x00F0)) + dot(y_h1, float4(qv & 0xF000)));
+            }
         }
-
-        PROCESS_ROW_ANMLP(w1_row0, sumGate0);
-        PROCESS_ROW_ANMLP(w1_row1, sumGate1);
-        PROCESS_ROW_ANMLP(w1_row2, sumGate2);
-        PROCESS_ROW_ANMLP(w1_row3, sumGate3);
-
-        PROCESS_ROW_ANMLP(w3_row0, sumUp0);
-        PROCESS_ROW_ANMLP(w3_row1, sumUp1);
-        PROCESS_ROW_ANMLP(w3_row2, sumUp2);
-        PROCESS_ROW_ANMLP(w3_row3, sumUp3);
-
-        #undef PROCESS_ROW_ANMLP
+        {
+            device const uchar* bp = W3 + off0;
+            float d = float(as_type<half>(*((device const ushort*)bp)));
+            ushort4 qv = *(device const packed_ushort4*)(bp + 2 + il);
+            sumU0 += d * (neg8 + dot(y_l0, float4(qv & 0x000F)) + dot(y_l1, float4(qv & 0x0F00))
+                               + dot(y_h0, float4(qv & 0x00F0)) + dot(y_h1, float4(qv & 0xF000)));
+            if (hasR1) {
+                bp += rowStride;
+                d = float(as_type<half>(*((device const ushort*)bp)));
+                qv = *(device const packed_ushort4*)(bp + 2 + il);
+                sumU1 += d * (neg8 + dot(y_l0, float4(qv & 0x000F)) + dot(y_l1, float4(qv & 0x0F00))
+                                   + dot(y_h0, float4(qv & 0x00F0)) + dot(y_h1, float4(qv & 0xF000)));
+            }
+        }
     }
 
-    // Reduce
-    sumGate0 = simd_sum(sumGate0); sumUp0 = simd_sum(sumUp0);
-    sumGate1 = simd_sum(sumGate1); sumUp1 = simd_sum(sumUp1);
-    sumGate2 = simd_sum(sumGate2); sumUp2 = simd_sum(sumUp2);
-    sumGate3 = simd_sum(sumGate3); sumUp3 = simd_sum(sumUp3);
+    sumG0 = simd_sum(sumG0); sumU0 = simd_sum(sumU0);
+    sumG1 = simd_sum(sumG1); sumU1 = simd_sum(sumU1);
 
-    // Apply SiLU(gate) * up
     if (simd_lane == 0) {
-        if (base_output + 0 < N) {
-            float sigmoid = 1.0f / (1.0f + exp(-sumGate0));
-            out[base_output + 0] = (sumGate0 * sigmoid) * sumUp0;
-        }
-        if (base_output + 1 < N) {
-            float sigmoid = 1.0f / (1.0f + exp(-sumGate1));
-            out[base_output + 1] = (sumGate1 * sigmoid) * sumUp1;
-        }
-        if (base_output + 2 < N) {
-            float sigmoid = 1.0f / (1.0f + exp(-sumGate2));
-            out[base_output + 2] = (sumGate2 * sigmoid) * sumUp2;
-        }
-        if (base_output + 3 < N) {
-            float sigmoid = 1.0f / (1.0f + exp(-sumGate3));
-            out[base_output + 3] = (sumGate3 * sigmoid) * sumUp3;
+        out[r0] = (sumG0 / (1.0f + exp(-sumG0))) * sumU0;
+        if (hasR1) {
+            out[r0 + 1] = (sumG1 / (1.0f + exp(-sumG1))) * sumU1;
         }
     }
 }
@@ -11659,8 +11569,9 @@ kernel void matvec_q4_0_fused_rmsnorm_qkv_f32(
 }
 
 // =============================================================================
-// Fast Q5_K MatVec v2: 64 threads (2 SGs x 2 rows = 4 rows/TG -> 256 TGs for N=1024),
-// zero integer divisions, 1 coalesced qh load + 4 coalesced qs loads per lane.
+// Fast Q5_K MatVec v2: 64 threads (2 SGs x 1 row = 2 rows/TG -> 512 TGs / 1024 SGs
+// for N=1024, saturating all 18 M3 Pro cores!), 16 threads/block (2 blocks/SG),
+// float4 vectorized dot products, 32-bit uint scale loads, coalesced uchar4 loads.
 // =============================================================================
 
 kernel void matvec_q5k_v2_f32(
@@ -11673,105 +11584,80 @@ kernel void matvec_q5k_v2_f32(
     uint simd_lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]
 ) {
-    int row0 = ((int)tgid * 2 + (int)simd_group) * 2;
-    int row1 = row0 + 1;
-    if (row0 >= N) return;
+    int r0 = (int)tgid * 2 + (int)simd_group;
+    if (r0 >= N) return;
 
     int numBlocks = (K + Q5K_BLOCK_SIZE - 1) / Q5K_BLOCK_SIZE;
-    device const uchar* b_row0 = B + (size_t)row0 * numBlocks * Q5K_BYTES_PER_BLOCK;
-    device const uchar* b_row1 = (row1 < N) ? B + (size_t)row1 * numBlocks * Q5K_BYTES_PER_BLOCK : nullptr;
+    size_t rowStride = (size_t)numBlocks * Q5K_BYTES_PER_BLOCK;
+    device const uchar* bRow = B + (size_t)r0 * rowStride;
+
+    int ix = (int)(simd_lane >> 4);         // 0..1
+    int ir = (int)((simd_lane >> 3) & 1);   // 0..1
+    int il = (int)(simd_lane & 7);          // 0..7
+    int hShift = ir * 4;
+    int qsOff = 48 + ir * 64 + il * 4;
+    int qhOff = 16 + il * 4;
 
     float sum0 = 0.0f;
-    float sum1 = 0.0f;
-    int lane = (int)simd_lane;
 
-    for (int block = 0; block < numBlocks; block++) {
-        int base_k = block * Q5K_BLOCK_SIZE + lane;
-        float a0 = (base_k +   0 < K) ? A[base_k +   0] : 0.0f;
-        float a1 = (base_k +  32 < K) ? A[base_k +  32] : 0.0f;
-        float a2 = (base_k +  64 < K) ? A[base_k +  64] : 0.0f;
-        float a3 = (base_k +  96 < K) ? A[base_k +  96] : 0.0f;
-        float a4 = (base_k + 128 < K) ? A[base_k + 128] : 0.0f;
-        float a5 = (base_k + 160 < K) ? A[base_k + 160] : 0.0f;
-        float a6 = (base_k + 192 < K) ? A[base_k + 192] : 0.0f;
-        float a7 = (base_k + 224 < K) ? A[base_k + 224] : 0.0f;
-
-        // Row 0
-        {
-            device const uchar* p = b_row0 + (size_t)block * Q5K_BYTES_PER_BLOCK;
-            float d  = float(as_type<half>(*((device const ushort*)p)));
-            float dm = float(as_type<half>(*((device const ushort*)(p + 2))));
-            device const uchar* sd = p + 4;
-            float s0 = float(sd[0] & 0x3F), s1 = float(sd[1] & 0x3F), s2 = float(sd[2] & 0x3F), s3 = float(sd[3] & 0x3F);
-            float m0 = float(sd[4] & 0x3F), m1 = float(sd[5] & 0x3F), m2 = float(sd[6] & 0x3F), m3 = float(sd[7] & 0x3F);
-            float s4 = float((sd[8]  & 0x0F) | ((sd[0] >> 6) << 4));
-            float s5 = float((sd[9]  & 0x0F) | ((sd[1] >> 6) << 4));
-            float s6 = float((sd[10] & 0x0F) | ((sd[2] >> 6) << 4));
-            float s7 = float((sd[11] & 0x0F) | ((sd[3] >> 6) << 4));
-            float m4 = float((sd[8]  >> 4)   | ((sd[4] >> 6) << 4));
-            float m5 = float((sd[9]  >> 4)   | ((sd[5] >> 6) << 4));
-            float m6 = float((sd[10] >> 4)   | ((sd[6] >> 6) << 4));
-            float m7 = float((sd[11] >> 4)   | ((sd[7] >> 6) << 4));
-
-            uchar h = p[16 + lane];
-            device const uchar* qs = p + 48 + lane;
-            uchar q01 = qs[0], q23 = qs[32], q45 = qs[64], q67 = qs[96];
-
-            float acc = 0.0f;
-            acc += a0 * s0 * float((q01 & 0x0F) | ((h & 0x01) << 4));
-            acc += a1 * s1 * float((q01 >> 4)   | ((h & 0x02) << 3));
-            acc += a2 * s2 * float((q23 & 0x0F) | ((h & 0x04) << 2));
-            acc += a3 * s3 * float((q23 >> 4)   | ((h & 0x08) << 1));
-            acc += a4 * s4 * float((q45 & 0x0F) | ((h & 0x10)     ));
-            acc += a5 * s5 * float((q45 >> 4)   | ((h & 0x20) >> 1));
-            acc += a6 * s6 * float((q67 & 0x0F) | ((h & 0x40) >> 2));
-            acc += a7 * s7 * float((q67 >> 4)   | ((h & 0x80) >> 3));
-
-            float msum = a0*m0 + a1*m1 + a2*m2 + a3*m3 + a4*m4 + a5*m5 + a6*m6 + a7*m7;
-            sum0 += d * acc - dm * msum;
+    for (int block = ix; block < numBlocks; block += 2) {
+        int base_k = block * Q5K_BLOCK_SIZE + ir * 128 + il * 4;
+        float4 a0, a1, a2, a3;
+        if (base_k + 100 <= K) {
+            a0 = *(device const float4*)(A + base_k +  0);
+            a1 = *(device const float4*)(A + base_k + 32);
+            a2 = *(device const float4*)(A + base_k + 64);
+            a3 = *(device const float4*)(A + base_k + 96);
+        } else {
+            a0 = float4((base_k+ 0<K)?A[base_k+ 0]:0.f, (base_k+ 1<K)?A[base_k+ 1]:0.f, (base_k+ 2<K)?A[base_k+ 2]:0.f, (base_k+ 3<K)?A[base_k+ 3]:0.f);
+            a1 = float4((base_k+32<K)?A[base_k+32]:0.f, (base_k+33<K)?A[base_k+33]:0.f, (base_k+34<K)?A[base_k+34]:0.f, (base_k+35<K)?A[base_k+35]:0.f);
+            a2 = float4((base_k+64<K)?A[base_k+64]:0.f, (base_k+65<K)?A[base_k+65]:0.f, (base_k+66<K)?A[base_k+66]:0.f, (base_k+67<K)?A[base_k+67]:0.f);
+            a3 = float4((base_k+96<K)?A[base_k+96]:0.f, (base_k+97<K)?A[base_k+97]:0.f, (base_k+98<K)?A[base_k+98]:0.f, (base_k+99<K)?A[base_k+99]:0.f);
         }
 
-        // Row 1
-        if (b_row1 != nullptr) {
-            device const uchar* p = b_row1 + (size_t)block * Q5K_BYTES_PER_BLOCK;
-            float d  = float(as_type<half>(*((device const ushort*)p)));
-            float dm = float(as_type<half>(*((device const ushort*)(p + 2))));
-            device const uchar* sd = p + 4;
-            float s0 = float(sd[0] & 0x3F), s1 = float(sd[1] & 0x3F), s2 = float(sd[2] & 0x3F), s3 = float(sd[3] & 0x3F);
-            float m0 = float(sd[4] & 0x3F), m1 = float(sd[5] & 0x3F), m2 = float(sd[6] & 0x3F), m3 = float(sd[7] & 0x3F);
-            float s4 = float((sd[8]  & 0x0F) | ((sd[0] >> 6) << 4));
-            float s5 = float((sd[9]  & 0x0F) | ((sd[1] >> 6) << 4));
-            float s6 = float((sd[10] & 0x0F) | ((sd[2] >> 6) << 4));
-            float s7 = float((sd[11] & 0x0F) | ((sd[3] >> 6) << 4));
-            float m4 = float((sd[8]  >> 4)   | ((sd[4] >> 6) << 4));
-            float m5 = float((sd[9]  >> 4)   | ((sd[5] >> 6) << 4));
-            float m6 = float((sd[10] >> 4)   | ((sd[6] >> 6) << 4));
-            float m7 = float((sd[11] >> 4)   | ((sd[7] >> 6) << 4));
+        float4 sa = float4(
+            a0.x + a0.y + a0.z + a0.w,
+            a1.x + a1.y + a1.z + a1.w,
+            a2.x + a2.y + a2.z + a2.w,
+            a3.x + a3.y + a3.z + a3.w);
 
-            uchar h = p[16 + lane];
-            device const uchar* qs = p + 48 + lane;
-            uchar q01 = qs[0], q23 = qs[32], q45 = qs[64], q67 = qs[96];
+        device const uchar* p = bRow + (size_t)block * Q5K_BYTES_PER_BLOCK;
+        half2 ddm = *(device const half2*)p;
+        float d  = float(ddm.x);
+        float dm = float(ddm.y);
 
-            float acc = 0.0f;
-            acc += a0 * s0 * float((q01 & 0x0F) | ((h & 0x01) << 4));
-            acc += a1 * s1 * float((q01 >> 4)   | ((h & 0x02) << 3));
-            acc += a2 * s2 * float((q23 & 0x0F) | ((h & 0x04) << 2));
-            acc += a3 * s3 * float((q23 >> 4)   | ((h & 0x08) << 1));
-            acc += a4 * s4 * float((q45 & 0x0F) | ((h & 0x10)     ));
-            acc += a5 * s5 * float((q45 >> 4)   | ((h & 0x20) >> 1));
-            acc += a6 * s6 * float((q67 & 0x0F) | ((h & 0x40) >> 2));
-            acc += a7 * s7 * float((q67 >> 4)   | ((h & 0x80) >> 3));
-
-            float msum = a0*m0 + a1*m1 + a2*m2 + a3*m3 + a4*m4 + a5*m5 + a6*m6 + a7*m7;
-            sum1 += d * acc - dm * msum;
+        uint u0 = *(device const uint*)(p + 4);
+        uint u1 = *(device const uint*)(p + 8);
+        float4 sc, mn;
+        if (ir == 0) {
+            sc = float4( u0        & 0x3F, (u0 >>  8) & 0x3F, (u0 >> 16) & 0x3F, (u0 >> 24) & 0x3F);
+            mn = float4( u1        & 0x3F, (u1 >>  8) & 0x3F, (u1 >> 16) & 0x3F, (u1 >> 24) & 0x3F);
+        } else {
+            uint u2 = *(device const uint*)(p + 12);
+            sc = float4(( u2        & 0x0F) | (((u0 >>  6) & 0x03) << 4),
+                        ((u2 >>  8) & 0x0F) | (((u0 >> 14) & 0x03) << 4),
+                        ((u2 >> 16) & 0x0F) | (((u0 >> 22) & 0x03) << 4),
+                        ((u2 >> 24) & 0x0F) | (((u0 >> 30) & 0x03) << 4));
+            mn = float4(((u2 >>  4) & 0x0F) | (((u1 >>  6) & 0x03) << 4),
+                        ((u2 >> 12) & 0x0F) | (((u1 >> 14) & 0x03) << 4),
+                        ((u2 >> 20) & 0x0F) | (((u1 >> 22) & 0x03) << 4),
+                        ((u2 >> 28) & 0x0F) | (((u1 >> 30) & 0x03) << 4));
         }
+
+        uchar4 hv  = (*(device const uchar4*)(p + qhOff)) >> hShift;
+        uchar4 q01 = *(device const uchar4*)(p + qsOff);
+        uchar4 q23 = *(device const uchar4*)(p + qsOff + 32);
+
+        float acc = dot(a0, float4((q01 & 0x0F) | ((hv & 0x01) << 4))) * sc.x
+                  + dot(a1, float4((q01 >> 4)   | ((hv & 0x02) << 3))) * sc.y
+                  + dot(a2, float4((q23 & 0x0F) | ((hv & 0x04) << 2))) * sc.z
+                  + dot(a3, float4((q23 >> 4)   | ((hv & 0x08) << 1))) * sc.w;
+        sum0 += d * acc - dm * dot(sa, mn);
     }
 
     sum0 = simd_sum(sum0);
-    sum1 = simd_sum(sum1);
     if (simd_lane == 0) {
-        C[row0] = sum0;
-        if (row1 < N) C[row1] = sum1;
+        C[r0] = sum0;
     }
 }
 
@@ -11897,6 +11783,488 @@ kernel void sigmoid_mul_f16in_f32(
     float g = clamp(gate[idx], -80.0f, 80.0f);
     out[idx] = float(x[idx]) / (1.0f + exp(-g));
 }
+
+// =============================================================================
+// FP16-State Gated DeltaNet (halves ssmState DRAM R+W: 36 MB -> 18 MB/token)
+// All recurrence math remains in full FP32; only state storage uses half/half4.
+// =============================================================================
+
+kernel void gated_delta_net_f16state_f32(
+    device const float* qkv [[buffer(0)]],
+    device const float* alpha [[buffer(1)]],
+    device const float* beta [[buffer(2)]],
+    device const float* dtBias [[buffer(3)]],
+    device const float* ssmA [[buffer(4)]],
+    device half* ssmState [[buffer(5)]],
+    device float* out [[buffer(6)]],
+    constant int& seqLen [[buffer(7)]],
+    constant int& numKHeads [[buffer(8)]],
+    constant int& numVHeads [[buffer(9)]],
+    constant int& headKDim [[buffer(10)]],
+    constant int& headVDim [[buffer(11)]],
+    constant float& eps [[buffer(12)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]
+) {
+    int vd = (int)gid.x * GDN_SG_PER_TG + (int)simd_group;
+    int vh = (int)gid.y;
+    if (vh >= numVHeads || vd >= headVDim) return;
+
+    int vPerK = numVHeads / numKHeads;
+    int kh = vh / vPerK;
+    int keyDim = numKHeads * headKDim;
+    int valueDim = numVHeads * headVDim;
+    int qkvDim = 2 * keyDim + valueDim;
+    int dimsPerThread = (headKDim + 31) / 32;
+    float qScale = rsqrt(float(headKDim));
+    float aMul = ssmA[vh];
+    float bias = dtBias[vh];
+
+    int stateRowBase = (vh * headVDim + vd) * headKDim;
+    float s_reg[8];
+    for (int i = 0; i < dimsPerThread; i++) {
+        int kd = (int)simd_lane + i * 32;
+        s_reg[i] = (kd < headKDim) ? float(ssmState[stateRowBase + kd]) : 0.0f;
+    }
+
+    for (int t = 0; t < seqLen; t++) {
+        float aIn = alpha[t * numVHeads + vh] + bias;
+        float sp = (aIn > 20.0f) ? aIn : log(1.0f + exp(clamp(aIn, -80.0f, 20.0f)));
+        float decay = exp(clamp(aMul * sp, -80.0f, 80.0f));
+        float bIn = clamp(beta[t * numVHeads + vh], -80.0f, 80.0f);
+        float bVal = 1.0f / (1.0f + exp(-bIn));
+
+        int tBase = t * qkvDim;
+        int qBase = tBase + kh * headKDim;
+        int kBase = tBase + keyDim + kh * headKDim;
+        float vVal = qkv[tBase + 2 * keyDim + vh * headVDim + vd];
+
+        float q_reg[8];
+        float k_reg[8];
+        float qSq = 0.0f;
+        float kSq = 0.0f;
+        for (int i = 0; i < dimsPerThread; i++) {
+            int kd = (int)simd_lane + i * 32;
+            float qv = (kd < headKDim) ? qkv[qBase + kd] : 0.0f;
+            float kv = (kd < headKDim) ? qkv[kBase + kd] : 0.0f;
+            q_reg[i] = qv;
+            k_reg[i] = kv;
+            qSq += qv * qv;
+            kSq += kv * kv;
+        }
+        float qInv = rsqrt(simd_sum(qSq) + eps) * qScale;
+        float kInv = rsqrt(simd_sum(kSq) + eps);
+
+        float kvPartial = 0.0f;
+        for (int i = 0; i < dimsPerThread; i++) {
+            q_reg[i] *= qInv;
+            k_reg[i] *= kInv;
+            s_reg[i] *= decay;
+            kvPartial += s_reg[i] * k_reg[i];
+        }
+        float kvMem = simd_sum(kvPartial);
+        float delta = (vVal - kvMem) * bVal;
+
+        float yPartial = 0.0f;
+        for (int i = 0; i < dimsPerThread; i++) {
+            s_reg[i] += k_reg[i] * delta;
+            yPartial += s_reg[i] * q_reg[i];
+            s_reg[i] = float(half(s_reg[i]));
+        }
+        float yVal = simd_sum(yPartial);
+        if (simd_lane == 0) {
+            out[t * valueDim + vh * headVDim + vd] = yVal;
+        }
+    }
+
+    for (int i = 0; i < dimsPerThread; i++) {
+        int kd = (int)simd_lane + i * 32;
+        if (kd < headKDim) {
+            ssmState[stateRowBase + kd] = half(s_reg[i]);
+        }
+    }
+}
+
+// Single-dispatch fused Gated DeltaNet + RMSNorm * SiLU with FP16 ssmState (18 MB R+W, 0 extra barriers).
+kernel void gated_delta_net_norm_silu_decode_f16state_f32(
+    device const float* qkv [[buffer(0)]],
+    device const float* z [[buffer(1)]],
+    device const float* alpha [[buffer(2)]],
+    device const float* beta [[buffer(3)]],
+    device const float* dtBias [[buffer(4)]],
+    device const float* ssmA [[buffer(5)]],
+    device const float* ssmNorm [[buffer(6)]],
+    device half* ssmState [[buffer(7)]],
+    device float* out [[buffer(8)]],
+    constant int& numKHeads [[buffer(9)]],
+    constant int& numVHeads [[buffer(10)]],
+    constant int& headKDim [[buffer(11)]],
+    constant int& headVDim [[buffer(12)]],
+    constant float& eps [[buffer(13)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]
+) {
+    int vh = (int)tgid;
+    if (vh >= numVHeads) return;
+
+    int vPerK = numVHeads / numKHeads;
+    int kh = vh / vPerK;
+    int keyDim = numKHeads * headKDim;
+
+    threadgroup float4 q_sh[32];
+    threadgroup float4 k_sh[32];
+    threadgroup float y_sh[256];
+    threadgroup float sg_sums[8];
+    threadgroup float sh_decay;
+    threadgroup float sh_beta;
+
+    if (simd_group == 0) {
+        float4 q_raw = ((device const float4*)(qkv + kh * 128))[simd_lane];
+        float4 k_raw = ((device const float4*)(qkv + keyDim + kh * 128))[simd_lane];
+        float qSq = simd_sum(dot(q_raw, q_raw));
+        float kSq = simd_sum(dot(k_raw, k_raw));
+        float qInv = rsqrt(qSq + eps) * rsqrt(float(headKDim));
+        float kInv = rsqrt(kSq + eps);
+        q_sh[simd_lane] = q_raw * qInv;
+        k_sh[simd_lane] = k_raw * kInv;
+
+        if (simd_lane == 0) {
+            float aIn = alpha[vh] + dtBias[vh];
+            float sp = (aIn > 20.0f) ? aIn : log(1.0f + exp(clamp(aIn, -80.0f, 20.0f)));
+            sh_decay = exp(clamp(ssmA[vh] * sp, -80.0f, 80.0f));
+            float bIn = clamp(beta[vh], -80.0f, 80.0f);
+            sh_beta = 1.0f / (1.0f + exp(-bIn));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float4 qv = q_sh[simd_lane];
+    float4 kv = k_sh[simd_lane];
+    float decay = sh_decay;
+    float bVal = sh_beta;
+    int vBase = 2 * keyDim + vh * headVDim;
+    int stateHeadBase = vh * headVDim * 128;
+
+    for (int vd = (int)simd_group; vd < headVDim; vd += 8) {
+        device half4* sPtr = (device half4*)(ssmState + stateHeadBase + vd * 128);
+        float4 s = float4(sPtr[simd_lane]) * decay;
+        float kvMem = simd_sum(dot(s, kv));
+        float vVal = qkv[vBase + vd];
+        float delta = (vVal - kvMem) * bVal;
+        s += kv * delta;
+        sPtr[simd_lane] = half4(s);
+        float yVal = simd_sum(dot(s, qv));
+        if (simd_lane == 0) {
+            y_sh[vd] = yVal;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float yv = ((int)tid < headVDim) ? y_sh[tid] : 0.0f;
+    float sgSq = simd_sum(yv * yv);
+    if (simd_lane == 0) sg_sums[simd_group] = sgSq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float totalSq = sg_sums[0] + sg_sums[1] + sg_sums[2] + sg_sums[3] +
+                    sg_sums[4] + sg_sums[5] + sg_sums[6] + sg_sums[7];
+    float invRms = rsqrt(totalSq / float(headVDim) + eps);
+
+    if ((int)tid < headVDim) {
+        int outIdx = vh * headVDim + (int)tid;
+        float zv = z[outIdx];
+        float siluZ = zv / (1.0f + exp(-clamp(zv, -80.0f, 80.0f)));
+        out[outIdx] = (yv * invRms * ssmNorm[tid]) * siluZ;
+    }
+}
+
+// =============================================================================
+// Small-M (2 <= M <= 8) Quantized MatMul Kernels (Q4_1, Q5_K)
+// Reads each quantized weight block ONCE into registers and multiplies against
+// all M activation rows (resident in L1/L2 cache), eliminating 3-5x prefill
+// weight-read amplification.
+// =============================================================================
+
+kernel void matmul_q4_1_smallm_f32(
+    device const float* A [[buffer(0)]],
+    device const uchar* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant int& M [[buffer(3)]],
+    constant int& N [[buffer(4)]],
+    constant int& K [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]
+) {
+    int n = (int)tgid * 2 + (int)simd_group;
+    if (n >= N) return;
+
+    int numBlocks = (K + Q4_1_BLOCK_SIZE - 1) / Q4_1_BLOCK_SIZE;
+    size_t rowStride = (size_t)numBlocks * Q4_1_BYTES_PER_BLOCK;
+    device const uchar* bRow = B + (size_t)n * rowStride;
+
+    short ix = simd_lane / 2;
+    short il = (simd_lane % 2) * 8;
+
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+    float acc4 = 0.f, acc5 = 0.f, acc6 = 0.f, acc7 = 0.f;
+
+    #define Q41_SMALLM_ROW(mIdx, accVar) \
+        if (M > mIdx) { \
+            device const float4* a4 = (device const float4*)(A + (size_t)(mIdx) * K + base_k); \
+            float4 a0 = a4[0], a1 = a4[1], a2 = a4[4], a3 = a4[5]; \
+            float sumy = (a0.x+a0.y+a0.z+a0.w) + (a1.x+a1.y+a1.z+a1.w) + (a2.x+a2.y+a2.z+a2.w) + (a3.x+a3.y+a3.z+a3.w); \
+            float dotv = dot(float4(a0.x, a0.z, a1.x, a1.z), w_l0) \
+                       + dot(float4(a0.y, a0.w, a1.y, a1.w), w_l1) \
+                       + dot(float4(a2.x, a2.z, a3.x, a3.z), w_h0) \
+                       + dot(float4(a2.y, a2.w, a3.y, a3.w), w_h1); \
+            accVar += d * dotv + mv * sumy; \
+        }
+
+    for (int ib = ix; ib < numBlocks; ib += 16) {
+        device const uchar* bp = bRow + (size_t)ib * Q4_1_BYTES_PER_BLOCK;
+        half2 dm = *(device const half2*)bp;
+        float d = float(dm.x);
+        float mv = float(dm.y);
+        ushort4 qv = *(device const packed_ushort4*)(bp + 4 + il);
+
+        float4 w_l0 = float4(qv & 0x000F);
+        float4 w_l1 = float4((qv >> 8) & 0x000F);
+        float4 w_h0 = float4((qv >> 4) & 0x000F);
+        float4 w_h1 = float4(qv >> 12);
+
+        int base_k = ib * Q4_1_BLOCK_SIZE + il;
+        Q41_SMALLM_ROW(0, acc0);
+        Q41_SMALLM_ROW(1, acc1);
+        Q41_SMALLM_ROW(2, acc2);
+        Q41_SMALLM_ROW(3, acc3);
+        Q41_SMALLM_ROW(4, acc4);
+        Q41_SMALLM_ROW(5, acc5);
+        Q41_SMALLM_ROW(6, acc6);
+        Q41_SMALLM_ROW(7, acc7);
+    }
+    #undef Q41_SMALLM_ROW
+
+    #define Q41_SMALLM_OUT(mIdx, accVar) \
+        if (M > mIdx) { \
+            float tot = simd_sum(accVar); \
+            if (simd_lane == 0) C[(size_t)(mIdx) * N + n] = tot; \
+        }
+    Q41_SMALLM_OUT(0, acc0); Q41_SMALLM_OUT(1, acc1);
+    Q41_SMALLM_OUT(2, acc2); Q41_SMALLM_OUT(3, acc3);
+    Q41_SMALLM_OUT(4, acc4); Q41_SMALLM_OUT(5, acc5);
+    Q41_SMALLM_OUT(6, acc6); Q41_SMALLM_OUT(7, acc7);
+    #undef Q41_SMALLM_OUT
+}
+
+kernel void matmul_q5k_smallm_f32(
+    device const float* A [[buffer(0)]],
+    device const uchar* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant int& M [[buffer(3)]],
+    constant int& N [[buffer(4)]],
+    constant int& K [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]
+) {
+    int n = (int)tgid * 2 + (int)simd_group;
+    if (n >= N) return;
+
+    int numBlocks = (K + Q5K_BLOCK_SIZE - 1) / Q5K_BLOCK_SIZE;
+    size_t rowStride = (size_t)numBlocks * Q5K_BYTES_PER_BLOCK;
+    device const uchar* bRow = B + (size_t)n * rowStride;
+
+    int ix = (int)(simd_lane >> 4);
+    int ir = (int)((simd_lane >> 3) & 1);
+    int il = (int)(simd_lane & 7);
+    int hShift = ir * 4;
+    int qsOff = 48 + ir * 64 + il * 4;
+    int qhOff = 16 + il * 4;
+
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+    float acc4 = 0.f, acc5 = 0.f, acc6 = 0.f, acc7 = 0.f;
+
+    #define Q5K_SMALLM_ROW_FAST(mIdx, accVar) \
+        if (M > mIdx) { \
+            device const float* am = A + (size_t)(mIdx) * K + base_k; \
+            accVar += dot(*(device const float4*)(am +  0), w0) \
+                    + dot(*(device const float4*)(am + 32), w1) \
+                    + dot(*(device const float4*)(am + 64), w2) \
+                    + dot(*(device const float4*)(am + 96), w3); \
+        }
+
+    for (int block = ix; block < numBlocks; block += 2) {
+        device const uchar* p = bRow + (size_t)block * Q5K_BYTES_PER_BLOCK;
+        half2 ddm = *(device const half2*)p;
+        float d  = float(ddm.x);
+        float dm = float(ddm.y);
+
+        uint u0 = *(device const uint*)(p + 4);
+        uint u1 = *(device const uint*)(p + 8);
+        float4 sc, mn;
+        if (ir == 0) {
+            sc = float4( u0        & 0x3F, (u0 >>  8) & 0x3F, (u0 >> 16) & 0x3F, (u0 >> 24) & 0x3F);
+            mn = float4( u1        & 0x3F, (u1 >>  8) & 0x3F, (u1 >> 16) & 0x3F, (u1 >> 24) & 0x3F);
+        } else {
+            uint u2 = *(device const uint*)(p + 12);
+            sc = float4(( u2        & 0x0F) | (((u0 >>  6) & 0x03) << 4),
+                        ((u2 >>  8) & 0x0F) | (((u0 >> 14) & 0x03) << 4),
+                        ((u2 >> 16) & 0x0F) | (((u0 >> 22) & 0x03) << 4),
+                        ((u2 >> 24) & 0x0F) | (((u0 >> 30) & 0x03) << 4));
+            mn = float4(((u2 >>  4) & 0x0F) | (((u1 >>  6) & 0x03) << 4),
+                        ((u2 >> 12) & 0x0F) | (((u1 >> 14) & 0x03) << 4),
+                        ((u2 >> 20) & 0x0F) | (((u1 >> 22) & 0x03) << 4),
+                        ((u2 >> 28) & 0x0F) | (((u1 >> 30) & 0x03) << 4));
+        }
+
+        uchar4 hv  = (*(device const uchar4*)(p + qhOff)) >> hShift;
+        uchar4 q01 = *(device const uchar4*)(p + qsOff);
+        uchar4 q23 = *(device const uchar4*)(p + qsOff + 32);
+
+        float4 w0 = float4((q01 & 0x0F) | ((hv & 0x01) << 4)) * (d * sc.x) - (dm * mn.x);
+        float4 w1 = float4((q01 >> 4)   | ((hv & 0x02) << 3)) * (d * sc.y) - (dm * mn.y);
+        float4 w2 = float4((q23 & 0x0F) | ((hv & 0x04) << 2)) * (d * sc.z) - (dm * mn.z);
+        float4 w3 = float4((q23 >> 4)   | ((hv & 0x08) << 1)) * (d * sc.w) - (dm * mn.w);
+
+        int base_k = block * Q5K_BLOCK_SIZE + ir * 128 + il * 4;
+        if (base_k + 100 <= K) {
+            Q5K_SMALLM_ROW_FAST(0, acc0); Q5K_SMALLM_ROW_FAST(1, acc1);
+            Q5K_SMALLM_ROW_FAST(2, acc2); Q5K_SMALLM_ROW_FAST(3, acc3);
+            Q5K_SMALLM_ROW_FAST(4, acc4); Q5K_SMALLM_ROW_FAST(5, acc5);
+            Q5K_SMALLM_ROW_FAST(6, acc6); Q5K_SMALLM_ROW_FAST(7, acc7);
+        } else {
+            for (int m = 0; m < M; m++) {
+                device const float* am = A + (size_t)m * K;
+                float4 a0 = float4((base_k+ 0<K)?am[base_k+ 0]:0.f, (base_k+ 1<K)?am[base_k+ 1]:0.f, (base_k+ 2<K)?am[base_k+ 2]:0.f, (base_k+ 3<K)?am[base_k+ 3]:0.f);
+                float4 a1 = float4((base_k+32<K)?am[base_k+32]:0.f, (base_k+33<K)?am[base_k+33]:0.f, (base_k+34<K)?am[base_k+34]:0.f, (base_k+35<K)?am[base_k+35]:0.f);
+                float4 a2 = float4((base_k+64<K)?am[base_k+64]:0.f, (base_k+65<K)?am[base_k+65]:0.f, (base_k+66<K)?am[base_k+66]:0.f, (base_k+67<K)?am[base_k+67]:0.f);
+                float4 a3 = float4((base_k+96<K)?am[base_k+96]:0.f, (base_k+97<K)?am[base_k+97]:0.f, (base_k+98<K)?am[base_k+98]:0.f, (base_k+99<K)?am[base_k+99]:0.f);
+                float v = dot(a0, w0) + dot(a1, w1) + dot(a2, w2) + dot(a3, w3);
+                if (m == 0) acc0 += v; else if (m == 1) acc1 += v; else if (m == 2) acc2 += v; else if (m == 3) acc3 += v;
+                else if (m == 4) acc4 += v; else if (m == 5) acc5 += v; else if (m == 6) acc6 += v; else acc7 += v;
+            }
+        }
+    }
+    #undef Q5K_SMALLM_ROW_FAST
+
+    #define Q5K_SMALLM_OUT(mIdx, accVar) \
+        if (M > mIdx) { \
+            float tot = simd_sum(accVar); \
+            if (simd_lane == 0) C[(size_t)(mIdx) * N + n] = tot; \
+        }
+    Q5K_SMALLM_OUT(0, acc0); Q5K_SMALLM_OUT(1, acc1);
+    Q5K_SMALLM_OUT(2, acc2); Q5K_SMALLM_OUT(3, acc3);
+    Q5K_SMALLM_OUT(4, acc4); Q5K_SMALLM_OUT(5, acc5);
+    Q5K_SMALLM_OUT(6, acc6); Q5K_SMALLM_OUT(7, acc7);
+    #undef Q5K_SMALLM_OUT
+}
+
+// =============================================================================
+// Fused AttnNorm + Wqkv (Q4_0) + Wgate (Q4_0) for DeltaNet Decode (seqLen == 1)
+// 128 threads/TG (4 SGs x 4 rows = 16 rows/TG -> 512 TGs for 6144+2048).
+// TG 0 also writes normOut[0..K-1] so Alpha/Beta run concurrently with CausalConv1dSiLU.
+// Zero convState/exp register bloat -> runs at full Q4_0 v2 bandwidth while eliminating
+// 18 AttnNorm dispatches + 18 Wgate dispatches + 18 GPU memory barriers per token!
+// =============================================================================
+kernel void matvec_deltanet_fused_rmsnorm_qkv_gate_f32(
+    device const float* x [[buffer(0)]],
+    device const float* normWeight [[buffer(1)]],
+    device const uchar* wqkv [[buffer(2)]],
+    device const uchar* wgate [[buffer(3)]],
+    device float* qkvOut [[buffer(4)]],
+    device float* zOut [[buffer(5)]],
+    device float* normOut [[buffer(6)]],
+    constant int& qkvDim [[buffer(7)]],
+    constant int& valueDim [[buffer(8)]],
+    constant int& K [[buffer(9)]],
+    constant float& eps [[buffer(10)]],
+    threadgroup float* shared_f32 [[threadgroup(0)]], // (K + 4) * sizeof(float)
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]
+) {
+    // Phase 1: Cooperative RMSNorm(x) * normWeight -> shared_f32
+    float localSumSq = 0.0f;
+    for (int i = (int)tid; i < K; i += 128) {
+        float val = x[i];
+        shared_f32[i] = val;
+        localSumSq += val * val;
+    }
+    localSumSq = simd_sum(localSumSq);
+    threadgroup float* scratch = shared_f32 + K;
+    if (simd_lane == 0) scratch[simd_group] = localSumSq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float totalSumSq = scratch[0] + scratch[1] + scratch[2] + scratch[3];
+    float rms = rsqrt(totalSumSq / float(K) + eps);
+    for (int i = (int)tid; i < K; i += 128) {
+        float nv = shared_f32[i] * rms * normWeight[i];
+        shared_f32[i] = nv;
+        if (tgid == 0) {
+            normOut[i] = nv;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Phase 2: Select Wqkv or Wgate and run lean Q4_0 v2 (packed_ushort4, NR0=4)
+    int numTG_qkv = (qkvDim + 15) / 16;
+    bool isQKV = ((int)tgid < numTG_qkv);
+    device const uchar* B = isQKV ? wqkv : wgate;
+    device float* C = isQKV ? qkvOut : zOut;
+    int N = isQKV ? qkvDim : valueDim;
+    int localTG = isQKV ? (int)tgid : ((int)tgid - numTG_qkv);
+
+    int r0 = (localTG * 4 + (int)simd_group) * MV2_NR0;
+    if (r0 >= N) return;
+
+    int numBlocks = (K + Q4_BLOCK_SIZE - 1) / Q4_BLOCK_SIZE;
+    size_t rowStride = (size_t)numBlocks * Q4_BYTES_PER_BLOCK;
+    short ix = simd_lane / 2;
+    short il = (simd_lane % 2) * 8;
+
+    float sumf[MV2_NR0] = {0.f, 0.f, 0.f, 0.f};
+
+    for (int ib0 = ix; ib0 < numBlocks; ib0 += MV2_NQ) {
+        int base_k = ib0 * Q4_BLOCK_SIZE + il;
+        threadgroup const float4* f4 = (threadgroup const float4*)(shared_f32 + base_k);
+        float4 a0 = f4[0];
+        float4 a1 = f4[1];
+        float4 a2 = f4[4];
+        float4 a3 = f4[5];
+
+        float sumy = (a0.x + a0.y + a0.z + a0.w) + (a1.x + a1.y + a1.z + a1.w) +
+                     (a2.x + a2.y + a2.z + a2.w) + (a3.x + a3.y + a3.z + a3.w);
+        float neg8 = sumy * -8.f;
+
+        float4 y_l0 = float4(a0.x, a0.z, a1.x, a1.z);
+        float4 y_l1 = float4(a0.y, a0.w, a1.y, a1.w) * (1.0f / 256.0f);
+        float4 y_h0 = float4(a2.x, a2.z, a3.x, a3.z) * (1.0f / 16.0f);
+        float4 y_h1 = float4(a2.y, a2.w, a3.y, a3.w) * (1.0f / 4096.0f);
+
+        device const uchar* bp = B + (size_t)r0 * rowStride + (size_t)ib0 * Q4_BYTES_PER_BLOCK;
+        for (short row = 0; row < MV2_NR0; row++) {
+            if (r0 + row >= N) break;
+            float d = float(as_type<half>(*((device const ushort*)bp)));
+            ushort4 qv = *(device const packed_ushort4*)(bp + 2 + il);
+            float acc = dot(y_l0, float4(qv & 0x000F))
+                      + dot(y_l1, float4(qv & 0x0F00))
+                      + dot(y_h0, float4(qv & 0x00F0))
+                      + dot(y_h1, float4(qv & 0xF000));
+            sumf[row] += d * (neg8 + acc);
+            bp += rowStride;
+        }
+    }
+
+    for (short row = 0; row < MV2_NR0; row++) {
+        float tot = simd_sum(sumf[row]);
+        if (simd_lane == 0 && r0 + row < N) {
+            C[r0 + row] = tot;
+        }
+    }
+}
 )";
 
 // Device and queue management
@@ -11923,9 +12291,13 @@ void metal_release(void* obj) {
 }
 
 // Buffer management
+// Use MTLResourceHazardTrackingModeUntracked on Apple Silicon unified memory.
+// All synchronization is managed explicitly via command buffer boundaries (non-batch)
+// and memoryBarrierWithScope: (batch), eliminating driver-side hazard-tracking overhead.
 void* metal_alloc_buffer(void* device, size_t size) {
     id<MTLDevice> dev = (__bridge id<MTLDevice>)device;
-    id<MTLBuffer> buffer = [dev newBufferWithLength:size options:MTLResourceStorageModeShared];
+    id<MTLBuffer> buffer = [dev newBufferWithLength:size
+                                            options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
     return (void*)buffer;
 }
 
@@ -11933,9 +12305,86 @@ void* metal_alloc_buffer_nocopy(void* device, void* ptr, size_t size) {
     id<MTLDevice> dev = (__bridge id<MTLDevice>)device;
     id<MTLBuffer> buffer = [dev newBufferWithBytesNoCopy:ptr
                                                   length:size
-                                                 options:MTLResourceStorageModeShared
+                                                 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
                                              deallocator:nil];
     return (void*)buffer;
+}
+
+// Residency set management (macOS 15+)
+// Keeps all untracked buffers resident on the command queue so commandBufferWithUnretainedReferences
+// does not need per-dispatch retain/release or per-CB residency scanning.
+static id g_pendingResidencySet = nil;
+
+static inline void flush_residency_if_needed(void) {
+    if (__builtin_expect(g_pendingResidencySet != nil, 0)) {
+        if (@available(macOS 15.0, *)) {
+            [(id<MTLResidencySet>)g_pendingResidencySet commit];
+        }
+        g_pendingResidencySet = nil;
+    }
+}
+
+void* metal_create_residency_set(void* device, void* queue) {
+    if (@available(macOS 15.0, *)) {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)device;
+        id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)queue;
+        MTLResidencySetDescriptor* desc = [[MTLResidencySetDescriptor alloc] init];
+        desc.initialCapacity = 256;
+        NSError* error = nil;
+        id<MTLResidencySet> resSet = [dev newResidencySetWithDescriptor:desc error:&error];
+        [desc release];
+        if (!resSet || error) {
+            NSLog(@"Metal residency set error: %@", error);
+            return nil;
+        }
+        [resSet requestResidency];
+        [q addResidencySet:resSet];
+        return (void*)resSet;
+    }
+    return nil;
+}
+
+void metal_residency_add(void* resSetPtr, void* bufferPtr) {
+    if (!resSetPtr || !bufferPtr) return;
+    if (@available(macOS 15.0, *)) {
+        id<MTLResidencySet> resSet = (__bridge id<MTLResidencySet>)resSetPtr;
+        id<MTLAllocation> alloc = (__bridge id<MTLAllocation>)bufferPtr;
+        if (g_pendingResidencySet != nil && g_pendingResidencySet != resSet) {
+            [(id<MTLResidencySet>)g_pendingResidencySet commit];
+        }
+        [resSet addAllocation:alloc];
+        g_pendingResidencySet = resSet;
+    }
+}
+
+void metal_residency_remove(void* resSetPtr, void* bufferPtr) {
+    if (!resSetPtr || !bufferPtr) return;
+    if (@available(macOS 15.0, *)) {
+        id<MTLResidencySet> resSet = (__bridge id<MTLResidencySet>)resSetPtr;
+        id<MTLAllocation> alloc = (__bridge id<MTLAllocation>)bufferPtr;
+        [resSet removeAllocation:alloc];
+        if (g_pendingResidencySet != nil && g_pendingResidencySet != resSet) {
+            [(id<MTLResidencySet>)g_pendingResidencySet commit];
+        }
+        g_pendingResidencySet = resSet;
+    }
+}
+
+void metal_destroy_residency_set(void* resSetPtr, void* queuePtr) {
+    if (!resSetPtr) return;
+    if (@available(macOS 15.0, *)) {
+        id<MTLResidencySet> resSet = (__bridge id<MTLResidencySet>)resSetPtr;
+        if (g_pendingResidencySet == resSet) {
+            [resSet commit];
+            g_pendingResidencySet = nil;
+        }
+        if (queuePtr) {
+            id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)queuePtr;
+            [q removeResidencySet:resSet];
+        }
+        [resSet endResidency];
+        CFRelease(resSetPtr);
+    }
 }
 
 size_t metal_max_buffer_length(void* device) {
@@ -11984,11 +12433,12 @@ void metal_copy_buffer(void* queue, void* srcBuffer, size_t srcOffset,
         metal_copy_buffer_batched(queue, srcBuffer, srcOffset, dstBuffer, dstOffset, size);
         return;
     }
+    flush_residency_if_needed();
     id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)queue;
     id<MTLBuffer> src = (__bridge id<MTLBuffer>)srcBuffer;
     id<MTLBuffer> dst = (__bridge id<MTLBuffer>)dstBuffer;
 
-    id<MTLCommandBuffer> commandBuffer = [q commandBuffer];
+    id<MTLCommandBuffer> commandBuffer = [q commandBufferWithUnretainedReferences];
     id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
 
     [blit copyFromBuffer:src sourceOffset:srcOffset toBuffer:dst destinationOffset:dstOffset size:size];
@@ -12002,7 +12452,9 @@ void metal_copy_buffer(void* queue, void* srcBuffer, size_t srcOffset,
 static id<MTLCommandQueue> g_batchQueue = nil;
 static id<MTLCommandBuffer> g_batchCmdBuffer = nil;
 static id<MTLComputeCommandEncoder> g_batchEncoder = nil;
+static id<MTLFence> g_batchFence = nil;
 static int g_batchRefCount = 0;  // Nested batch reference count
+static bool g_batchDirtySinceBarrier = false; // Deduplicates consecutive/leading barriers
 
 // GPU profiling state
 static uint64_t g_gpuTotalTime = 0;
@@ -12027,23 +12479,30 @@ void metal_copy_buffer_batched(void* queue, void* srcBuffer, size_t srcOffset,
     id<MTLBuffer> dst = (__bridge id<MTLBuffer>)dstBuffer;
 
     if (g_batchEncoder != nil) {
-        // In batch mode: end compute encoder, do blit, start new compute encoder
-        // All on the same command buffer - no sync needed
+        // In batch mode with untracked resources, separate encoders (compute -> blit -> compute)
+        // must synchronize explicitly via an MTLFence so writes from prior compute dispatches
+        // are visible to the blit, and blit writes are visible to subsequent compute dispatches.
+        if (g_batchFence == nil) {
+            g_batchFence = [[g_batchQueue device] newFence];
+        }
+        [g_batchEncoder updateFence:g_batchFence];
         [g_batchEncoder endEncoding];
 
         id<MTLBlitCommandEncoder> blit = [g_batchCmdBuffer blitCommandEncoder];
+        [blit waitForFence:g_batchFence];
         [blit copyFromBuffer:src sourceOffset:srcOffset toBuffer:dst destinationOffset:dstOffset size:size];
-        // Note: all buffers use MTLResourceStorageModeShared (unified memory);
-        // synchronizeResource: is only for Managed storage and deprecated in macOS 27.0.
-        // Sequential encoders on the same command buffer guarantee GPU visibility.
+        [blit updateFence:g_batchFence];
         [blit endEncoding];
 
-        // Resume compute encoding on the same command buffer
-        g_batchEncoder = [g_batchCmdBuffer computeCommandEncoder];
+        // Resume concurrent compute encoding on the same command buffer
+        g_batchEncoder = [g_batchCmdBuffer computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        [g_batchEncoder waitForFence:g_batchFence];
+        g_batchDirtySinceBarrier = false;
     } else {
         // Not in batch mode: use standard copy
+        flush_residency_if_needed();
         id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)queue;
-        id<MTLCommandBuffer> commandBuffer = [q commandBuffer];
+        id<MTLCommandBuffer> commandBuffer = [q commandBufferWithUnretainedReferences];
         id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
         [blit copyFromBuffer:src sourceOffset:srcOffset toBuffer:dst destinationOffset:dstOffset size:size];
         [blit endEncoding];
@@ -12071,6 +12530,7 @@ void* metal_compile_library(void* device, const char* source) {
     }
 
     id<MTLLibrary> library = [dev newLibraryWithSource:src options:options error:&error];
+    [options release];
     if (error) {
         NSLog(@"Metal compile error: %@", error);
         return nil;
@@ -12078,7 +12538,8 @@ void* metal_compile_library(void* device, const char* source) {
     return (void*)library;
 }
 
-void* metal_create_pipeline(void* device, void* library, const char* functionName) {
+void* metal_create_pipeline_ex(void* device, void* library, const char* functionName,
+                               int simdMultiple, int maxThreadsPerTG, uint32_t immutableMask) {
     id<MTLDevice> dev = (__bridge id<MTLDevice>)device;
     id<MTLLibrary> lib = (__bridge id<MTLLibrary>)library;
 
@@ -12090,13 +12551,62 @@ void* metal_create_pipeline(void* device, void* library, const char* functionNam
     }
 
     NSError* error = nil;
-    id<MTLComputePipelineState> pipeline = [dev newComputePipelineStateWithFunction:function error:&error];
+    id<MTLComputePipelineState> pipeline = nil;
+    if (simdMultiple || maxThreadsPerTG > 0 || immutableMask != 0) {
+        MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
+        desc.computeFunction = function;
+        if (simdMultiple >= 1) {
+            desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+        }
+        if (maxThreadsPerTG > 0) {
+            desc.maxTotalThreadsPerThreadgroup = (NSUInteger)maxThreadsPerTG;
+            if (simdMultiple == 2) {
+                if (@available(macOS 26.0, *)) {
+                    desc.requiredThreadsPerThreadgroup = MTLSizeMake((NSUInteger)maxThreadsPerTG, 1, 1);
+                }
+            }
+        }
+        if (immutableMask != 0) {
+            for (NSUInteger idx = 0; idx < 31; idx++) {
+                if (immutableMask & (1u << idx)) {
+                    desc.buffers[idx].mutability = MTLMutabilityImmutable;
+                }
+            }
+        }
+        pipeline = [dev newComputePipelineStateWithDescriptor:desc
+                                                      options:MTLPipelineOptionNone
+                                                   reflection:nil
+                                                        error:&error];
+        [desc release];
+    } else {
+        pipeline = [dev newComputePipelineStateWithFunction:function error:&error];
+    }
+    [function release];
+
     if (error) {
-        NSLog(@"Pipeline error: %@", error);
+        NSLog(@"Pipeline error (%@): %@", name, error);
         return nil;
     }
 
     return (void*)pipeline;
+}
+
+void* metal_create_pipeline(void* device, void* library, const char* functionName) {
+    return metal_create_pipeline_ex(device, library, functionName, 0, 0, 0);
+}
+
+void metal_create_pipelines_batch(void* device, void* library,
+                                  const MetalPipelineSpec* specs,
+                                  void** outPipelines, int count) {
+    if (count <= 0) return;
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_apply((size_t)count, q, ^(size_t i) {
+        @autoreleasepool {
+            const MetalPipelineSpec* s = &specs[i];
+            outPipelines[i] = metal_create_pipeline_ex(
+                device, library, s->name, s->simdMultiple, s->maxThreadsPerTG, s->immutableMask);
+        }
+    });
 }
 
 // Synchronization
@@ -12106,6 +12616,7 @@ void metal_sync(void* commandQueue) {
     // If we're in batch mode, we need to flush the batch first
     if (is_batch_mode()) {
         // End the current batch (commit and wait)
+        flush_residency_if_needed();
         [g_batchEncoder endEncoding];
         [g_batchCmdBuffer commit];
         [g_batchCmdBuffer waitUntilCompleted];
@@ -12113,8 +12624,10 @@ void metal_sync(void* commandQueue) {
         g_gpuBatchCount++;
 
         // Start a new batch for subsequent operations
-        g_batchCmdBuffer = [g_batchQueue commandBuffer];
-        g_batchEncoder = [g_batchCmdBuffer computeCommandEncoder];
+        flush_residency_if_needed();
+        g_batchCmdBuffer = [g_batchQueue commandBufferWithUnretainedReferences];
+        g_batchEncoder = [g_batchCmdBuffer computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        g_batchDirtySinceBarrier = false;
     } else if (g_lastUnwaitedCmdBuf != nil) {
         // Wait directly on the last unwaited command buffer (no empty dummy CB needed!)
         id<MTLCommandBuffer> cb = g_lastUnwaitedCmdBuf;
@@ -12126,6 +12639,12 @@ void metal_sync(void* commandQueue) {
     // and all previous batches already waited — nothing pending on GPU!
 
     g_gpuSyncTime += mach_to_ns(mach_absolute_time() - start);
+}
+
+void metal_sync_if_pending(void* commandQueue) {
+    if (is_batch_mode() || g_lastUnwaitedCmdBuf != nil) {
+        metal_sync(commandQueue);
+    }
 }
 
 // =============================================================================
@@ -12142,10 +12661,12 @@ void metal_begin_batch(void* queuePtr) {
         g_batchRefCount++;
         return;
     }
+    flush_residency_if_needed();
     g_batchQueue = (__bridge id<MTLCommandQueue>)queuePtr;
-    g_batchCmdBuffer = [g_batchQueue commandBuffer];
-    g_batchEncoder = [g_batchCmdBuffer computeCommandEncoder];
+    g_batchCmdBuffer = [g_batchQueue commandBufferWithUnretainedReferences];
+    g_batchEncoder = [g_batchCmdBuffer computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
     g_batchRefCount = 1;
+    g_batchDirtySinceBarrier = false;
 }
 
 // End the batch - only commits when ref count reaches 0 (outermost caller).
@@ -12156,10 +12677,14 @@ void metal_end_batch(void) {
     }
     g_batchRefCount--;
     if (g_batchRefCount > 0) {
-        // Nested batch - don't commit yet, just insert a barrier for safety
-        [g_batchEncoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        // Nested batch - don't commit yet, just insert a barrier if work was encoded
+        if (g_batchDirtySinceBarrier) {
+            [g_batchEncoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            g_batchDirtySinceBarrier = false;
+        }
         return;
     }
+    flush_residency_if_needed();
     [g_batchEncoder endEncoding];
     [g_batchCmdBuffer commit];
     // Test mode: VEXEL_BATCH_WAIT=1 waits for each batch to complete
@@ -12179,15 +12704,16 @@ void metal_end_batch(void) {
     g_batchEncoder = nil;
     g_batchCmdBuffer = nil;
     g_batchQueue = nil;
+    g_batchDirtySinceBarrier = false;
 }
 
 // Insert a buffer-scope memory barrier on the current batch encoder.
-// This ensures all buffer writes from preceding dispatches are visible to subsequent reads.
-// Required when multiple dispatches share the same MTLBuffer (scratch allocator).
+// Deduplicates consecutive or leading barriers via g_batchDirtySinceBarrier.
 // No-op when not in batch mode (separate command buffers already serialize).
 void metal_memory_barrier(void) {
-    if (g_batchEncoder != nil) {
+    if (g_batchEncoder != nil && g_batchDirtySinceBarrier) {
         [g_batchEncoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        g_batchDirtySinceBarrier = false;
     }
 }
 
@@ -12218,12 +12744,14 @@ static id<MTLComputeCommandEncoder> get_encoder(id<MTLCommandQueue> queue, id<MT
     if (is_batch_mode()) {
         *cmdBufOut = nil;
         *shouldCommit = false;
+        g_batchDirtySinceBarrier = true;
         return g_batchEncoder;
     }
-    id<MTLCommandBuffer> cmdBuf = [queue commandBuffer];
+    flush_residency_if_needed();
+    id<MTLCommandBuffer> cmdBuf = [queue commandBufferWithUnretainedReferences];
     *cmdBufOut = cmdBuf;
     *shouldCommit = true;
-    return [cmdBuf computeCommandEncoder];
+    return [cmdBuf computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 }
 
 // Helper: finish encoding and possibly commit.
@@ -14390,6 +14918,9 @@ void metal_sdpa_flash_decode_f16_tiled(void* queuePtr, void* tilePipelinePtr, vo
     MTLSize tileThreadsPerGroup = MTLSizeMake(256, 1, 1);
     [encoder dispatchThreadgroups:tileThreadgroups threadsPerThreadgroup:tileThreadsPerGroup];
 
+    // Untracked partials buffer requires explicit barrier before merge dispatch
+    [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
     // === Dispatch 2: Merge kernel ===
     [encoder setComputePipelineState:mergePipeline];
     [encoder setBuffer:(__bridge id<MTLBuffer>)partials offset:partialsOff atIndex:0];
@@ -15151,14 +15682,15 @@ void metal_matvec_q4_0_fused_addrmsnorm_mlp_f32(void* queuePtr, void* pipelinePt
     [encoder setBytes:&K length:sizeof(K) atIndex:7];
     [encoder setBytes:&eps length:sizeof(eps) atIndex:8];
 
-    // FP16 shared memory: K halfs for activations + 8 floats for scratch
-    int sharedMemSize = K * sizeof(__fp16) + 8 * sizeof(float);
+    // FP32 shared memory: K floats for normalized weighted activations + 8 floats for scratch
+    int sharedMemSize = (K + 8) * sizeof(float);
     [encoder setThreadgroupMemoryLength:sharedMemSize atIndex:0];
 
-    int outputsPerTG = 32;
+    // 8 outputs per TG (4 simdgroups x 2 outputs), 128 threads
+    int outputsPerTG = 8;
     int numThreadgroups = (N + outputsPerTG - 1) / outputsPerTG;
     MTLSize threadgroups = MTLSizeMake(numThreadgroups, 1, 1);
-    MTLSize threadsPerGroup = MTLSizeMake(256, 1, 1);
+    MTLSize threadsPerGroup = MTLSizeMake(128, 1, 1);
 
     [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
     finish_encode(encoder, cmdBuffer, shouldCommit);
@@ -15973,8 +16505,8 @@ void metal_matvec_q5k_v2_f32(void* queuePtr, void* pipelinePtr,
     [encoder setBytes:&N length:sizeof(N) atIndex:3];
     [encoder setBytes:&K length:sizeof(K) atIndex:4];
 
-    // 4 outputs per threadgroup (2 simdgroups x 2), 64 threads
-    int outputsPerTG = 4;
+    // 2 outputs per threadgroup (2 simdgroups x 1 -> 512 TGs / 1024 SGs for N=1024), 64 threads
+    int outputsPerTG = 2;
     int numThreadgroups = (N + outputsPerTG - 1) / outputsPerTG;
     MTLSize threadgroups = MTLSizeMake(numThreadgroups, 1, 1);
     MTLSize threadsPerGroup = MTLSizeMake(64, 1, 1);
@@ -16239,5 +16771,162 @@ void metal_sigmoid_mul_f16in_f32(
     int numTGs = (n + tgSize - 1) / tgSize;
     [encoder dispatchThreadgroups:MTLSizeMake(numTGs, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(tgSize, 1, 1)];
+    finish_encode(encoder, cmdBuffer, shouldCommit);
+}
+
+void metal_gated_delta_net_f16state_f32(
+    void* queuePtr, void* pipelinePtr,
+    void* qkv, uint64_t qkvOff,
+    void* alpha, uint64_t alphaOff,
+    void* beta, uint64_t betaOff,
+    void* dtBias, uint64_t dtBiasOff,
+    void* ssmA, uint64_t ssmAOff,
+    void* ssmStateF16, uint64_t ssmStateOff,
+    void* out, uint64_t outOff,
+    int seqLen, int numKHeads, int numVHeads,
+    int headKDim, int headVDim, float eps) {
+    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    id<MTLCommandBuffer> cmdBuffer;
+    bool shouldCommit;
+    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
+
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)qkv offset:qkvOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)alpha offset:alphaOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)beta offset:betaOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)dtBias offset:dtBiasOff atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)ssmA offset:ssmAOff atIndex:4];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)ssmStateF16 offset:ssmStateOff atIndex:5];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:6];
+    [encoder setBytes:&seqLen length:sizeof(seqLen) atIndex:7];
+    [encoder setBytes:&numKHeads length:sizeof(numKHeads) atIndex:8];
+    [encoder setBytes:&numVHeads length:sizeof(numVHeads) atIndex:9];
+    [encoder setBytes:&headKDim length:sizeof(headKDim) atIndex:10];
+    [encoder setBytes:&headVDim length:sizeof(headVDim) atIndex:11];
+    [encoder setBytes:&eps length:sizeof(eps) atIndex:12];
+
+    int numVDGroups = (headVDim + 3) / 4;
+    MTLSize threadgroups = MTLSizeMake(numVDGroups, numVHeads, 1);
+    MTLSize threadsPerGroup = MTLSizeMake(128, 1, 1);
+    [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
+    finish_encode(encoder, cmdBuffer, shouldCommit);
+}
+
+void metal_gated_delta_net_norm_silu_decode_f16state(
+    void* queuePtr, void* gdnPipelinePtr,
+    void* qkv, uint64_t qkvOff,
+    void* z, uint64_t zOff,
+    void* alpha, uint64_t alphaOff,
+    void* beta, uint64_t betaOff,
+    void* dtBias, uint64_t dtBiasOff,
+    void* ssmA, uint64_t ssmAOff,
+    void* ssmNorm, uint64_t ssmNormOff,
+    void* ssmStateF16, uint64_t ssmStateOff,
+    void* out, uint64_t outOff,
+    int numKHeads, int numVHeads, int headKDim, int headVDim, float eps) {
+    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)gdnPipelinePtr;
+
+    id<MTLCommandBuffer> cmdBuffer;
+    bool shouldCommit;
+    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
+
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)qkv offset:qkvOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)z offset:zOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)alpha offset:alphaOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)beta offset:betaOff atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)dtBias offset:dtBiasOff atIndex:4];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)ssmA offset:ssmAOff atIndex:5];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)ssmNorm offset:ssmNormOff atIndex:6];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)ssmStateF16 offset:ssmStateOff atIndex:7];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)out offset:outOff atIndex:8];
+    [encoder setBytes:&numKHeads length:sizeof(numKHeads) atIndex:9];
+    [encoder setBytes:&numVHeads length:sizeof(numVHeads) atIndex:10];
+    [encoder setBytes:&headKDim length:sizeof(headKDim) atIndex:11];
+    [encoder setBytes:&headVDim length:sizeof(headVDim) atIndex:12];
+    [encoder setBytes:&eps length:sizeof(eps) atIndex:13];
+
+    [encoder dispatchThreadgroups:MTLSizeMake(numVHeads, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    finish_encode(encoder, cmdBuffer, shouldCommit);
+}
+
+static void dispatch_smallm_quant(
+    void* queuePtr, void* pipelinePtr,
+    void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff,
+    int M, int N, int K) {
+    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    id<MTLCommandBuffer> cmdBuffer;
+    bool shouldCommit;
+    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
+
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)A offset:AOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)B offset:BOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)C offset:COff atIndex:2];
+    [encoder setBytes:&M length:sizeof(M) atIndex:3];
+    [encoder setBytes:&N length:sizeof(N) atIndex:4];
+    [encoder setBytes:&K length:sizeof(K) atIndex:5];
+
+    int numTGs = (N + 1) / 2;
+    [encoder dispatchThreadgroups:MTLSizeMake(numTGs, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    finish_encode(encoder, cmdBuffer, shouldCommit);
+}
+
+void metal_matmul_q4_1_smallm_f32(void* queue, void* pipeline,
+    void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff,
+    int M, int N, int K) {
+    dispatch_smallm_quant(queue, pipeline, A, AOff, B, BOff, C, COff, M, N, K);
+}
+
+void metal_matmul_q5k_smallm_f32(void* queue, void* pipeline,
+    void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff,
+    int M, int N, int K) {
+    dispatch_smallm_quant(queue, pipeline, A, AOff, B, BOff, C, COff, M, N, K);
+}
+
+void metal_matvec_deltanet_fused_rmsnorm_qkv_gate_f32(
+    void* queuePtr, void* pipelinePtr,
+    void* x, uint64_t xOff,
+    void* normWeight, uint64_t normWeightOff,
+    void* wqkv, uint64_t wqkvOff,
+    void* wgate, uint64_t wgateOff,
+    void* qkvOut, uint64_t qkvOutOff,
+    void* zOut, uint64_t zOutOff,
+    void* normOut, uint64_t normOutOff,
+    int qkvDim, int valueDim, int K, float eps) {
+    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    id<MTLCommandBuffer> cmdBuffer;
+    bool shouldCommit;
+    id<MTLComputeCommandEncoder> encoder = get_encoder(queue, &cmdBuffer, &shouldCommit);
+
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)x offset:xOff atIndex:0];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)normWeight offset:normWeightOff atIndex:1];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)wqkv offset:wqkvOff atIndex:2];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)wgate offset:wgateOff atIndex:3];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)qkvOut offset:qkvOutOff atIndex:4];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)zOut offset:zOutOff atIndex:5];
+    [encoder setBuffer:(__bridge id<MTLBuffer>)normOut offset:normOutOff atIndex:6];
+    [encoder setBytes:&qkvDim length:sizeof(qkvDim) atIndex:7];
+    [encoder setBytes:&valueDim length:sizeof(valueDim) atIndex:8];
+    [encoder setBytes:&K length:sizeof(K) atIndex:9];
+    [encoder setBytes:&eps length:sizeof(eps) atIndex:10];
+
+    int sharedMemSize = (K + 4) * sizeof(float);
+    [encoder setThreadgroupMemoryLength:sharedMemSize atIndex:0];
+
+    int numTG_qkv = (qkvDim + 15) / 16;
+    int numTG_gate = (valueDim + 15) / 16;
+    [encoder dispatchThreadgroups:MTLSizeMake(numTG_qkv + numTG_gate, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     finish_encode(encoder, cmdBuffer, shouldCommit);
 }

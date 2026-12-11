@@ -597,6 +597,9 @@ func (m *ModelRuntime) decodeWithGPUKV(tokens []int, pos int, greedy bool) (tens
 		m.backend.Sync()
 		debugTensor("[GPU] After Final Norm", m.backend, lastStatePtr, hiddenSize)
 	}
+	if inBatch {
+		batcher.MemoryBarrier()
+	}
 
 	// 8. Compute Logits for last token only (M=1)
 	logitsPtr, err := allocPtr(vocabSize * 4)
@@ -767,6 +770,9 @@ func (m *ModelRuntime) DecodeEarlyExit(tokens []int, pos int, maxLayers int) (te
 
 	// 5. Final Norm + Output Head
 	m.applyFinalNorm(lastStatePtr, lastStatePtr, 1, hiddenSize)
+	if inBatch {
+		batcher.MemoryBarrier()
+	}
 
 	logitsPtr, err := allocPtr(vocabSize * 4)
 	if err != nil {
@@ -1136,6 +1142,9 @@ func (m *ModelRuntime) VerifySpeculative(tokens []int, pos int) (tensor.Tensor, 
 
 	// 6. Final Norm - apply to all positions
 	m.applyFinalNorm(statePtr, statePtr, seqLen, hiddenSize)
+	if batcher, ok := m.backend.(backend.Batcher); ok && os.Getenv("VEXEL_GPU_PROFILE") != "1" {
+		batcher.MemoryBarrier()
+	}
 
 	// 7. Compute Logits for ALL tokens
 	// Output: [seqLen, vocabSize]

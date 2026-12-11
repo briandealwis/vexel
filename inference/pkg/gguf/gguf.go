@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"unsafe"
 )
 
 // Magic number for GGUF files: "GGUF" in little-endian
@@ -148,9 +149,13 @@ type MetadataValue struct {
 	Float32    float32
 	Float64    float64
 	Bool       bool
-	String     string
-	Array      []MetadataValue
-	ArrayType  MetadataType
+	String       string
+	Array        []MetadataValue
+	StringArray  []string
+	Float32Array []float32
+	Int32Array   []int32
+	Uint32Array  []uint32
+	ArrayType    MetadataType
 }
 
 // AsString returns the value as a string if it is one.
@@ -279,11 +284,17 @@ func (f *File) Close() error {
 
 // ggufReader provides fast, buffered, reflection-free little-endian reads
 // while tracking exact byte offset from the start of the GGUF file.
+// Uses slab allocation for strings to avoid hundreds of thousands of small
+// heap allocations when parsing large tokenizer vocabularies (e.g. 248K tokens).
 type ggufReader struct {
-	br  *bufio.Reader
-	pos int64
-	buf [8]byte
+	br      *bufio.Reader
+	pos     int64
+	buf     [8]byte
+	slab    []byte
+	slabOff int
 }
+
+const ggufStringSlabSize = 4 * 1024 * 1024 // 4 MB slabs
 
 func newGGUFReader(r io.Reader) *ggufReader {
 	return &ggufReader{
@@ -337,11 +348,24 @@ func (gr *ggufReader) readString() (string, error) {
 	if length == 0 {
 		return "", nil
 	}
-	buf := make([]byte, length)
-	if err := gr.readFull(buf); err != nil {
+	n := int(length)
+	if n > ggufStringSlabSize/4 {
+		buf := make([]byte, n)
+		if err := gr.readFull(buf); err != nil {
+			return "", err
+		}
+		return unsafe.String(&buf[0], n), nil
+	}
+	if len(gr.slab)-gr.slabOff < n {
+		gr.slab = make([]byte, ggufStringSlabSize)
+		gr.slabOff = 0
+	}
+	dst := gr.slab[gr.slabOff : gr.slabOff+n]
+	if err := gr.readFull(dst); err != nil {
 		return "", err
 	}
-	return string(buf), nil
+	gr.slabOff += n
+	return unsafe.String(&dst[0], n), nil
 }
 
 func (f *File) parseHeader(r io.ReadSeeker) error {
@@ -480,51 +504,51 @@ func (f *File) readMetadataValue(gr *ggufReader) (MetadataValue, error) {
 		}
 		et := MetadataType(arrayType)
 		v.ArrayType = et
-		v.Array = make([]MetadataValue, arrayLen)
-		// Fast bulk-read paths for common large tokenizer arrays
+		// Fast typed bulk-read paths for large tokenizer arrays (avoids allocating
+		// 248K+ 72-byte MetadataValue structs that create ~30MB of GC-scanned garbage).
 		switch et {
 		case MetaTypeFloat32:
 			raw := make([]byte, arrayLen*4)
 			if err = gr.readFull(raw); err != nil {
 				return v, err
 			}
+			out := make([]float32, arrayLen)
 			for i := uint64(0); i < arrayLen; i++ {
-				v.Array[i] = MetadataValue{
-					Type:    MetaTypeFloat32,
-					Float32: math.Float32frombits(binary.LittleEndian.Uint32(raw[i*4:])),
-				}
+				out[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[i*4:]))
 			}
+			v.Float32Array = out
 		case MetaTypeInt32:
 			raw := make([]byte, arrayLen*4)
 			if err = gr.readFull(raw); err != nil {
 				return v, err
 			}
+			out := make([]int32, arrayLen)
 			for i := uint64(0); i < arrayLen; i++ {
-				v.Array[i] = MetadataValue{
-					Type:  MetaTypeInt32,
-					Int32: int32(binary.LittleEndian.Uint32(raw[i*4:])),
-				}
+				out[i] = int32(binary.LittleEndian.Uint32(raw[i*4:]))
 			}
+			v.Int32Array = out
 		case MetaTypeUint32:
 			raw := make([]byte, arrayLen*4)
 			if err = gr.readFull(raw); err != nil {
 				return v, err
 			}
+			out := make([]uint32, arrayLen)
 			for i := uint64(0); i < arrayLen; i++ {
-				v.Array[i] = MetadataValue{
-					Type:   MetaTypeUint32,
-					Uint32: binary.LittleEndian.Uint32(raw[i*4:]),
-				}
+				out[i] = binary.LittleEndian.Uint32(raw[i*4:])
 			}
+			v.Uint32Array = out
 		case MetaTypeString:
+			out := make([]string, arrayLen)
 			for i := uint64(0); i < arrayLen; i++ {
 				s, sErr := gr.readString()
 				if sErr != nil {
 					return v, sErr
 				}
-				v.Array[i] = MetadataValue{Type: MetaTypeString, String: s}
+				out[i] = s
 			}
+			v.StringArray = out
 		default:
+			v.Array = make([]MetadataValue, arrayLen)
 			for i := uint64(0); i < arrayLen; i++ {
 				elem, eErr := f.readArrayElement(gr, et)
 				if eErr != nil {
@@ -701,7 +725,11 @@ func (f *File) extractModelConfig() {
 
 	// Vocab size from tokenizer
 	if v, ok := f.Metadata["tokenizer.ggml.tokens"]; ok && v.Type == MetaTypeArray {
-		f.VocabSize = len(v.Array)
+		if len(v.StringArray) > 0 {
+			f.VocabSize = len(v.StringArray)
+		} else {
+			f.VocabSize = len(v.Array)
+		}
 	}
 }
 
@@ -849,23 +877,40 @@ func (f *File) GetTokenizerConfig() TokenizerConfigValues {
 	}
 
 	if v, ok := f.Metadata["tokenizer.ggml.tokens"]; ok && v.Type == MetaTypeArray {
-		cfg.Tokens = make([]string, len(v.Array))
-		for i, val := range v.Array {
-			cfg.Tokens[i] = val.AsString()
+		if len(v.StringArray) > 0 {
+			cfg.Tokens = v.StringArray
+		} else {
+			cfg.Tokens = make([]string, len(v.Array))
+			for i, val := range v.Array {
+				cfg.Tokens[i] = val.AsString()
+			}
 		}
 	}
 
 	if v, ok := f.Metadata["tokenizer.ggml.scores"]; ok && v.Type == MetaTypeArray {
-		cfg.Scores = make([]float32, len(v.Array))
-		for i, val := range v.Array {
-			cfg.Scores[i] = val.AsFloat32()
+		if len(v.Float32Array) > 0 {
+			cfg.Scores = v.Float32Array
+		} else {
+			cfg.Scores = make([]float32, len(v.Array))
+			for i, val := range v.Array {
+				cfg.Scores[i] = val.AsFloat32()
+			}
 		}
 	}
 
 	if v, ok := f.Metadata["tokenizer.ggml.token_type"]; ok && v.Type == MetaTypeArray {
-		cfg.TokenTypes = make([]int32, len(v.Array))
-		for i, val := range v.Array {
-			cfg.TokenTypes[i] = int32(val.AsUint32())
+		if len(v.Int32Array) > 0 {
+			cfg.TokenTypes = v.Int32Array
+		} else if len(v.Uint32Array) > 0 {
+			cfg.TokenTypes = make([]int32, len(v.Uint32Array))
+			for i, u := range v.Uint32Array {
+				cfg.TokenTypes[i] = int32(u)
+			}
+		} else {
+			cfg.TokenTypes = make([]int32, len(v.Array))
+			for i, val := range v.Array {
+				cfg.TokenTypes[i] = int32(val.AsUint32())
+			}
 		}
 	}
 

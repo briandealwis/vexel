@@ -15,6 +15,7 @@ import (
 type Tokenizer struct {
 	vocab         map[string]int
 	ids           map[int]string
+	idSlice       []string // Dense id->token table when IDs are contiguous 0..N-1 (avoids 248K map build)
 	bos           int      // Beginning of sequence token
 	eos           int      // End of sequence token
 	addBos        bool     // Whether to add BOS token to prompts (false for Phi-2, GPT-2)
@@ -36,6 +37,7 @@ func Load(path string) (*Tokenizer, error) {
 type Config struct {
 	Vocab         map[string]int
 	IDS           map[int]string
+	IDSlice       []string // Optional contiguous 0..N-1 token slice; avoids allocating IDS map
 	BOS           int
 	EOS           int
 	AddBOS        bool
@@ -46,7 +48,7 @@ type Config struct {
 // New creates a new Tokenizer from a configuration.
 func New(cfg Config) *Tokenizer {
 	ids := cfg.IDS
-	if ids == nil {
+	if ids == nil && len(cfg.IDSlice) == 0 {
 		ids = make(map[int]string, len(cfg.Vocab))
 		for k, v := range cfg.Vocab {
 			ids[v] = k
@@ -63,6 +65,7 @@ func New(cfg Config) *Tokenizer {
 	return &Tokenizer{
 		vocab:         cfg.Vocab,
 		ids:           ids,
+		idSlice:       cfg.IDSlice,
 		bos:           cfg.BOS,
 		eos:           cfg.EOS,
 		addBos:        cfg.AddBOS,
@@ -465,9 +468,21 @@ var byteTokenRegex = regexp.MustCompile(`<0x([0-9A-Fa-f]{2})>`)
 
 func (t *Tokenizer) Decode(ids []int) (string, error) {
 	var out strings.Builder
-	for _, id := range ids {
-		if s, ok := t.ids[id]; ok {
-			out.WriteString(s)
+	if len(t.idSlice) > 0 {
+		for _, id := range ids {
+			if id >= 0 && id < len(t.idSlice) {
+				out.WriteString(t.idSlice[id])
+			} else if t.ids != nil {
+				if s, ok := t.ids[id]; ok {
+					out.WriteString(s)
+				}
+			}
+		}
+	} else {
+		for _, id := range ids {
+			if s, ok := t.ids[id]; ok {
+				out.WriteString(s)
+			}
 		}
 	}
 	s := out.String()
@@ -493,21 +508,30 @@ func (t *Tokenizer) BOS() int { return t.bos }
 func (t *Tokenizer) EOS() int { return t.eos }
 func (t *Tokenizer) AddBOS() bool { return t.addBos }
 func (t *Tokenizer) VocabSize() int { return len(t.vocab) }
-func (t *Tokenizer) IDs() map[int]string { return t.ids }
+func (t *Tokenizer) IDs() map[int]string {
+	if t.ids == nil && len(t.idSlice) > 0 {
+		t.ids = make(map[int]string, len(t.idSlice))
+		for i, s := range t.idSlice {
+			t.ids[i] = s
+		}
+	}
+	return t.ids
+}
 
 // Dump returns a formatted string containing the entire tokenizer mapping table.
 func (t *Tokenizer) Dump() string {
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("Tokenizer mapping table (%d tokens):\n", len(t.vocab)))
 
-	ids := make([]int, 0, len(t.ids))
-	for id := range t.ids {
+	idMap := t.IDs()
+	ids := make([]int, 0, len(idMap))
+	for id := range idMap {
 		ids = append(ids, id)
 	}
 	sort.Ints(ids)
 
 	for _, id := range ids {
-		token := t.ids[id]
+		token := idMap[id]
 		// Escape common control characters
 		token = strings.ReplaceAll(token, "\n", "\\n")
 		token = strings.ReplaceAll(token, "\r", "\\r")

@@ -414,4 +414,113 @@ func TestFusedQwen35DecodeKernelsParity(t *testing.T) {
 		checkClose("Qwen35AttnPrepF16 VCache", download(vcFused32, cacheElems), download(vcRef32, cacheElems), 2e-3)
 		checkClose("SigmoidMulF16In", download(smFused, qSize), download(smRef, qSize), 2e-3)
 	})
+
+	// 5. MatMulDeltaNetFusedRMSNormQKVGate vs unfused RMSNorm + MatMulQ4_0(Wqkv) + MatMulQ4_0(Wgate)
+	t.Run("MatMulDeltaNetFusedRMSNormQKVGate", func(t *testing.T) {
+		qkvDim, valueDim, K := 256, 128, 128
+		eps := float32(1e-6)
+		x := upload(randF32(K))
+		normW := upload(randF32(K))
+		wqkvRaw, _ := makeRandomQ4_0(rng, qkvDim, K)
+		wgateRaw, _ := makeRandomQ4_0(rng, valueDim, K)
+		wqkv := b.Alloc(len(wqkvRaw))
+		wgate := b.Alloc(len(wgateRaw))
+		b.ToDevice(wqkv, wqkvRaw)
+		b.ToDevice(wgate, wgateRaw)
+
+		normRef := b.Alloc(K * 4)
+		qkvRef := b.Alloc(qkvDim * 4)
+		zRef := b.Alloc(valueDim * 4)
+		b.RMSNorm(x, normW, normRef, 1, K, eps)
+		b.MatMulQ4_0(normRef, wqkv, qkvRef, 1, qkvDim, K)
+		b.MatMulQ4_0(normRef, wgate, zRef, 1, valueDim, K)
+
+		normFused := b.Alloc(K * 4)
+		qkvFused := b.Alloc(qkvDim * 4)
+		zFused := b.Alloc(valueDim * 4)
+		b.MatMulDeltaNetFusedRMSNormQKVGate(x, normW, wqkv, wgate, qkvFused, zFused, normFused, qkvDim, valueDim, K, eps)
+		b.Sync()
+
+		checkClose("FusedNormQKVGate normOut", download(normFused, K), download(normRef, K), 1e-5)
+		checkClose("FusedNormQKVGate qkv", download(qkvFused, qkvDim), download(qkvRef, qkvDim), 1e-4)
+		checkClose("FusedNormQKVGate z", download(zFused, valueDim), download(zRef, valueDim), 1e-4)
+	})
+
+	// 6. GatedDeltaNetF16State (prefill + decode) vs FP32-state reference
+	t.Run("GatedDeltaNetF16State", func(t *testing.T) {
+		seqLen, numKHeads, numVHeads, headKDim, headVDim := 3, 2, 4, 128, 128
+		qkvDim := 2*numKHeads*headKDim + numVHeads*headVDim
+		valueDim := numVHeads * headVDim
+		eps := float32(1e-6)
+
+		qkvPrefill := upload(randF32(seqLen * qkvDim))
+		alphaPrefill := upload(randF32(seqLen * numVHeads))
+		betaPrefill := upload(randF32(seqLen * numVHeads))
+		dtBias := upload(randF32(numVHeads))
+		ssmA := upload(randF32(numVHeads))
+		ssmNorm := upload(randF32(headVDim))
+
+		stateElems := numVHeads * headVDim * headKDim
+		stateRef := b.Alloc(stateElems * 4)
+		stateF16 := b.Alloc(stateElems * 2)
+		b.ToDevice(stateRef, make([]byte, stateElems*4))
+		b.ToDevice(stateF16, make([]byte, stateElems*2))
+
+		outRefP := b.Alloc(seqLen * valueDim * 4)
+		outF16P := b.Alloc(seqLen * valueDim * 4)
+		b.GatedDeltaNet(qkvPrefill, alphaPrefill, betaPrefill, dtBias, ssmA, stateRef, outRefP,
+			seqLen, numKHeads, numVHeads, headKDim, headVDim, eps)
+		b.GatedDeltaNetF16State(qkvPrefill, alphaPrefill, betaPrefill, dtBias, ssmA, stateF16, outF16P,
+			seqLen, numKHeads, numVHeads, headKDim, headVDim, eps)
+		b.Sync()
+		checkClose("GatedDeltaNetF16State prefill", download(outF16P, seqLen*valueDim), download(outRefP, seqLen*valueDim), 1e-3)
+
+		// Follow-up decode step
+		qkvDec := upload(randF32(qkvDim))
+		zDec := upload(randF32(valueDim))
+		aDec := upload(randF32(numVHeads))
+		bDec := upload(randF32(numVHeads))
+		outRefD := b.Alloc(valueDim * 4)
+		outF16D := b.Alloc(valueDim * 4)
+		b.GatedDeltaNetNormSiLUDecode(qkvDec, zDec, aDec, bDec, dtBias, ssmA, ssmNorm, stateRef, outRefD,
+			numKHeads, numVHeads, headKDim, headVDim, eps)
+		b.GatedDeltaNetNormSiLUDecodeF16State(qkvDec, zDec, aDec, bDec, dtBias, ssmA, ssmNorm, stateF16, outF16D,
+			numKHeads, numVHeads, headKDim, headVDim, eps)
+		b.Sync()
+		checkClose("GatedDeltaNetF16State decode", download(outF16D, valueDim), download(outRefD, valueDim), 5e-3)
+	})
+
+	// 7. Small-M (M=5) MatMulQ5_K vs M=1 row-by-row reference
+	t.Run("MatMulQ5KSmallM", func(t *testing.T) {
+		M, N, K := 5, 64, 512
+		numBlocks := K / 256
+		bRaw := make([]byte, N*numBlocks*176)
+		for row := 0; row < N; row++ {
+			for blk := 0; blk < numBlocks; blk++ {
+				off := (row*numBlocks + blk) * 176
+				// d=0.05 (f16 0x2a66), dmin=0.02 (f16 0x251f)
+				bRaw[off+0], bRaw[off+1] = 0x66, 0x2a
+				bRaw[off+2], bRaw[off+3] = 0x1f, 0x25
+				for i := 4; i < 176; i++ {
+					bRaw[off+i] = byte(rng.Intn(256))
+				}
+			}
+		}
+		aData := randF32(M * K)
+		aBuf := upload(aData)
+		bBuf := b.Alloc(len(bRaw))
+		b.ToDevice(bBuf, bRaw)
+
+		outSmallM := b.Alloc(M * N * 4)
+		b.MatMulQ5_K(aBuf, bBuf, outSmallM, M, N, K)
+
+		outRef := b.Alloc(M * N * 4)
+		for r := 0; r < M; r++ {
+			aRow := tensor.DevicePtrOffset(aBuf, uintptr(r*K*4))
+			cRow := tensor.DevicePtrOffset(outRef, uintptr(r*N*4))
+			b.MatMulQ5_K(aRow, bBuf, cRow, 1, N, K)
+		}
+		b.Sync()
+		checkClose("MatMulQ5_K M=5", download(outSmallM, M*N), download(outRef, M*N), 2e-2)
+	})
 }

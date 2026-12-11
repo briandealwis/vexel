@@ -23,12 +23,10 @@ func FromGGUF(gf *gguf.File) (*Tokenizer, error) {
 	}
 
 	vocab := make(map[string]int, len(cfg.Tokens))
-	ids := make(map[int]string, len(cfg.Tokens))
 	var specialTokens []string
 
 	for i, token := range cfg.Tokens {
 		vocab[token] = i
-		ids[i] = token
 
 		// Identify special tokens (Control=4, User-defined=3)
 		if i < len(cfg.TokenTypes) {
@@ -67,7 +65,7 @@ func FromGGUF(gf *gguf.File) (*Tokenizer, error) {
 
 	return New(Config{
 		Vocab:         vocab,
-		IDS:           ids,
+		IDSlice:       cfg.Tokens,
 		BOS:           cfg.BOSID,
 		EOS:           cfg.EOSID,
 		AddBOS:        addBos,

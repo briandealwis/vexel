@@ -43,7 +43,7 @@ func NewScratchAllocator(b *Backend, capacity int) (*ScratchAllocator, error) {
 		return nil, fmt.Errorf("scratch capacity must be positive, got %d", capacity)
 	}
 
-	buf := C.metal_alloc_buffer(b.device, C.size_t(capacity))
+	buf := b.allocRawBuffer(capacity)
 	if buf == nil {
 		return nil, fmt.Errorf("failed to allocate %d byte Metal scratch buffer", capacity)
 	}

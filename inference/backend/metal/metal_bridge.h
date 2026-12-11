@@ -34,9 +34,30 @@ void metal_copy_buffer_batched(void* queue, void* srcBuffer, size_t srcOffset,
 // Shader compilation
 void* metal_compile_library(void* device, const char* source);
 void* metal_create_pipeline(void* device, void* library, const char* functionName);
+void* metal_create_pipeline_ex(void* device, void* library, const char* functionName,
+                               int simdMultiple, int maxThreadsPerTG, uint32_t immutableMask);
+
+typedef struct {
+    const char* name;
+    int simdMultiple;     // 0=none, 1=threadGroupSizeIsMultipleOfThreadExecutionWidth, 2=also requiredThreadsPerThreadgroup (macOS 26+)
+    int maxThreadsPerTG;  // 0=default, >0=maxTotalThreadsPerThreadgroup (and requiredThreadsPerThreadgroup if simdMultiple==2)
+    uint32_t immutableMask; // bitmask of buffer indices that are strictly read-only weights (MTLMutabilityImmutable)
+} MetalPipelineSpec;
+
+// Parallel batch pipeline creation using GCD dispatch_apply.
+void metal_create_pipelines_batch(void* device, void* library,
+                                  const MetalPipelineSpec* specs,
+                                  void** outPipelines, int count);
+
+// Residency set management (macOS 15+) for untracked buffers & unretained command buffers.
+void* metal_create_residency_set(void* device, void* queue);
+void metal_residency_add(void* resSet, void* buffer);
+void metal_residency_remove(void* resSet, void* buffer);
+void metal_destroy_residency_set(void* resSet, void* queue);
 
 // Synchronization
 void metal_sync(void* commandQueue);
+void metal_sync_if_pending(void* commandQueue);
 
 // Command Buffer Batching - reduce commit overhead by batching operations
 void metal_begin_batch(void* commandQueue);
@@ -735,6 +756,52 @@ void metal_sigmoid_mul_f16in_f32(
     void* gate, uint64_t gateOff,
     void* out, uint64_t outOff,
     int n);
+
+// FP16-state Gated DeltaNet (halves 36MB -> 18MB ssmState R+W bandwidth, FP32 compute)
+void metal_gated_delta_net_f16state_f32(
+    void* queue, void* pipeline,
+    void* qkv, uint64_t qkvOff,
+    void* alpha, uint64_t alphaOff,
+    void* beta, uint64_t betaOff,
+    void* dtBias, uint64_t dtBiasOff,
+    void* ssmA, uint64_t ssmAOff,
+    void* ssmStateF16, uint64_t ssmStateOff,
+    void* out, uint64_t outOff,
+    int seqLen, int numKHeads, int numVHeads,
+    int headKDim, int headVDim, float eps);
+
+void metal_gated_delta_net_norm_silu_decode_f16state(
+    void* queue, void* gdnPipeline,
+    void* qkv, uint64_t qkvOff,
+    void* z, uint64_t zOff,
+    void* alpha, uint64_t alphaOff,
+    void* beta, uint64_t betaOff,
+    void* dtBias, uint64_t dtBiasOff,
+    void* ssmA, uint64_t ssmAOff,
+    void* ssmNorm, uint64_t ssmNormOff,
+    void* ssmStateF16, uint64_t ssmStateOff,
+    void* out, uint64_t outOff,
+    int numKHeads, int numVHeads, int headKDim, int headVDim, float eps);
+
+// Small-M (2 <= M <= 8) quantized matmul kernels: read each weight block ONCE across all M rows
+void metal_matmul_q4_1_smallm_f32(void* queue, void* pipeline,
+    void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff,
+    int M, int N, int K);
+void metal_matmul_q5k_smallm_f32(void* queue, void* pipeline,
+    void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff,
+    int M, int N, int K);
+
+// Fused AttnNorm + Wqkv (Q4_0) + Wgate (Q4_0) for DeltaNet decode (also writes normOut from TG 0 for Alpha/Beta)
+void metal_matvec_deltanet_fused_rmsnorm_qkv_gate_f32(
+    void* queue, void* pipeline,
+    void* x, uint64_t xOff,
+    void* normWeight, uint64_t normWeightOff,
+    void* wqkv, uint64_t wqkvOff,
+    void* wgate, uint64_t wgateOff,
+    void* qkvOut, uint64_t qkvOutOff,
+    void* zOut, uint64_t zOutOff,
+    void* normOut, uint64_t normOutOff,
+    int qkvDim, int valueDim, int K, float eps);
 
 #ifdef __cplusplus
 }

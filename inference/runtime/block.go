@@ -524,6 +524,9 @@ func (b *BlockRuntime) matMulTransposed(a tensor.DevicePtr, w tensor.Tensor, out
 func (b *BlockRuntime) matMulTransposedWithBias(a tensor.DevicePtr, w, bias tensor.Tensor, out tensor.DevicePtr, m, n, k int) {
 	b.matMulTransposed(a, w, out, m, n, k)
 	if !bias.DevicePtr().IsNil() && b.biasOps != nil {
+		if b.batcher != nil {
+			b.batcher.MemoryBarrier()
+		}
 		b.biasOps.AddBias(out, bias.DevicePtr(), out, m, n)
 	}
 }
@@ -1139,8 +1142,9 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 		fusedMLPTempPtr = tensor.DevicePtrOffset(scratchPtr, offset)
 		offset += uintptr(fusedMLPTempBytes)
 		cpuScratchOffset = offset
-	} else if b.scratchAlloc != nil && seqLen == 1 {
-		// Reset scratch allocator for this layer (reuses the same pre-allocated decode buffer).
+	} else if b.scratchAlloc != nil {
+		// Reset scratch allocator for this layer (reuses the same pre-allocated scratch buffer
+		// for both decode and prefill; ScratchAlloc falls back to pool Alloc if capacity is exceeded).
 		// Insert a barrier first so the previous layer's residual Add finishes reading scratch
 		// before this layer overwrites offset 0 within the same command buffer batch.
 		barrier()
@@ -1154,7 +1158,7 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 		upPtr = b.scratchAlloc.ScratchAlloc(upBytes)
 		fusedMLPTempPtr = b.scratchAlloc.ScratchAlloc(fusedMLPTempBytes)
 	} else {
-		// Prefill (seqLen > 1) or no scratch allocator: individual pool allocations.
+		// No scratch allocator: individual pool allocations.
 		normOutPtr = b.backend.Alloc(normOutBytes)
 		qPtr = b.backend.Alloc(qBytes)
 		kPtr = b.backend.Alloc(kvBytes)
@@ -1172,7 +1176,7 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 			cpuScratchOffset += uintptr(bytes)
 			return ptr
 		}
-		if b.scratchAlloc != nil && seqLen == 1 {
+		if b.scratchAlloc != nil {
 			return b.scratchAlloc.ScratchAlloc(bytes)
 		}
 		return b.backend.Alloc(bytes)
@@ -1217,65 +1221,92 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 		alphaPtr := allocExtra(seqLen * numVHeads * 4)
 		betaPtr := allocExtra(seqLen * numVHeads * 4)
 
-		// 1. Attention normalization
-		profileOp("AttnNorm", func() {
-			if !b.AttnNorm.DevicePtr().IsNil() {
-				b.applyNorm(xPtr, b.AttnNorm.DevicePtr(), b.AttnNormBias.DevicePtr(), normOutPtr, seqLen, hiddenSize)
-			}
-		})
-		barrier()
-
-		// 2+3. Linear projections + CausalConv1d + SiLU
-		// Decode fast path: 0-TG-memory Q4_0 v2 kernel fuses Wqkv + CausalConv1dSiLU + Wgate
-		// at ~100 GB/s while SSMAlpha/SSMBeta run concurrently alongside it (no intermediate barrier).
-		type deltaNetQKVConvGate interface {
-			MatMulDeltaNetQKVConvGate(
-				normX, wqkv, wgate, convWeight, convState, qkvOut, zOut tensor.DevicePtr,
-				qkvDim, valueDim, k, kernelSize int)
+		// 1+2+3. Attention normalization + Linear projections + CausalConv1d + SiLU
+		// Decode fast path: fuse AttnNorm + Wqkv (Q4_0) + Wgate (Q4_0) into 1 dispatch (emitting
+		// normOut from TG 0), then run CausalConv1dSiLU + SSMAlpha + SSMBeta concurrently!
+		// Eliminates 18 AttnNorm 1-TG bubbles + 18 Wgate dispatches + 18 barriers per token.
+		type fusedDeltaNetNormQKVGate interface {
+			MatMulDeltaNetFusedRMSNormQKVGate(
+				x, normWeight, wqkv, wgate, qkvOut, zOut, normOut tensor.DevicePtr,
+				qkvDim, valueDim, k int, eps float32)
 		}
-		usedFusedProj := false
-		if seqLen == 1 && !b.SSMConv1d.DevicePtr().IsNil() && hiddenSize%32 == 0 &&
+		usedFusedNormProj := false
+		if seqLen == 1 && b.NormType == NormRMSNorm && !b.AttnNorm.DevicePtr().IsNil() &&
+			hiddenSize%32 == 0 && hiddenSize <= 4096 &&
 			b.Wqkv.IsQuantized() && b.Wqkv.QuantProfile() == tensor.Q4_0 &&
 			b.Wgate.IsQuantized() && b.Wgate.QuantProfile() == tensor.Q4_0 {
-			if fdp, ok := b.backend.(deltaNetQKVConvGate); ok {
-				profileOp("DeltaNetQKVConvGate", func() {
-					fdp.MatMulDeltaNetQKVConvGate(
-						normOutPtr, b.Wqkv.DevicePtr(), b.Wgate.DevicePtr(),
-						b.SSMConv1d.DevicePtr(), convState,
-						qkvConvPtr, zPtr,
-						qkvDim, valueDim, hiddenSize, convKernel)
+			if fdn, ok := b.backend.(fusedDeltaNetNormQKVGate); ok {
+				profileOp("DeltaNetFusedNormQKVGate", func() {
+					fdn.MatMulDeltaNetFusedRMSNormQKVGate(
+						xPtr, b.AttnNorm.DevicePtr(),
+						b.Wqkv.DevicePtr(), b.Wgate.DevicePtr(),
+						qkvRawPtr, zPtr, normOutPtr,
+						qkvDim, valueDim, hiddenSize, float32(b.RMSNormEPS))
+				})
+				barrier()
+
+				profileOp("CausalConv1dSiLU+AlphaBeta", func() {
+					b.hybridOps.CausalConv1dSiLU(qkvRawPtr, b.SSMConv1d.DevicePtr(), convState, qkvConvPtr, 1, qkvDim, convKernel)
 					b.matMulTransposed(normOutPtr, b.SSMAlpha, alphaPtr, 1, numVHeads, hiddenSize)
 					b.matMulTransposed(normOutPtr, b.SSMBeta, betaPtr, 1, numVHeads, hiddenSize)
 				})
-				usedFusedProj = true
+				barrier()
+				usedFusedNormProj = true
 			}
 		}
-		if !usedFusedProj {
+		if !usedFusedNormProj {
+			// 1. Attention normalization
+			profileOp("AttnNorm", func() {
+				if !b.AttnNorm.DevicePtr().IsNil() {
+					b.applyNorm(xPtr, b.AttnNorm.DevicePtr(), b.AttnNormBias.DevicePtr(), normOutPtr, seqLen, hiddenSize)
+				}
+			})
+			barrier()
+
+			// 2+3. Linear projections + CausalConv1d + SiLU (concurrent Wgate + Conv1d)
 			profileOp("DeltaNetProj", func() {
 				b.matMulTransposed(normOutPtr, b.Wqkv, qkvRawPtr, seqLen, qkvDim, hiddenSize)
-				b.matMulTransposed(normOutPtr, b.Wgate, zPtr, seqLen, valueDim, hiddenSize)
 				b.matMulTransposed(normOutPtr, b.SSMAlpha, alphaPtr, seqLen, numVHeads, hiddenSize)
 				b.matMulTransposed(normOutPtr, b.SSMBeta, betaPtr, seqLen, numVHeads, hiddenSize)
 			})
 			barrier()
 
-			// 3. Causal depthwise Conv1d + SiLU (updates convState in-place)
-			profileOp("CausalConv1dSiLU", func() {
+			profileOp("CausalConv1dSiLU+Wgate", func() {
 				b.hybridOps.CausalConv1dSiLU(qkvRawPtr, b.SSMConv1d.DevicePtr(), convState, qkvConvPtr, seqLen, qkvDim, convKernel)
+				b.matMulTransposed(normOutPtr, b.Wgate, zPtr, seqLen, valueDim, hiddenSize)
 			})
+			barrier()
 		}
-		barrier()
 
 		// 4+5. Recurrent Gated DeltaNet + Gated RMSNorm (RMSNorm(y, ssm_norm, eps) * SiLU(z))
-		// Decode fast path: single vectorized float4 dispatch fuses all 3 ops (replaces 3 dispatches + 3 barriers).
 		type fusedDeltaNetNormSiLU interface {
 			GatedDeltaNetNormSiLUDecode(
 				qkv, z, alpha, beta, dtBias, ssmA, ssmNorm, ssmState, out tensor.DevicePtr,
 				numKHeads, numVHeads, headKDim, headVDim int, eps float32)
 		}
+		type f16StateDeltaNetOps interface {
+			GatedDeltaNetF16State(
+				qkv, alpha, beta, dtBias, ssmA, ssmStateF16, out tensor.DevicePtr,
+				seqLen, numKHeads, numVHeads, headKDim, headVDim int, eps float32)
+			GatedDeltaNetNormSiLUDecodeF16State(
+				qkv, z, alpha, beta, dtBias, ssmA, ssmNorm, ssmStateF16, out tensor.DevicePtr,
+				numKHeads, numVHeads, headKDim, headVDim int, eps float32)
+		}
+		useFP16SSM := gpuCache.UseFP16SSMState()
 		usedFusedGDN := false
 		if seqLen == 1 && headKDim == 128 && headVDim <= 256 && !b.SSMNorm.DevicePtr().IsNil() {
-			if fgdn, ok := b.backend.(fusedDeltaNetNormSiLU); ok {
+			if useFP16SSM {
+				if fgdn16, ok := b.backend.(f16StateDeltaNetOps); ok {
+					profileOp("GatedDeltaNetNormSiLUF16", func() {
+						fgdn16.GatedDeltaNetNormSiLUDecodeF16State(
+							qkvConvPtr, zPtr, alphaPtr, betaPtr,
+							b.SSMDtBias.DevicePtr(), b.SSMA.DevicePtr(), b.SSMNorm.DevicePtr(),
+							ssmState, yPtr,
+							numKHeads, numVHeads, headKDim, headVDim, float32(b.RMSNormEPS))
+					})
+					usedFusedGDN = true
+				}
+			} else if fgdn, ok := b.backend.(fusedDeltaNetNormSiLU); ok {
 				profileOp("GatedDeltaNetNormSiLU", func() {
 					fgdn.GatedDeltaNetNormSiLUDecode(
 						qkvConvPtr, zPtr, alphaPtr, betaPtr,
@@ -1288,8 +1319,18 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 		}
 		if !usedFusedGDN {
 			profileOp("GatedDeltaNet", func() {
-				b.hybridOps.GatedDeltaNet(qkvConvPtr, alphaPtr, betaPtr, b.SSMDtBias.DevicePtr(), b.SSMA.DevicePtr(), ssmState, yPtr,
-					seqLen, numKHeads, numVHeads, headKDim, headVDim, float32(b.RMSNormEPS))
+				if useFP16SSM {
+					if fgdn16, ok := b.backend.(f16StateDeltaNetOps); ok {
+						fgdn16.GatedDeltaNetF16State(qkvConvPtr, alphaPtr, betaPtr, b.SSMDtBias.DevicePtr(), b.SSMA.DevicePtr(), ssmState, yPtr,
+							seqLen, numKHeads, numVHeads, headKDim, headVDim, float32(b.RMSNormEPS))
+					} else {
+						b.hybridOps.GatedDeltaNet(qkvConvPtr, alphaPtr, betaPtr, b.SSMDtBias.DevicePtr(), b.SSMA.DevicePtr(), ssmState, yPtr,
+							seqLen, numKHeads, numVHeads, headKDim, headVDim, float32(b.RMSNormEPS))
+					}
+				} else {
+					b.hybridOps.GatedDeltaNet(qkvConvPtr, alphaPtr, betaPtr, b.SSMDtBias.DevicePtr(), b.SSMA.DevicePtr(), ssmState, yPtr,
+						seqLen, numKHeads, numVHeads, headKDim, headVDim, float32(b.RMSNormEPS))
+				}
 			})
 			barrier()
 
@@ -1906,6 +1947,7 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 						f16mm.MatMulQ4_K_F16In(attnOutF16Ptr, b.Wo.DevicePtr(), woOutputPtr, oDim, numHeads*headDim)
 					} else {
 						b.fp16Ops.ConvertF16ToF32(attnOutF16Ptr, attnOutPtr, qSize)
+						barrier()
 						b.matMulTransposedWithBias(attnOutPtr, b.Wo, b.WoBias, woOutputPtr, seqLen, oDim, numHeads*headDim)
 					}
 				}
@@ -1928,6 +1970,7 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 					} else {
 						// Fallback: convert then use normal matmul
 						b.fp16Ops.ConvertF16ToF32(attnOutF16Ptr, attnOutPtr, qSize)
+						barrier()
 						b.matMulTransposedWithBias(attnOutPtr, b.Wo, b.WoBias, woOutputPtr, seqLen, oDim, numHeads*headDim)
 					}
 				}
@@ -1937,6 +1980,7 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 		}
 		// Post-attention norm (Gemma 2): norm after attn projection, before residual
 		if b.HasPostNorms && !b.PostAttnNorm.DevicePtr().IsNil() {
+			barrier()
 			b.backend.RMSNorm(woOutputPtr, b.PostAttnNorm.DevicePtr(), woOutputPtr, seqLen, hiddenSize, float32(b.RMSNormEPS))
 		}
 	})

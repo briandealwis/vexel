@@ -55,43 +55,36 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose in
 	}
 	modelCfg := runtime.ModelConfigFromGGUF(gf.GetModelConfig())
 
-	// Initialize tokenizer
-	var tok *tokenizer.Tokenizer
-	if tokenizerPath != "" {
-		tok, err = tokenizer.Load(tokenizerPath)
-		if err != nil {
-			gf.Close()
-			if res := <-metalCh; res.backend != nil {
-				res.backend.Close()
-			}
-			return nil, nil, nil, fmt.Errorf("load tokenizer: %w", err)
-		}
-	} else {
-		// Try GGUF first
-		tok, err = tokenizer.FromGGUF(gf)
-		if err == nil {
-			log.Printf("Loaded tokenizer from %s", modelPath)
-		} else {
-			// Fallback to tokenizer.json in same dir
-			fallbackPath := filepath.Join(filepath.Dir(modelPath), "tokenizer.json")
-			tok, err = tokenizer.Load(fallbackPath)
-			if err == nil {
-				log.Printf("Loaded tokenizer from %s", fallbackPath)
-			} else {
-				gf.Close()
-				if res := <-metalCh; res.backend != nil {
-					res.backend.Close()
-				}
-				return nil, nil, nil, fmt.Errorf("no tokenizer found in GGUF or %s", fallbackPath)
-			}
-		}
+	// Build tokenizer concurrently with Metal init and weight mmap/prefaulting.
+	type tokInitRes struct {
+		tok *tokenizer.Tokenizer
+		err error
+		src string
 	}
-	if verbose > 2 {
-		fmt.Print(tok.Dump())
-	}
+	tokCh := make(chan tokInitRes, 1)
+	go func() {
+		if tokenizerPath != "" {
+			t, e := tokenizer.Load(tokenizerPath)
+			tokCh <- tokInitRes{tok: t, err: e, src: tokenizerPath}
+			return
+		}
+		t, e := tokenizer.FromGGUF(gf)
+		if e == nil {
+			tokCh <- tokInitRes{tok: t, src: modelPath}
+			return
+		}
+		fallbackPath := filepath.Join(filepath.Dir(modelPath), "tokenizer.json")
+		t, e = tokenizer.Load(fallbackPath)
+		if e == nil {
+			tokCh <- tokInitRes{tok: t, src: fallbackPath}
+			return
+		}
+		tokCh <- tokInitRes{err: fmt.Errorf("no tokenizer found in GGUF or %s", fallbackPath)}
+	}()
 
 	res := <-metalCh
 	if res.err != nil {
+		<-tokCh
 		gf.Close()
 		return nil, nil, nil, fmt.Errorf("metal backend: %w", res.err)
 	}
@@ -113,6 +106,7 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose in
 
 	model, err := runtime.NewModelRuntime(gpuBackend, memCtx, nil, modelCfg)
 	if err != nil {
+		<-tokCh
 		gf.Close()
 		gpuBackend.Close()
 		return nil, nil, nil, fmt.Errorf("create runtime: %w", err)
@@ -122,23 +116,38 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose in
 		log.Printf("Loading weights from %s...", modelPath)
 	}
 	if err := model.LoadWeightsFromGGUF(gf); err != nil {
+		<-tokCh
 		gf.Close()
 		gpuBackend.Close()
 		return nil, nil, nil, fmt.Errorf("load weights: %w", err)
 	}
 	if err := model.CopyWeightsToDevice(); err != nil {
+		<-tokCh
 		gpuBackend.Close()
 		return nil, nil, nil, fmt.Errorf("copy weights: %w", err)
 	}
 	model.CreateGPUKVCache(maxContextLen)
 
-	// Initialize GPU scratch allocator for decode-path bump allocation.
-	// Sized for one layer's intermediates at decode (seqLen=1) plus alignment padding (16 allocations × 256 bytes).
-	decodeScratchBytes := modelCfg.ScratchBytes(1) + 16*256
+	// Initialize GPU scratch allocator for decode & short-prompt prefill bump allocation.
+	// Sizing for seqLen=32 (~4 MB) avoids ~250 per-layer MTLBuffer allocations on first prefill.
+	decodeScratchBytes := modelCfg.ScratchBytes(32) + 32*256
 	if os.Getenv("VEXEL_NO_SCRATCH") != "1" {
 		if err := gpuBackend.InitScratch(int(decodeScratchBytes)); err != nil {
 			log.Printf("[WARNING] GPU scratch allocator init failed, falling back to pool alloc: %v", err)
 		}
+	}
+
+	tokRes := <-tokCh
+	if tokRes.err != nil {
+		gpuBackend.Close()
+		return nil, nil, nil, fmt.Errorf("load tokenizer: %w", tokRes.err)
+	}
+	tok := tokRes.tok
+	if tokenizerPath == "" {
+		log.Printf("Loaded tokenizer from %s", tokRes.src)
+	}
+	if verbose > 2 {
+		fmt.Print(tok.Dump())
 	}
 
 	return model, tok, gpuBackend, nil
