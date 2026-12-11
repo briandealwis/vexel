@@ -1,23 +1,24 @@
 # Vexel
 
-Vexel is a high-performance inference engine for Large Language Models (LLMs) on Apple Silicon. It leverages Metal for hardware acceleration, optimized kernels (FlashAttention-2), and a custom scheduler to deliver state-of-the-art token generation speeds.
+Vexel is a high-performance inference engine for Large Language Models (LLMs) on Apple Silicon. Written in Go with custom Metal shaders, it uses native Metal 4 execution, FlashAttention-2, fused quantized kernels, zero-copy mmap model loading, and lossless speculative decoding to deliver fast cold-start and token generation speeds in a single binary.
 
 ## Features
 
-- **Metal Acceleration**: Fully optimized for Apple M-series chips (M1/M2/M3/M4) using custom Metal kernels.
-- **FlashAttention-2**: Implements FlashAttention-2 for efficient attention computation.
+- **Native Metal 4 Acceleration**: Optimized for Apple Silicon (M1/M2/M3/M4) using Metal 4 (`MTL4CommandQueue`, `MTL4ArgumentTable`, unified compute+blit encoders, `MTLResidencySet`, `MTLSharedEvent`) on macOS 26+ with automatic Metal 3 fallback (or `VEXEL_METAL3=1`).
+- **FlashAttention-2 & Hybrid Linear Attention**: Implements FlashAttention-2 (tiled prefill and split-KV decode) alongside fused FP16-state Gated DeltaNet kernels for hybrid recurrent-attention models.
+- **Lossless Speculative Decoding**: Supports both zero-extra-model n-gram / prompt-lookup drafting (`--speculative`) and external draft models (`--draft-model`), with hardware 8×8 `simdgroup_matrix` MMA verification and O(1) GPU checkpoint/rollback for DeltaNet layers.
+- **Zero-Copy Startup**: Memory-mapped GGUF loading (`newBufferWithBytesNoCopy`), parallel page prefaulting, overlapped tokenizer/Metal initialization, and lazy compilation of non-core pipelines.
 - **Continuous Batching**: Event-driven scheduler for high-throughput concurrent inference.
-- **Streaming Support**: Server-Sent Events (SSE) for real-time token streaming.
-- **Go Client Library**: High-level Go client (`vexel/client`) for easy integration.
-- **Direct Inference API**: Use the runtime directly for custom pipelines and benchmarking.
-- **GGUF Support**: Compatible with GGUF model format (Q4_0, Q4_K_M, Q6_K quantizations).
-- **Multi-Architecture**: Supports LLaMA family (LLaMA 2/3, Mistral) and Phi family (Phi-2, Phi-3).
+- **HTTP (SSE) & gRPC Serving**: Real-time token streaming over Server-Sent Events and gRPC.
+- **Go Client Library & Direct Runtime API**: High-level Go client (`vexel/client`) or direct in-process runtime embedding.
+- **GGUF Quantizations**: Supports `Q4_0`, `Q4_1`, `Q4_K_M`, `Q5_K`, `Q6_K`, `Q8_0`, `BF16`, and `F16`/`F32` weights.
+- **Multi-Architecture**: Supports LLaMA 2/3, Mistral, Gemma / Gemma 2, Phi-2/3, Qwen / Qwen 2, and Qwen 3.5 (hybrid Gated DeltaNet + full attention).
 
 ## Getting Started
 
 ### Prerequisites
 
-- macOS 14.0+ (Sonoma) or later.
+- macOS 14.0+ (Sonoma) or later (macOS 26+ for native Metal 4; earlier versions automatically fall back to Metal 3).
 - Go 1.22+.
 - Xcode Command Line Tools (for Metal compilation).
 
@@ -37,33 +38,63 @@ This produces a single `./vexel` binary with all subcommands. Requires macOS wit
 vexel [global flags] <subcommand> [flags]
 
 Global flags:
-  --model    Path to GGUF model file (required for serve/generate/chat)
-  --verbose  Enable verbose logging
+  --model        Path to GGUF model file (required for serve/generate/chat)
+  --tokenizer    Path to tokenizer.json (defaults to model's GGUF or folder)
+  --draft-model  Path to draft model for speculative decoding (optional)
+  --speculative  Enable lossless n-gram / prompt-lookup speculative decoding
+  --stats        Print load, prefill, and decode timing and tok/s statistics
+  --verbose [N]  Enable verbose logging (optional level N; >2 dumps tokenizer vocab)
 
 Subcommands:
-  serve      Start the HTTP inference server
+  serve      Start the HTTP/gRPC inference server
   generate   One-shot text generation from a prompt
   chat       Interactive chat REPL
   bench      Run scheduling benchmarks
   tokenize   Tokenize text to token IDs
 ```
 
+Set `VEXEL_METAL3=1` in the environment to force the Metal 3 execution path on macOS 26+.
+
 ### Running the Server
 
 ```bash
-./vexel --model models/tinyllama-1.1b-chat-v1.0.Q4_0.gguf serve --port 8080
+./vexel --model models/tinyllama-1.1b-chat-v1.0.Q4_0.gguf serve --port 8080 --grpc-port 9090
 ```
 
 Serve flags:
 - `--port`: HTTP port (default: 8080).
+- `--grpc-port`: gRPC port (default: 9090).
 - `--max-tokens`: Max tokens per request (default: 256).
 - `--max-batch-size`: Max batch size for scheduler (default: 1).
+- `--grpc-tls-cert`, `--grpc-tls-key`: Optional TLS certificate and key for gRPC.
+- `--timeout`: Request timeout in seconds (default: 120; `0` = no timeout).
 
 ### Text Generation
 
 ```bash
-./vexel --model models/tinyllama-1.1b-chat-v1.0.Q4_0.gguf generate \
-  --prompt "Once upon a time" --max-tokens 100 --temperature 0.7
+./vexel --stats --model models/qwen-3.5/Qwen3.5-0.8B-Q4_0.gguf generate \
+  --prompt "How's it going?" --max-tokens 100 --temperature 0
+```
+
+Generate flags:
+- `--prompt`: Input prompt (required).
+- `--max-tokens`: Maximum tokens to generate (default: 64).
+- `--temperature`: Sampling temperature (`0` = greedy, default: 0).
+- `--stats`: Print load, prefill, and decode tok/s report (also accepted as a global flag).
+- `--speculative`: Enable zero-extra-model lossless n-gram speculative decoding.
+- `--show-tokens`: Dump generated token IDs and text.
+
+**Speculative decoding examples:**
+```bash
+# Zero-extra-model n-gram / prompt-lookup speculation (100% lossless greedy output)
+./vexel --stats --speculative --model models/qwen-3.5/Qwen3.5-0.8B-Q4_0.gguf generate \
+  --prompt "How's it going?" --max-tokens 100 --temperature 0
+
+# External draft model speculation
+./vexel --stats \
+  --model models/llama-2-7b-chat.Q4_0.gguf \
+  --draft-model models/tinyllama-1.1b-chat-v1.0.Q4_0.gguf \
+  generate --prompt "Explain how Metal command buffers work." --max-tokens 64
 ```
 
 ### Interactive Chat
@@ -214,15 +245,41 @@ scripts/             Performance harness and benchmarking tools
 
 ## Performance
 
-Benchmarks on Apple M3 Max (128 GB) with LLaMA 2 7B:
+### Metal 4 & Speculative Decoding (Apple M3 Pro, 18 GPU cores, 150 GB/s UMA)
+
+Measured warm with greedy decoding (`--temperature 0`) using native Metal 4:
+
+| Workload | Mode | Prefill | Decode | Total |
+|----------|------|---------|--------|-------|
+| Qwen3.5-0.8B Q4_0 (`"How's it going?"`, 20 tok) | Metal 4 | 19.2 ms (261 tok/s) | 102.8 ms (184.8 tok/s) | 166.6 ms (`load: 44.2 ms`) |
+| Qwen3.5-0.8B Q4_0 (`"How's it going?"`, 100 tok) | Metal 4 | 20.3 ms (246 tok/s) | 539.6 ms (183.5 tok/s) | 621.0 ms |
+| Qwen3.5-0.8B Q4_0 (`"How's it going?"`, 100 tok) | Metal 4 + `--speculative` | 21.5 ms (233 tok/s) | 399.6 ms (**247.7 tok/s**) | 474.1 ms |
+| Qwen3.5-0.8B Q4_0 (structured edit, 120 tok) | Metal 4 | 82.1 ms (852 tok/s) | 693.9 ms (171.5 tok/s) | 831.2 ms |
+| Qwen3.5-0.8B Q4_0 (structured edit, 120 tok) | Metal 4 + `--speculative` | 87.5 ms (800 tok/s) | 232–460 ms (**258–512 tok/s**) | 372–613 ms |
+| LLaMA 2 7B Q4_0 (64 tok, warm) | Metal 4 | 47.9–379 ms (104–338 tok/s)* | 1941.6 ms (32.4 tok/s, 77% BW) | 2242.5 ms (`load: 97.9 ms`) |
+| LLaMA 2 7B Q4_0 (prose, 64 tok) | Metal 4 + `--draft-model` TinyLlama-1.1B | 315.1 ms (41.3 tok/s) | 1433.2 ms (**44.0 tok/s**) | 2266.5 ms |
+
+*\*Warm `TestThroughputPrefill` on LLaMA 2 7B Q4_0: 104.3 tok/s @ 5 tok, 311.0 tok/s @ 32 tok, 337.7 tok/s @ 128 tok.*
+
+**Head-to-head vs pre-optimization baselines (same M3 Pro):**
+- **LLaMA 2 7B Q4_0 (`53db876` → Metal 4):** Model load `~1,030 ms → 97.9 ms` (**10.5× faster**), prefill 5 tok `46.5 → 104.3 tok/s` (**2.24×**), prefill 32 tok `216.5 → 311.0 tok/s` (**1.44×**), decode `32.0 → 32.5 tok/s` with p99 latency `35.97 → 31.73 ms` (`-12%`), CLI 64-token wall time `3.12 s → 2.31 s` (**1.35×**).
+- **Qwen 3.5-0.8B Q4_0 (`8c4ff30` → Metal 4):** 20-token wall time `~1.73 s → 0.19 s` (**~9.1× faster**), prefill `123 → 261 tok/s` (**2.12×**), decode `129 → 184.8 tok/s` (**1.43×**; **247.7 tok/s / 1.94×** on 100 tok with `--speculative`).
+
+**Key optimizations:**
+- **Zero-copy mmap startup (~44 ms on 0.8B, ~98 ms on 7B):** Buffered single-pass GGUF parsing, `newBufferWithBytesNoCopy` with parallel page prefaulting, overlapped Metal + tokenizer initialization, and lazy compilation of non-core compute pipelines.
+- **Native Metal 4 execution engine:** Double-buffered `MTL4CommandAllocator` / `MTL4CommandBuffer` slots, `MTL4ArgumentTable` GPU virtual address binding, unified compute+blit `MTL4ComputeCommandEncoder` (eliminating encoder switches and fences), untracked buffers via `MTLResidencySet`, and `MTLSharedEvent` synchronization.
+- **Hardware 8×8 MMA & fused kernels:** `simdgroup_matrix` small-`M` (`2 <= M <= 8`) kernels for `Q4_0` and `Q6_K` (~97 GB/s effective weight bandwidth on 248K-vocab `Q6_K` `lm_head`, flat from `M=2` to `M=8`), fused RMSNorm+QKV+gate and FP16-state Gated DeltaNet kernels, and GPU-side argmax.
+- **Lossless speculative decoding:** Zero-extra-model n-gram / prompt-lookup drafting (`--speculative`) and draft-model drafting (`--draft-model`), with O(1) GPU state checkpoint/rollback for hybrid DeltaNet layers and 100% byte-exact greedy output.
+
+### Competitive Benchmarks (Apple M3 Max, 128 GB, 400 GB/s UMA — LLaMA 2 7B)
 
 **Q4_0 (3.56 GB):**
 
 | Metric | Vexel | llama.cpp | MLX | Gap (vs llama.cpp) |
-|--------|-------|-----------|-----|-----|
+|--------|-------|-----------|-----|--------------------|
 | Decode throughput | 64.8 tok/s | 76.3 tok/s | 83.5 tok/s | -15.1% |
 | Decode ctx degradation (16→512) | ~-10% | -2.7% | -2.5% | — |
-| Prefill (128 tokens) | 377 tok/s | 803 tok/s | 725 tok/s | -53% |
+| Prefill (128 tokens) | 717 tok/s | 803 tok/s | 725 tok/s | -10.7% |
 | Model load time | ~885 ms | ~1100 ms | — | +20% faster |
 
 **Q4_K_M (4.08 GB) — optimized kernels:**
@@ -233,8 +290,7 @@ Benchmarks on Apple M3 Max (128 GB) with LLaMA 2 7B:
 | Prefill (128 tokens) | 220.4 tok/s | 0.58x | 16.6 tok/s (13.3x faster) |
 | Context degradation (16→512) | -10.8% | — | — |
 
-Vexel achieves **85% of llama.cpp's decode throughput** on Q4_0 and supports
-Q4_K_M with custom sub-block strided decode and simdgroup tiled prefill kernels.
+Vexel achieves **85% of llama.cpp's decode throughput** and **89% of its prefill throughput** on LLaMA 2 7B Q4_0 (M3 Max), with custom sub-block strided decode and simdgroup tiled prefill kernels for Q4_K_M.
 
 **Flash Attention:** Tiled split-KV decode with online softmax reduced context
 scaling degradation from -24.5% to ~-10% (ctx=16 → ctx=512).
@@ -243,14 +299,18 @@ See [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) for detailed analysis,
 context-length scaling data, and optimization roadmap.
 
 **Where Vexel differentiates:**
+- Native Metal 4 execution with automatic Metal 3 fallback
+- Lossless speculative decoding (`--speculative` and `--draft-model`) across both attention and hybrid DeltaNet models
 - Go scheduler with continuous batching (multi-client throughput)
 - gRPC + HTTP dual protocol for production serving
 - Single binary deployment — no Python dependency chain
-- Pure Go codebase — easy to embed, extend, and deploy
-- Faster cold start than llama.cpp (~885ms vs ~1100ms)
+- Fast cold start via zero-copy mmap (~40 ms on 0.8B models)
 
 Run the benchmark suite:
 ```bash
+# Quick per-run load / prefill / decode report
+./vexel --stats --model path/to/model.gguf generate --prompt "Hello!" --max-tokens 64
+
 # Unit-level benchmarks
 go test -tags metal -run TestThroughput -v ./inference/runtime/
 go test -tags metal -run TestLatency -v ./inference/runtime/
