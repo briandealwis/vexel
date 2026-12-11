@@ -49,6 +49,10 @@ type QuantizedMatMul interface {
 	// B contains raw Q4_0 data (18 bytes per 32 elements: 2 byte f16 scale + 16 bytes nibbles).
 	MatMulQ4_0(a, b, out tensor.DevicePtr, m, n, k int)
 
+	// MatMulQ4_1 performs C = A @ B^T where A is [M,K] in F32, B is [N,K] in Q4_1 format.
+	// B contains raw Q4_1 data (20 bytes per 32 elements: 2 byte f16 scale + 2 byte f16 min + 16 bytes nibbles).
+	MatMulQ4_1(a, b, out tensor.DevicePtr, m, n, k int)
+
 	// MatMulQ4_K performs C = A @ B^T where A is [M,K] in F32, B is [N,K] in Q4_K format.
 	// B contains raw Q4_K data (144 bytes per 256 elements: 4 byte header + 12 scales + 128 qs).
 	// Currently only supports M=1 (matvec for decode).
@@ -73,6 +77,22 @@ type QuantizedMatMul interface {
 	// B contains raw BF16 data (2 bytes per element). Kernel converts BF16→F32 on the fly.
 	// Supports both M=1 (decode) and M>1 (prefill) with NR2 batched kernel.
 	MatMulBF16(a, b, out tensor.DevicePtr, m, n, k int)
+}
+
+// QuantizedEmbedding is an optional interface for backends that support
+// direct embedding lookup from quantized weight tables without dequantizing
+// the full vocabulary table to F32.
+type QuantizedEmbedding interface {
+	EmbeddingQuantized(ids tensor.DevicePtr, numTokens int, table, out tensor.DevicePtr, vocabSize, dim int, profile tensor.QuantProfile)
+}
+
+// MmapAllocator is an optional interface for backends that can wrap an mmap'd
+// host byte slice directly as a zero-copy device buffer (e.g., Apple Silicon
+// Metal newBufferWithBytesNoCopy). The backend takes ownership of unmapping
+// data on Close() after releasing the underlying device buffer.
+type MmapAllocator interface {
+	MaxBufferLength() int
+	WrapMmap(data []byte) (tensor.DevicePtr, error)
 }
 
 // FP16Ops is an optional interface for backends that support FP16 (half-precision) operations.

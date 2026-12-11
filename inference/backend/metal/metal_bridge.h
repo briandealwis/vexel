@@ -17,6 +17,8 @@ void metal_release(void* obj);
 
 // Buffer management
 void* metal_alloc_buffer(void* device, size_t size);
+void* metal_alloc_buffer_nocopy(void* device, void* ptr, size_t size);
+size_t metal_max_buffer_length(void* device);
 size_t metal_buffer_size(void* buffer);
 void* metal_buffer_contents(void* buffer);
 void metal_copy_to_buffer(void* buffer, uint64_t offset, const void* src, size_t size);
@@ -185,6 +187,8 @@ void metal_matvec_q5k_multi_output_f32(void* queue, void* pipeline,
                                         int N, int K);
 
 // Q5_K NR2 matvec: 8 arguments (safe limit)
+void metal_matvec_q5k_v2_f32(void* queue, void* pipeline, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K);
+void metal_matvec_q5k_nr2_f32(void* queue, void* pipeline, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K);
 void metal_matvec_q5k_nr2_f32_v4(void* queue, void* pipeline, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K, void* offsetsPtr);
 
 void metal_rmsnorm_f32(void* queue, void* pipeline,
@@ -308,6 +312,10 @@ void metal_deinterleave_2way_f32(void* queue, void* pipeline,
 
 // Argmax: find index of maximum value (for GPU-side greedy sampling)
 void metal_argmax_f32(void* queue, void* pipeline, void* input, uint64_t inputOff, void* result, uint64_t resultOff, int N);
+void metal_argmax_f32_fast(void* queue, void* stage1Pipeline, void* stage2Pipeline,
+                           void* input, uint64_t inputOff,
+                           void* partialVals, void* partialIdxs,
+                           void* result, int N);
 
 // Compute-based memory copy (avoids blit encoder transition issues)
 void metal_copy_buffer_compute(void* queue, void* pipeline,
@@ -637,6 +645,96 @@ void metal_gated_delta_net_f32(void* queue, void* pipeline,
                                void* out, uint64_t outOff,
                                int seqLen, int numKHeads, int numVHeads,
                                int headKDim, int headVDim, float eps);
+
+// =============================================================================
+// Q4_1 Quantized MatVec / MatMul Kernels (20 bytes per 32 elements)
+// =============================================================================
+
+void metal_matvec_q4_1_v2_f32(void* queue, void* pipeline,
+                              void* A, uint64_t AOff,
+                              void* B, uint64_t BOff,
+                              void* C, uint64_t COff,
+                              int N, int K);
+
+void metal_matvec_q4_1_v2_add_f32(void* queue, void* pipeline,
+                                  void* A, uint64_t AOff,
+                                  void* B, uint64_t BOff,
+                                  void* C, uint64_t COff,
+                                  int N, int K);
+
+void metal_matvec_q4_1_v2_add2_f32(void* queue, void* pipeline,
+                                   void* A, uint64_t AOff,
+                                   void* B, uint64_t BOff,
+                                   void* C, uint64_t COff,
+                                   void* residual, uint64_t residualOff,
+                                   int N, int K);
+
+void metal_matmul_q4_1_batched_f32(void* queue, void* pipeline,
+                                   void* A, uint64_t AOff,
+                                   void* B, uint64_t BOff,
+                                   void* C, uint64_t COff,
+                                   int M, int N, int K);
+
+// =============================================================================
+// Fused Qwen 3.5 Decode Kernels (DeltaNet + Full-Attn F32 QKV)
+// =============================================================================
+
+void metal_gated_delta_net_norm_silu_decode_f32(
+    void* queue, void* pipeline,
+    void* qkv, uint64_t qkvOff,
+    void* z, uint64_t zOff,
+    void* alpha, uint64_t alphaOff,
+    void* beta, uint64_t betaOff,
+    void* dtBias, uint64_t dtBiasOff,
+    void* ssmA, uint64_t ssmAOff,
+    void* ssmNorm, uint64_t ssmNormOff,
+    void* ssmState, uint64_t ssmStateOff,
+    void* out, uint64_t outOff,
+    int numKHeads, int numVHeads, int headKDim, int headVDim, float eps);
+
+void metal_matvec_deltanet_qkv_conv_gate_f32(
+    void* queue, void* pipeline,
+    void* normX, uint64_t normXOff,
+    void* wqkv, uint64_t wqkvOff,
+    void* wgate, uint64_t wgateOff,
+    void* convWeight, uint64_t convWeightOff,
+    void* convState, uint64_t convStateOff,
+    void* qkvOut, uint64_t qkvOutOff,
+    void* zOut, uint64_t zOutOff,
+    int qkvDim, int valueDim, int K, int kernelSize);
+
+void metal_matvec_q4_0_fused_rmsnorm_qkv_f32(
+    void* queue, void* pipeline,
+    void* x, uint64_t xOff,
+    void* normWeight, uint64_t normWeightOff,
+    void* wq, uint64_t wqOff,
+    void* wk, uint64_t wkOff,
+    void* wv, uint64_t wvOff,
+    void* outQ, uint64_t outQOff,
+    void* outK, uint64_t outKOff,
+    void* outV, uint64_t outVOff,
+    int qDim, int kvDim, int K, float eps);
+
+void metal_qwen35_attn_prep_f16(
+    void* queue, void* pipeline,
+    void* qGateRaw, uint64_t qGateRawOff,
+    void* kRaw, uint64_t kRawOff,
+    void* vRaw, uint64_t vRawOff,
+    void* qNorm, uint64_t qNormOff,
+    void* kNorm, uint64_t kNormOff,
+    void* qF16Out, uint64_t qF16OutOff,
+    void* gateOut, uint64_t gateOutOff,
+    void* kCacheF16, uint64_t kCacheF16Off,
+    void* vCacheF16, uint64_t vCacheF16Off,
+    int numQHeads, int numKVHeads, int headDim, int ropeDim,
+    int pos, float theta, int maxSeqLen, int seqPos, float eps);
+
+void metal_sigmoid_mul_f16in_f32(
+    void* queue, void* pipeline,
+    void* x, uint64_t xOff,
+    void* gate, uint64_t gateOff,
+    void* out, uint64_t outOff,
+    int n);
 
 #ifdef __cplusplus
 }

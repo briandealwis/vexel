@@ -22,8 +22,8 @@ func FromGGUF(gf *gguf.File) (*Tokenizer, error) {
 		return nil, fmt.Errorf("GGUF has no tokenizer tokens")
 	}
 
-	vocab := make(map[string]int)
-	ids := make(map[int]string)
+	vocab := make(map[string]int, len(cfg.Tokens))
+	ids := make(map[int]string, len(cfg.Tokens))
 	var specialTokens []string
 
 	for i, token := range cfg.Tokens {

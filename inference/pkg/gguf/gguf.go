@@ -3,9 +3,11 @@
 package gguf
 
 import (
+	"bufio"
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"os"
 )
 
@@ -275,10 +277,79 @@ func (f *File) Close() error {
 	return nil
 }
 
+// ggufReader provides fast, buffered, reflection-free little-endian reads
+// while tracking exact byte offset from the start of the GGUF file.
+type ggufReader struct {
+	br  *bufio.Reader
+	pos int64
+	buf [8]byte
+}
+
+func newGGUFReader(r io.Reader) *ggufReader {
+	return &ggufReader{
+		br: bufio.NewReaderSize(r, 1<<20), // 1 MB read buffer
+	}
+}
+
+func (gr *ggufReader) readFull(p []byte) error {
+	n, err := io.ReadFull(gr.br, p)
+	gr.pos += int64(n)
+	return err
+}
+
+func (gr *ggufReader) readU8() (uint8, error) {
+	b, err := gr.br.ReadByte()
+	if err == nil {
+		gr.pos++
+	}
+	return b, err
+}
+
+func (gr *ggufReader) readU16() (uint16, error) {
+	if err := gr.readFull(gr.buf[:2]); err != nil {
+		return 0, err
+	}
+	return binary.LittleEndian.Uint16(gr.buf[:2]), nil
+}
+
+func (gr *ggufReader) readU32() (uint32, error) {
+	if err := gr.readFull(gr.buf[:4]); err != nil {
+		return 0, err
+	}
+	return binary.LittleEndian.Uint32(gr.buf[:4]), nil
+}
+
+func (gr *ggufReader) readU64() (uint64, error) {
+	if err := gr.readFull(gr.buf[:8]); err != nil {
+		return 0, err
+	}
+	return binary.LittleEndian.Uint64(gr.buf[:8]), nil
+}
+
+func (gr *ggufReader) readString() (string, error) {
+	length, err := gr.readU64()
+	if err != nil {
+		return "", err
+	}
+	if length > 16*1024*1024 {
+		return "", fmt.Errorf("string too long: %d", length)
+	}
+	if length == 0 {
+		return "", nil
+	}
+	buf := make([]byte, length)
+	if err := gr.readFull(buf); err != nil {
+		return "", err
+	}
+	return string(buf), nil
+}
+
 func (f *File) parseHeader(r io.ReadSeeker) error {
+	gr := newGGUFReader(r)
+
 	// Read magic
-	var magic uint32
-	if err := binary.Read(r, binary.LittleEndian, &magic); err != nil {
+	magic, err := gr.readU32()
+	if err != nil {
 		return fmt.Errorf("failed to read magic: %w", err)
 	}
 	if magic != Magic {
@@ -286,7 +357,8 @@ func (f *File) parseHeader(r io.ReadSeeker) error {
 	}
 
 	// Read version
-	if err := binary.Read(r, binary.LittleEndian, &f.Version); err != nil {
+	f.Version, err = gr.readU32()
+	if err != nil {
 		return fmt.Errorf("failed to read version: %w", err)
 	}
 	if f.Version < 2 || f.Version > 3 {
@@ -294,17 +366,18 @@ func (f *File) parseHeader(r io.ReadSeeker) error {
 	}
 
 	// Read counts
-	var tensorCount, metadataCount uint64
-	if err := binary.Read(r, binary.LittleEndian, &tensorCount); err != nil {
+	tensorCount, err := gr.readU64()
+	if err != nil {
 		return fmt.Errorf("failed to read tensor count: %w", err)
 	}
-	if err := binary.Read(r, binary.LittleEndian, &metadataCount); err != nil {
+	metadataCount, err := gr.readU64()
+	if err != nil {
 		return fmt.Errorf("failed to read metadata count: %w", err)
 	}
 
 	// Read metadata
 	for i := uint64(0); i < metadataCount; i++ {
-		key, value, err := f.readMetadataKV(r)
+		key, value, err := f.readMetadataKV(gr)
 		if err != nil {
 			return fmt.Errorf("failed to read metadata %d: %w", i, err)
 		}
@@ -314,7 +387,7 @@ func (f *File) parseHeader(r io.ReadSeeker) error {
 	// Read tensor infos
 	f.Tensors = make([]TensorInfo, tensorCount)
 	for i := uint64(0); i < tensorCount; i++ {
-		info, err := f.readTensorInfo(r)
+		info, err := f.readTensorInfo(gr)
 		if err != nil {
 			return fmt.Errorf("failed to read tensor info %d: %w", i, err)
 		}
@@ -328,34 +401,19 @@ func (f *File) parseHeader(r io.ReadSeeker) error {
 	}
 
 	// Calculate data offset (aligned)
-	currentPos, _ := r.Seek(0, io.SeekCurrent)
+	currentPos := gr.pos
 	f.DataOffset = ((currentPos + int64(alignment) - 1) / int64(alignment)) * int64(alignment)
 
 	return nil
 }
 
-func (f *File) readString(r io.Reader) (string, error) {
-	var length uint64
-	if err := binary.Read(r, binary.LittleEndian, &length); err != nil {
-		return "", err
-	}
-	if length > 65535 {
-		return "", fmt.Errorf("string too long: %d", length)
-	}
-	buf := make([]byte, length)
-	if _, err := io.ReadFull(r, buf); err != nil {
-		return "", err
-	}
-	return string(buf), nil
-}
-
-func (f *File) readMetadataKV(r io.Reader) (string, MetadataValue, error) {
-	key, err := f.readString(r)
+func (f *File) readMetadataKV(gr *ggufReader) (string, MetadataValue, error) {
+	key, err := gr.readString()
 	if err != nil {
 		return "", MetadataValue{}, fmt.Errorf("failed to read key: %w", err)
 	}
 
-	value, err := f.readMetadataValue(r)
+	value, err := f.readMetadataValue(gr)
 	if err != nil {
 		return "", MetadataValue{}, fmt.Errorf("failed to read value for %s: %w", key, err)
 	}
@@ -363,138 +421,201 @@ func (f *File) readMetadataKV(r io.Reader) (string, MetadataValue, error) {
 	return key, value, nil
 }
 
-func (f *File) readMetadataValue(r io.Reader) (MetadataValue, error) {
-	var valueType uint32
-	if err := binary.Read(r, binary.LittleEndian, &valueType); err != nil {
+func (f *File) readMetadataValue(gr *ggufReader) (MetadataValue, error) {
+	valueType, err := gr.readU32()
+	if err != nil {
 		return MetadataValue{}, err
 	}
 
-	v := MetadataValue{Type: MetadataType(valueType)}
+	mt := MetadataType(valueType)
+	v := MetadataValue{Type: mt}
 
-	switch MetadataType(valueType) {
+	switch mt {
 	case MetaTypeUint8:
-		binary.Read(r, binary.LittleEndian, &v.Uint8)
+		v.Uint8, err = gr.readU8()
 	case MetaTypeInt8:
-		binary.Read(r, binary.LittleEndian, &v.Int8)
+		var b uint8
+		b, err = gr.readU8()
+		v.Int8 = int8(b)
 	case MetaTypeUint16:
-		binary.Read(r, binary.LittleEndian, &v.Uint16)
+		v.Uint16, err = gr.readU16()
 	case MetaTypeInt16:
-		binary.Read(r, binary.LittleEndian, &v.Int16)
+		var u uint16
+		u, err = gr.readU16()
+		v.Int16 = int16(u)
 	case MetaTypeUint32:
-		binary.Read(r, binary.LittleEndian, &v.Uint32)
+		v.Uint32, err = gr.readU32()
 	case MetaTypeInt32:
-		binary.Read(r, binary.LittleEndian, &v.Int32)
+		var u uint32
+		u, err = gr.readU32()
+		v.Int32 = int32(u)
 	case MetaTypeUint64:
-		binary.Read(r, binary.LittleEndian, &v.Uint64)
+		v.Uint64, err = gr.readU64()
 	case MetaTypeInt64:
-		binary.Read(r, binary.LittleEndian, &v.Int64)
+		var u uint64
+		u, err = gr.readU64()
+		v.Int64 = int64(u)
 	case MetaTypeFloat32:
-		binary.Read(r, binary.LittleEndian, &v.Float32)
+		var u uint32
+		u, err = gr.readU32()
+		v.Float32 = math.Float32frombits(u)
 	case MetaTypeFloat64:
-		binary.Read(r, binary.LittleEndian, &v.Float64)
+		var u uint64
+		u, err = gr.readU64()
+		v.Float64 = math.Float64frombits(u)
 	case MetaTypeBool:
 		var b uint8
-		binary.Read(r, binary.LittleEndian, &b)
+		b, err = gr.readU8()
 		v.Bool = b != 0
 	case MetaTypeString:
-		s, err := f.readString(r)
-		if err != nil {
-			return v, err
-		}
-		v.String = s
+		v.String, err = gr.readString()
 	case MetaTypeArray:
 		var arrayType uint32
 		var arrayLen uint64
-		binary.Read(r, binary.LittleEndian, &arrayType)
-		binary.Read(r, binary.LittleEndian, &arrayLen)
-		v.ArrayType = MetadataType(arrayType)
+		if arrayType, err = gr.readU32(); err != nil {
+			return v, err
+		}
+		if arrayLen, err = gr.readU64(); err != nil {
+			return v, err
+		}
+		et := MetadataType(arrayType)
+		v.ArrayType = et
 		v.Array = make([]MetadataValue, arrayLen)
-		for i := uint64(0); i < arrayLen; i++ {
-			elem, err := f.readArrayElement(r, MetadataType(arrayType))
-			if err != nil {
+		// Fast bulk-read paths for common large tokenizer arrays
+		switch et {
+		case MetaTypeFloat32:
+			raw := make([]byte, arrayLen*4)
+			if err = gr.readFull(raw); err != nil {
 				return v, err
 			}
-			v.Array[i] = elem
+			for i := uint64(0); i < arrayLen; i++ {
+				v.Array[i] = MetadataValue{
+					Type:    MetaTypeFloat32,
+					Float32: math.Float32frombits(binary.LittleEndian.Uint32(raw[i*4:])),
+				}
+			}
+		case MetaTypeInt32:
+			raw := make([]byte, arrayLen*4)
+			if err = gr.readFull(raw); err != nil {
+				return v, err
+			}
+			for i := uint64(0); i < arrayLen; i++ {
+				v.Array[i] = MetadataValue{
+					Type:  MetaTypeInt32,
+					Int32: int32(binary.LittleEndian.Uint32(raw[i*4:])),
+				}
+			}
+		case MetaTypeUint32:
+			raw := make([]byte, arrayLen*4)
+			if err = gr.readFull(raw); err != nil {
+				return v, err
+			}
+			for i := uint64(0); i < arrayLen; i++ {
+				v.Array[i] = MetadataValue{
+					Type:   MetaTypeUint32,
+					Uint32: binary.LittleEndian.Uint32(raw[i*4:]),
+				}
+			}
+		case MetaTypeString:
+			for i := uint64(0); i < arrayLen; i++ {
+				s, sErr := gr.readString()
+				if sErr != nil {
+					return v, sErr
+				}
+				v.Array[i] = MetadataValue{Type: MetaTypeString, String: s}
+			}
+		default:
+			for i := uint64(0); i < arrayLen; i++ {
+				elem, eErr := f.readArrayElement(gr, et)
+				if eErr != nil {
+					return v, eErr
+				}
+				v.Array[i] = elem
+			}
 		}
 	default:
 		return v, fmt.Errorf("unknown metadata type: %d", valueType)
 	}
 
-	return v, nil
+	return v, err
 }
 
-func (f *File) readArrayElement(r io.Reader, elemType MetadataType) (MetadataValue, error) {
+func (f *File) readArrayElement(gr *ggufReader, elemType MetadataType) (MetadataValue, error) {
 	v := MetadataValue{Type: elemType}
+	var err error
 
 	switch elemType {
 	case MetaTypeUint8:
-		binary.Read(r, binary.LittleEndian, &v.Uint8)
+		v.Uint8, err = gr.readU8()
 	case MetaTypeInt8:
-		binary.Read(r, binary.LittleEndian, &v.Int8)
+		var b uint8
+		b, err = gr.readU8()
+		v.Int8 = int8(b)
 	case MetaTypeUint16:
-		binary.Read(r, binary.LittleEndian, &v.Uint16)
+		v.Uint16, err = gr.readU16()
 	case MetaTypeInt16:
-		binary.Read(r, binary.LittleEndian, &v.Int16)
+		var u uint16
+		u, err = gr.readU16()
+		v.Int16 = int16(u)
 	case MetaTypeUint32:
-		binary.Read(r, binary.LittleEndian, &v.Uint32)
+		v.Uint32, err = gr.readU32()
 	case MetaTypeInt32:
-		binary.Read(r, binary.LittleEndian, &v.Int32)
+		var u uint32
+		u, err = gr.readU32()
+		v.Int32 = int32(u)
 	case MetaTypeUint64:
-		binary.Read(r, binary.LittleEndian, &v.Uint64)
+		v.Uint64, err = gr.readU64()
 	case MetaTypeInt64:
-		binary.Read(r, binary.LittleEndian, &v.Int64)
+		var u uint64
+		u, err = gr.readU64()
+		v.Int64 = int64(u)
 	case MetaTypeFloat32:
-		binary.Read(r, binary.LittleEndian, &v.Float32)
+		var u uint32
+		u, err = gr.readU32()
+		v.Float32 = math.Float32frombits(u)
 	case MetaTypeFloat64:
-		binary.Read(r, binary.LittleEndian, &v.Float64)
+		var u uint64
+		u, err = gr.readU64()
+		v.Float64 = math.Float64frombits(u)
 	case MetaTypeBool:
 		var b uint8
-		binary.Read(r, binary.LittleEndian, &b)
+		b, err = gr.readU8()
 		v.Bool = b != 0
 	case MetaTypeString:
-		s, err := f.readString(r)
-		if err != nil {
-			return v, err
-		}
-		v.String = s
+		v.String, err = gr.readString()
 	}
 
-	return v, nil
+	return v, err
 }
 
-func (f *File) readTensorInfo(r io.Reader) (TensorInfo, error) {
+func (f *File) readTensorInfo(gr *ggufReader) (TensorInfo, error) {
 	var info TensorInfo
 
-	// Read name
-	name, err := f.readString(r)
+	name, err := gr.readString()
 	if err != nil {
 		return info, fmt.Errorf("failed to read tensor name: %w", err)
 	}
 	info.Name = name
 
-	// Read number of dimensions
-	var nDims uint32
-	if err := binary.Read(r, binary.LittleEndian, &nDims); err != nil {
+	nDims, err := gr.readU32()
+	if err != nil {
 		return info, err
 	}
 
-	// Read dimensions
 	info.Dimensions = make([]uint64, nDims)
 	for i := uint32(0); i < nDims; i++ {
-		if err := binary.Read(r, binary.LittleEndian, &info.Dimensions[i]); err != nil {
+		if info.Dimensions[i], err = gr.readU64(); err != nil {
 			return info, err
 		}
 	}
 
-	// Read type
-	var tensorType uint32
-	if err := binary.Read(r, binary.LittleEndian, &tensorType); err != nil {
+	tensorType, err := gr.readU32()
+	if err != nil {
 		return info, err
 	}
 	info.Type = TensorType(tensorType)
 
-	// Read offset
-	if err := binary.Read(r, binary.LittleEndian, &info.Offset); err != nil {
+	if info.Offset, err = gr.readU64(); err != nil {
 		return info, err
 	}
 
@@ -594,28 +715,39 @@ func (f *File) GetTensor(name string) (TensorInfo, bool) {
 	return TensorInfo{}, false
 }
 
+// Path returns the filesystem path of the opened GGUF file.
+func (f *File) Path() string {
+	if f.file != nil {
+		return f.file.Name()
+	}
+	return ""
+}
+
+// OSFile returns the underlying *os.File (for mmap / zero-copy loading).
+func (f *File) OSFile() *os.File {
+	return f.file
+}
+
+// ByteSize returns the number of raw bytes occupied by this tensor in the GGUF data section.
+func (t TensorInfo) ByteSize() uint64 {
+	numElements := t.NumElements()
+	blockSize := uint64(t.Type.BlockSize())
+	bytesPerBlock := uint64(t.Type.BytesPerBlock())
+	numBlocks := (numElements + blockSize - 1) / blockSize
+	return numBlocks * bytesPerBlock
+}
+
 // ReadTensorData reads the raw data for a tensor.
 func (f *File) ReadTensorData(info TensorInfo) ([]byte, error) {
 	if f.file == nil {
 		return nil, fmt.Errorf("file not open")
 	}
 
-	// Calculate size in bytes
-	numElements := info.NumElements()
-	blockSize := uint64(info.Type.BlockSize())
-	bytesPerBlock := uint64(info.Type.BytesPerBlock())
-	numBlocks := (numElements + blockSize - 1) / blockSize
-	dataSize := numBlocks * bytesPerBlock
+	dataSize := info.ByteSize()
 
-	// Seek to tensor data
 	offset := f.DataOffset + int64(info.Offset)
-	if _, err := f.file.Seek(offset, io.SeekStart); err != nil {
-		return nil, err
-	}
-
-	// Read data
 	data := make([]byte, dataSize)
-	if _, err := io.ReadFull(f.file, data); err != nil {
+	if _, err := f.file.ReadAt(data, offset); err != nil {
 		return nil, err
 	}
 

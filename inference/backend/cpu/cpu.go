@@ -922,6 +922,11 @@ func (b *CPUBackend) MatMulQ4_0(a, bQ4, out tensor.DevicePtr, m, n, k int) {
 	wg.Wait()
 }
 
+// MatMulQ4_1 performs C = A @ B^T where A is [M,K] in F32, B is [N,K] in Q4_1 format.
+func (b *CPUBackend) MatMulQ4_1(a, bQ4_1, out tensor.DevicePtr, m, n, k int) {
+	panic("MatMulQ4_1 not implemented for CPU backend - use GPU backend or dequantize to F32")
+}
+
 // MatMulQ6_K performs C = A @ B^T where A is [M,K] in F32, B is [N,K] in Q6_K format.
 // This is a CPU fallback implementation - used if GPU Q6_K kernel not available.
 // For now, we panic since Q6_K should always be handled by GPU or dequantized to F32.

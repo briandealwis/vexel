@@ -261,6 +261,8 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 
 	var logits tensor.Tensor
 	var err error
+	var preSampledToken int
+	hasPreSampled := false
 
 	startTime := time.Now()
 
@@ -270,7 +272,11 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 		if os.Getenv("DEBUG_DECODE") == "1" {
 			fmt.Printf("[SCHEDULER] Calling DecodeWithGPUKV tokens=%v pos=%d\n", tokens, positions[0])
 		}
-		if len(decodeSeqs) == 1 {
+		if len(decodeSeqs) == 1 && s.config.SamplerConfig.Temperature == 0 {
+			// Single-CB fused decode + GPU argmax (saves an entire GPU command buffer roundtrip)
+			preSampledToken, err = s.runtime.DecodeWithGPUKVGreedy(tokens, positions[0])
+			hasPreSampled = true
+		} else if len(decodeSeqs) == 1 {
 			logits, err = s.runtime.DecodeWithGPUKV(tokens, positions[0])
 		} else {
 			// Process one at a time for multi-sequence
@@ -399,7 +405,12 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 			if seq.State() == StatePending {
 				seq.SetState(StateDecoding)
 			}
-			tokenID := s.sampleToken(logits, vocabSize)
+			var tokenID int
+			if hasPreSampled {
+				tokenID = preSampledToken
+			} else {
+				tokenID = s.sampleToken(logits, vocabSize)
+			}
 			seq.AddGeneratedToken(tokenID)
 
 			// Check for EOS
@@ -579,31 +590,41 @@ func (s *Scheduler) runGPUPrefill(seq *Sequence) error {
 
 	// Run prefill with all tokens at once using GPU KV cache
 	startTime := time.Now()
-	logits, err := s.runtime.DecodeWithGPUKV(promptTokens, 0)
+	var tokenID int
+	if s.config.SamplerConfig.Temperature == 0 {
+		var err error
+		tokenID, err = s.runtime.DecodeWithGPUKVGreedy(promptTokens, 0)
+		if err != nil {
+			return fmt.Errorf("GPU prefill failed: %w", err)
+		}
+		seq.SetPrefillComplete(len(promptTokens))
+		seq.AddGeneratedToken(tokenID)
+	} else {
+		logits, err := s.runtime.DecodeWithGPUKV(promptTokens, 0)
+		if err != nil {
+			return fmt.Errorf("GPU prefill failed: %w", err)
+		}
 
-	if err != nil {
-		return fmt.Errorf("GPU prefill failed: %w", err)
+		// Mark all prompt tokens as processed
+		seq.SetPrefillComplete(len(promptTokens))
+
+		// Sample from the logits (which are for the last prompt token)
+		vocabSize := s.runtime.Config().VocabSize
+		numLogitElements := logits.NumElements()
+		logitsData := s.getLogitsOnCPU(logits, numLogitElements)
+
+		if logitsData == nil || len(logitsData) < vocabSize {
+			seq.SetState(StateDecoding)
+			return nil
+		}
+
+		// Extract last row of logits (for multi-token prefill, logits shape is [seqLen, vocabSize])
+		seqLogits := logitsData[len(logitsData)-vocabSize:]
+
+		// Sample first generated token
+		tokenID = s.sampler.Sample(seqLogits)
+		seq.AddGeneratedToken(tokenID)
 	}
-
-	// Mark all prompt tokens as processed
-	seq.SetPrefillComplete(len(promptTokens))
-
-	// Sample from the logits (which are for the last prompt token)
-	vocabSize := s.runtime.Config().VocabSize
-	numLogitElements := logits.NumElements()
-	logitsData := s.getLogitsOnCPU(logits, numLogitElements)
-
-	if logitsData == nil || len(logitsData) < vocabSize {
-		seq.SetState(StateDecoding)
-		return nil
-	}
-
-	// Extract last row of logits (for multi-token prefill, logits shape is [seqLen, vocabSize])
-	seqLogits := logitsData[len(logitsData)-vocabSize:]
-
-	// Sample first generated token
-	tokenID := s.sampler.Sample(seqLogits)
-	seq.AddGeneratedToken(tokenID)
 
 	// Update metrics (including sampling/sync time)
 	prefillTime := time.Since(startTime)

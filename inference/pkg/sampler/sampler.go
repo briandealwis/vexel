@@ -52,6 +52,13 @@ func (s *Sampler) Sample(logits []float32) int {
 		return Argmax(logits)
 	}
 
+	// Fast path when TopK is set: find the top-K logits in O(V) without allocating
+	// full-vocab probability arrays or sorting 250K elements. Since softmax is
+	// strictly monotonic, top-K on logits is identical to top-K on probabilities.
+	if s.config.TopK > 0 && s.config.TopK < len(logits) {
+		return s.sampleTopKFast(logits, s.config.TopK)
+	}
+
 	// Apply temperature
 	scaled := make([]float32, len(logits))
 	for i, v := range logits {
@@ -61,11 +68,6 @@ func (s *Sampler) Sample(logits []float32) int {
 	// Convert to probabilities
 	probs := softmax(scaled)
 
-	// Apply top-k
-	if s.config.TopK > 0 && s.config.TopK < len(probs) {
-		probs = topK(probs, s.config.TopK)
-	}
-
 	// Apply top-p (nucleus)
 	if s.config.TopP > 0 && s.config.TopP < 1.0 {
 		probs = topP(probs, s.config.TopP)
@@ -73,6 +75,100 @@ func (s *Sampler) Sample(logits []float32) int {
 
 	// Sample from distribution
 	return sampleFromProbs(probs, s.rng)
+}
+
+type idxVal struct {
+	idx int
+	val float32
+}
+
+// sampleTopKFast selects the top-K logits in O(V) using a min-heap of size K,
+// then applies temperature scaling, softmax, optional top-P, and sampling only
+// over those K candidates.
+func (s *Sampler) sampleTopKFast(logits []float32, k int) int {
+	heap := make([]idxVal, k)
+	for i := 0; i < k; i++ {
+		heap[i] = idxVal{idx: i, val: logits[i]}
+	}
+	// Heapify min-heap
+	for i := k/2 - 1; i >= 0; i-- {
+		siftDownMin(heap, i, k)
+	}
+	// Stream remaining logits
+	for i := k; i < len(logits); i++ {
+		v := logits[i]
+		if v > heap[0].val {
+			heap[0] = idxVal{idx: i, val: v}
+			siftDownMin(heap, 0, k)
+		}
+	}
+
+	// Sort the K candidates descending by logit
+	sort.Slice(heap, func(i, j int) bool { return heap[i].val > heap[j].val })
+
+	// Temperature scaling + numerically stable softmax over the K candidates
+	invTemp := float32(1.0) / s.config.Temperature
+	maxScaled := heap[0].val * invTemp
+	probs := make([]float32, k)
+	var sum float32
+	for i := 0; i < k; i++ {
+		p := float32(math.Exp(float64(heap[i].val*invTemp - maxScaled)))
+		probs[i] = p
+		sum += p
+	}
+	if sum > 0 {
+		for i := 0; i < k; i++ {
+			probs[i] /= sum
+		}
+	}
+
+	// Optional top-P cutoff (candidates are already sorted descending)
+	cutoff := k
+	if s.config.TopP > 0 && s.config.TopP < 1.0 {
+		var cum float32
+		var keptSum float32
+		for i := 0; i < k; i++ {
+			cum += probs[i]
+			keptSum += probs[i]
+			if cum >= s.config.TopP {
+				cutoff = i + 1
+				break
+			}
+		}
+		if keptSum > 0 {
+			for i := 0; i < cutoff; i++ {
+				probs[i] /= keptSum
+			}
+		}
+	}
+
+	r := s.rng.Float32()
+	var cum float32
+	for i := 0; i < cutoff; i++ {
+		cum += probs[i]
+		if r < cum {
+			return heap[i].idx
+		}
+	}
+	return heap[cutoff-1].idx
+}
+
+func siftDownMin(h []idxVal, i, n int) {
+	for {
+		left := 2*i + 1
+		if left >= n {
+			break
+		}
+		smallest := left
+		if right := left + 1; right < n && h[right].val < h[left].val {
+			smallest = right
+		}
+		if h[i].val <= h[smallest].val {
+			break
+		}
+		h[i], h[smallest] = h[smallest], h[i]
+		i = smallest
+	}
 }
 
 // Argmax returns the index of the maximum value in the slice.

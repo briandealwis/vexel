@@ -244,9 +244,7 @@ func (m *ModelRuntime) DecodeStep(inputs BatchRuntimeInputs) (tensor.Tensor, err
 	state := tensor.NewTensor(tensor.NewShape(batchSize, hiddenSize), m.config.DType, statePtr)
 
 	// 3. Embedding Lookup
-	if !m.Embedding.DevicePtr().IsNil() {
-		m.backend.Embedding(tokenPtr, batchSize, m.Embedding.DevicePtr(), statePtr, vocabSize, hiddenSize)
-	}
+	m.embedTokens(tokenPtr, batchSize, statePtr, vocabSize, hiddenSize)
 	// No sync needed - next operation depends on same data
 	if debugDecode {
 		m.backend.Sync()
@@ -389,9 +387,7 @@ func (m *ModelRuntime) DecodeWithPagedKV(tokens []int, seqID int64, pos int) (te
 	state := tensor.NewTensor(tensor.NewShape(batchSize, hiddenSize), m.config.DType, statePtr)
 
 	// 3. Embedding Lookup
-	if !m.Embedding.DevicePtr().IsNil() {
-		m.backend.Embedding(tokenPtr, batchSize, m.Embedding.DevicePtr(), statePtr, vocabSize, hiddenSize)
-	}
+	m.embedTokens(tokenPtr, batchSize, statePtr, vocabSize, hiddenSize)
 	m.backend.Sync() // Wait for embedding before layers read state
 
 	// 4. Allocate Scratch for Layers
@@ -442,12 +438,25 @@ func (m *ModelRuntime) DecodeWithPagedKV(tokens []int, seqID int64, pos int) (te
 // This is faster than DecodeWithPagedKV because it avoids CPU roundtrips.
 // pos: current position in the sequence
 func (m *ModelRuntime) DecodeWithGPUKV(tokens []int, pos int) (tensor.Tensor, error) {
+	logits, _, err := m.decodeWithGPUKV(tokens, pos, false)
+	return logits, err
+}
+
+// DecodeWithGPUKVGreedy performs a forward pass using GPU-resident KV cache and
+// encodes GPU argmax into the same command buffer, eliminating an extra GPU
+// submit/sync roundtrip for greedy sampling (temperature == 0).
+func (m *ModelRuntime) DecodeWithGPUKVGreedy(tokens []int, pos int) (int, error) {
+	_, tokenID, err := m.decodeWithGPUKV(tokens, pos, true)
+	return tokenID, err
+}
+
+func (m *ModelRuntime) decodeWithGPUKV(tokens []int, pos int, greedy bool) (tensor.Tensor, int, error) {
 	if len(tokens) == 0 {
-		return tensor.Tensor{}, nil
+		return tensor.Tensor{}, 0, nil
 	}
 
 	if m.gpuCache == nil {
-		return tensor.Tensor{}, fmt.Errorf("GPU KV cache not initialized")
+		return tensor.Tensor{}, 0, fmt.Errorf("GPU KV cache not initialized")
 	}
 
 	// Timing instrumentation
@@ -472,12 +481,12 @@ func (m *ModelRuntime) DecodeWithGPUKV(tokens []int, pos int) (tensor.Tensor, er
 	vocabSize := m.config.VocabSize
 
 	if m.ctx == nil {
-		return tensor.Tensor{}, fmt.Errorf("inference context not initialized")
+		return tensor.Tensor{}, 0, fmt.Errorf("inference context not initialized")
 	}
 
 	arena := m.ctx.GetArena(memory.Scratch)
 	if arena == nil {
-		return tensor.Tensor{}, fmt.Errorf("scratch arena not initialized")
+		return tensor.Tensor{}, 0, fmt.Errorf("scratch arena not initialized")
 	}
 
 	m.ctx.ResetScratch()
@@ -490,21 +499,19 @@ func (m *ModelRuntime) DecodeWithGPUKV(tokens []int, pos int) (tensor.Tensor, er
 	tokenBytes := int32ToBytes(tokens)
 	tokenPtr, err := allocPtr(len(tokenBytes))
 	if err != nil {
-		return tensor.Tensor{}, err
+		return tensor.Tensor{}, 0, err
 	}
 	m.backend.ToDevice(tokenPtr, tokenBytes)
 
 	// 2. Allocate State [Batch, Hidden]
 	statePtr, err := allocPtr(batchSize * hiddenSize * 4)
 	if err != nil {
-		return tensor.Tensor{}, err
+		return tensor.Tensor{}, 0, err
 	}
 	state := tensor.NewTensor(tensor.NewShape(batchSize, hiddenSize), m.config.DType, statePtr)
 
 	// 3. Embedding Lookup
-	if !m.Embedding.DevicePtr().IsNil() {
-		m.backend.Embedding(tokenPtr, batchSize, m.Embedding.DevicePtr(), statePtr, vocabSize, hiddenSize)
-	}
+	m.embedTokens(tokenPtr, batchSize, statePtr, vocabSize, hiddenSize)
 	if debugDecode {
 		m.backend.Sync()
 		debugTensor("[GPU] After Embedding", m.backend, statePtr, batchSize*hiddenSize)
@@ -514,7 +521,7 @@ func (m *ModelRuntime) DecodeWithGPUKV(tokens []int, pos int) (tensor.Tensor, er
 	scratchBytes := m.config.ScratchBytes(batchSize)
 	scratchPtr, err := allocPtr(int(scratchBytes))
 	if err != nil {
-		return tensor.Tensor{}, err
+		return tensor.Tensor{}, 0, err
 	}
 	scratch := tensor.NewTensor(tensor.NewShape(int(scratchBytes/4)), m.config.DType, scratchPtr)
 
@@ -522,9 +529,16 @@ func (m *ModelRuntime) DecodeWithGPUKV(tokens []int, pos int) (tensor.Tensor, er
 	// Cross-layer batching: wrap all layers in a single command buffer.
 	// Per-layer BeginBatch/EndBatch calls become nested (refcounted) no-ops,
 	// and the entire forward pass uses one CB with memory barriers between layers.
-	if batcher, ok := m.backend.(backend.Batcher); ok && !cachedGPUProfile {
+	batcher, hasBatcher := m.backend.(backend.Batcher)
+	inBatch := false
+	if hasBatcher && !cachedGPUProfile {
 		batcher.BeginBatch()
-		defer batcher.EndBatch()
+		inBatch = true
+		defer func() {
+			if inBatch {
+				batcher.EndBatch()
+			}
+		}()
 	}
 
 	// Timing: mark end of setup, start of layer loop
@@ -539,7 +553,7 @@ func (m *ModelRuntime) DecodeWithGPUKV(tokens []int, pos int) (tensor.Tensor, er
 	for i, layer := range m.layers {
 		state, err = layer.ExecuteWithGPUKV(state, scratch, m.gpuCache, i, pos)
 		if err != nil {
-			return tensor.Tensor{}, fmt.Errorf("layer %d: %w", i, err)
+			return tensor.Tensor{}, 0, fmt.Errorf("layer %d: %w", i, err)
 		}
 		// Debug every layer to trace where values go wrong
 		if debugNow {
@@ -573,7 +587,7 @@ func (m *ModelRuntime) DecodeWithGPUKV(tokens []int, pos int) (tensor.Tensor, er
 		} else if statePtr.Location() == tensor.CPU {
 			lastStatePtr = tensor.DevicePtrOffset(statePtr, uintptr((batchSize-1)*hiddenSize*4))
 		} else {
-			return tensor.Tensor{}, fmt.Errorf("backend doesn't support BufferCopier interface")
+			return tensor.Tensor{}, 0, fmt.Errorf("backend doesn't support BufferCopier interface")
 		}
 	}
 
@@ -587,13 +601,53 @@ func (m *ModelRuntime) DecodeWithGPUKV(tokens []int, pos int) (tensor.Tensor, er
 	// 8. Compute Logits for last token only (M=1)
 	logitsPtr, err := allocPtr(vocabSize * 4)
 	if err != nil {
-		return tensor.Tensor{}, err
+		return tensor.Tensor{}, 0, err
 	}
 	logits := tensor.NewTensor(tensor.NewShape(1, vocabSize), m.config.DType, logitsPtr)
 
 	m.outputHeadMatMul(lastStatePtr, logitsPtr, 1, vocabSize, hiddenSize)
 
+	// Optional fused GPU argmax in the exact same command buffer (eliminates 2nd CB submit+sync!)
+	type batchedArgmax interface {
+		ArgmaxBatched(input tensor.DevicePtr, n int)
+		ReadArgmaxResult() int
+	}
+	var greedyToken int
+	usedBatchedArgmax := false
+	if greedy {
+		if ba, ok := m.backend.(batchedArgmax); ok {
+			if inBatch {
+				batcher.MemoryBarrier()
+			}
+			ba.ArgmaxBatched(logitsPtr, vocabSize)
+			usedBatchedArgmax = true
+		}
+	}
+
+	if inBatch {
+		batcher.EndBatch()
+		inBatch = false
+	}
 	m.backend.Sync()
+
+	if greedy {
+		if usedBatchedArgmax {
+			greedyToken = m.backend.(batchedArgmax).ReadArgmaxResult()
+		} else if am, ok := m.backend.(backend.ArgmaxOps); ok {
+			greedyToken = am.Argmax(logitsPtr, vocabSize)
+		} else {
+			data := make([]byte, vocabSize*4)
+			m.backend.ToHost(data, logitsPtr)
+			vals := bytesToFloat32(data)
+			bestVal := float32(-math.MaxFloat32)
+			for i, v := range vals {
+				if v > bestVal {
+					bestVal = v
+					greedyToken = i
+				}
+			}
+		}
+	}
 
 	// Timing: record all sections
 	if decodeTimingActive.Load() {
@@ -609,7 +663,7 @@ func (m *ModelRuntime) DecodeWithGPUKV(tokens []int, pos int) (tensor.Tensor, er
 		debugLogits(m.backend, logitsPtr, vocabSize)
 	}
 
-	return logits, nil
+	return logits, greedyToken, nil
 }
 
 // DecodeEarlyExit runs the model on tokens but exits after only `maxLayers` transformer
@@ -665,9 +719,7 @@ func (m *ModelRuntime) DecodeEarlyExit(tokens []int, pos int, maxLayers int) (te
 	}
 	state := tensor.NewTensor(tensor.NewShape(batchSize, hiddenSize), m.config.DType, statePtr)
 
-	if !m.Embedding.DevicePtr().IsNil() {
-		m.backend.Embedding(tokenPtr, batchSize, m.Embedding.DevicePtr(), statePtr, vocabSize, hiddenSize)
-	}
+	m.embedTokens(tokenPtr, batchSize, statePtr, vocabSize, hiddenSize)
 
 	// 2. Scratch
 	scratchBytes := m.config.ScratchBytes(batchSize)
@@ -679,9 +731,16 @@ func (m *ModelRuntime) DecodeEarlyExit(tokens []int, pos int, maxLayers int) (te
 
 	// 3. Layer Loop — only run first maxLayers
 	// Cross-layer batching: single CB for all layers
-	if batcher, ok := m.backend.(backend.Batcher); ok && os.Getenv("VEXEL_GPU_PROFILE") != "1" {
+	batcher, hasBatcher := m.backend.(backend.Batcher)
+	inBatch := false
+	if hasBatcher && !cachedGPUProfile {
 		batcher.BeginBatch()
-		defer batcher.EndBatch()
+		inBatch = true
+		defer func() {
+			if inBatch {
+				batcher.EndBatch()
+			}
+		}()
 	}
 	for i := 0; i < maxLayers; i++ {
 		state, err = m.layers[i].ExecuteWithGPUKV(state, scratch, m.gpuCache, i, pos)
@@ -716,6 +775,10 @@ func (m *ModelRuntime) DecodeEarlyExit(tokens []int, pos int, maxLayers int) (te
 	logits := tensor.NewTensor(tensor.NewShape(1, vocabSize), m.config.DType, logitsPtr)
 	m.outputHeadMatMul(lastStatePtr, logitsPtr, 1, vocabSize, hiddenSize)
 
+	if inBatch {
+		batcher.EndBatch()
+		inBatch = false
+	}
 	m.backend.Sync()
 
 	return logits, nil
@@ -790,9 +853,7 @@ func (m *ModelRuntime) PrefillWithPagedKV(tokens []int, seqID int64, startPos in
 	state := tensor.NewTensor(tensor.NewShape(seqLen, hiddenSize), m.config.DType, statePtr)
 
 	// 3. Embedding Lookup
-	if !m.Embedding.DevicePtr().IsNil() {
-		m.backend.Embedding(tokenPtr, seqLen, m.Embedding.DevicePtr(), statePtr, vocabSize, hiddenSize)
-	}
+	m.embedTokens(tokenPtr, seqLen, statePtr, vocabSize, hiddenSize)
 	m.backend.Sync() // CRITICAL: Wait for embedding before layers read state
 
 	debugTensor("[PREFILL] After Embedding", m.backend, statePtr, seqLen*hiddenSize)
@@ -914,9 +975,7 @@ func (m *ModelRuntime) DecodeWithGPUKVAndHidden(tokens []int, pos int) (logits t
 	state := tensor.NewTensor(tensor.NewShape(batchSize, hiddenSize), m.config.DType, statePtr)
 
 	// 3. Embedding Lookup
-	if !m.Embedding.DevicePtr().IsNil() {
-		m.backend.Embedding(tokenPtr, batchSize, m.Embedding.DevicePtr(), statePtr, vocabSize, hiddenSize)
-	}
+	m.embedTokens(tokenPtr, batchSize, statePtr, vocabSize, hiddenSize)
 
 	// 4. Allocate Scratch for Layers
 	scratchBytes := m.config.ScratchBytes(batchSize)
@@ -928,9 +987,16 @@ func (m *ModelRuntime) DecodeWithGPUKVAndHidden(tokens []int, pos int) (logits t
 
 	// 5. Layer Loop using ExecuteWithGPUKV
 	// Cross-layer batching: single CB for all layers
-	if batcher, ok := m.backend.(backend.Batcher); ok && os.Getenv("VEXEL_GPU_PROFILE") != "1" {
+	batcher, hasBatcher := m.backend.(backend.Batcher)
+	inBatch := false
+	if hasBatcher && !cachedGPUProfile {
 		batcher.BeginBatch()
-		defer batcher.EndBatch()
+		inBatch = true
+		defer func() {
+			if inBatch {
+				batcher.EndBatch()
+			}
+		}()
 	}
 	for i, layer := range m.layers {
 		state, err = layer.ExecuteWithGPUKV(state, scratch, m.gpuCache, i, pos)
@@ -974,6 +1040,10 @@ func (m *ModelRuntime) DecodeWithGPUKVAndHidden(tokens []int, pos int) (logits t
 
 	m.outputHeadMatMul(lastStatePtr, logitsPtr, 1, vocabSize, hiddenSize)
 
+	if inBatch {
+		batcher.EndBatch()
+		inBatch = false
+	}
 	m.backend.Sync()
 
 	return logits, hidden, nil
@@ -1041,9 +1111,7 @@ func (m *ModelRuntime) VerifySpeculative(tokens []int, pos int) (tensor.Tensor, 
 	state := tensor.NewTensor(tensor.NewShape(seqLen, hiddenSize), m.config.DType, statePtr)
 
 	// 3. Embedding Lookup
-	if !m.Embedding.DevicePtr().IsNil() {
-		m.backend.Embedding(tokenPtr, seqLen, m.Embedding.DevicePtr(), statePtr, vocabSize, hiddenSize)
-	}
+	m.embedTokens(tokenPtr, seqLen, statePtr, vocabSize, hiddenSize)
 
 	// 4. Allocate scratch tensor
 	scratchPtr, err := allocPtr(int(m.config.ScratchBytes(seqLen)))
@@ -1141,9 +1209,7 @@ func (m *ModelRuntime) VerifySpeculativeWithHidden(tokens []int, pos int) (tenso
 	state := tensor.NewTensor(tensor.NewShape(seqLen, hiddenSize), m.config.DType, statePtr)
 
 	// 3. Embedding Lookup
-	if !m.Embedding.DevicePtr().IsNil() {
-		m.backend.Embedding(tokenPtr, seqLen, m.Embedding.DevicePtr(), statePtr, vocabSize, hiddenSize)
-	}
+	m.embedTokens(tokenPtr, seqLen, statePtr, vocabSize, hiddenSize)
 
 	// 4. Allocate scratch tensor
 	scratchPtr, err := allocPtr(int(m.config.ScratchBytes(seqLen)))

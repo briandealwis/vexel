@@ -34,13 +34,23 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose bo
 		return nil, nil, nil, fmt.Errorf("--model flag is required")
 	}
 
-	gpuBackend, err := metal.NewBackend(0)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("metal backend: %w", err)
+	// Overlap Metal backend initialization with GGUF header parsing & tokenizer loading.
+	type metalInitRes struct {
+		backend *metal.Backend
+		err     error
 	}
+	metalCh := make(chan metalInitRes, 1)
+	go func() {
+		b, err := metal.NewBackend(0)
+		metalCh <- metalInitRes{backend: b, err: err}
+	}()
 
 	gf, err := gguf.Open(modelPath)
 	if err != nil {
+		res := <-metalCh
+		if res.backend != nil {
+			res.backend.Close()
+		}
 		return nil, nil, nil, fmt.Errorf("open GGUF: %w", err)
 	}
 	modelCfg := runtime.ModelConfigFromGGUF(gf.GetModelConfig())
@@ -51,7 +61,9 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose bo
 		tok, err = tokenizer.Load(tokenizerPath)
 		if err != nil {
 			gf.Close()
-			gpuBackend.Close()
+			if res := <-metalCh; res.backend != nil {
+				res.backend.Close()
+			}
 			return nil, nil, nil, fmt.Errorf("load tokenizer: %w", err)
 		}
 	} else {
@@ -67,7 +79,9 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose bo
 				log.Printf("Loaded tokenizer from %s", fallbackPath)
 			} else {
 				gf.Close()
-				gpuBackend.Close()
+				if res := <-metalCh; res.backend != nil {
+					res.backend.Close()
+				}
 				return nil, nil, nil, fmt.Errorf("no tokenizer found in GGUF or %s", fallbackPath)
 			}
 		}
@@ -75,7 +89,13 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose bo
 	if verbose {
 		fmt.Print(tok.Dump())
 	}
-	gf.Close()
+
+	res := <-metalCh
+	if res.err != nil {
+		gf.Close()
+		return nil, nil, nil, fmt.Errorf("metal backend: %w", res.err)
+	}
+	gpuBackend := res.backend
 
 	// Arena must be sized for the maximum batch size in any forward pass.
 	// During prefill, batchSize = prompt length, which can be up to maxContextLen.
@@ -93,6 +113,7 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose bo
 
 	model, err := runtime.NewModelRuntime(gpuBackend, memCtx, nil, modelCfg)
 	if err != nil {
+		gf.Close()
 		gpuBackend.Close()
 		return nil, nil, nil, fmt.Errorf("create runtime: %w", err)
 	}
@@ -100,7 +121,8 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose bo
 	if verbose {
 		log.Printf("Loading weights from %s...", modelPath)
 	}
-	if err := model.LoadWeights(modelPath); err != nil {
+	if err := model.LoadWeightsFromGGUF(gf); err != nil {
+		gf.Close()
 		gpuBackend.Close()
 		return nil, nil, nil, fmt.Errorf("load weights: %w", err)
 	}
@@ -130,7 +152,6 @@ func loadDraftModel(draftPath string, gpuBackend *metal.Backend, maxTokens int, 
 		return nil, fmt.Errorf("open draft GGUF: %w", err)
 	}
 	draftCfg := runtime.ModelConfigFromGGUF(gf.GetModelConfig())
-	gf.Close()
 
 	maxContextLen := 2048
 	maxBatchSize := maxContextLen
@@ -144,13 +165,15 @@ func loadDraftModel(draftPath string, gpuBackend *metal.Backend, maxTokens int, 
 
 	draft, err := runtime.NewModelRuntime(gpuBackend, memCtx, nil, draftCfg)
 	if err != nil {
+		gf.Close()
 		return nil, fmt.Errorf("create draft runtime: %w", err)
 	}
 
 	if verbose {
 		log.Printf("Loading draft model from %s...", draftPath)
 	}
-	if err := draft.LoadWeights(draftPath); err != nil {
+	if err := draft.LoadWeightsFromGGUF(gf); err != nil {
+		gf.Close()
 		return nil, fmt.Errorf("load draft weights: %w", err)
 	}
 	if err := draft.CopyWeightsToDevice(); err != nil {

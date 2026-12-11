@@ -281,6 +281,21 @@ func (m *ModelRuntime) GetGPUBlockPool() *GPUBlockPool {
 
 var outputHeadDebugOnce sync.Once
 
+// embedTokens performs embedding lookup for token IDs into outPtr [numTokens, hiddenSize] F32,
+// dispatching to QuantizedEmbedding when the embedding table is stored in quantized form.
+func (m *ModelRuntime) embedTokens(tokenPtr tensor.DevicePtr, numTokens int, outPtr tensor.DevicePtr, vocabSize, hiddenSize int) {
+	if m.Embedding.DevicePtr().IsNil() {
+		return
+	}
+	if m.Embedding.IsQuantized() {
+		if qe, ok := m.backend.(backend.QuantizedEmbedding); ok {
+			qe.EmbeddingQuantized(tokenPtr, numTokens, m.Embedding.DevicePtr(), outPtr, vocabSize, hiddenSize, m.Embedding.QuantProfile())
+			return
+		}
+	}
+	m.backend.Embedding(tokenPtr, numTokens, m.Embedding.DevicePtr(), outPtr, vocabSize, hiddenSize)
+}
+
 // outputHeadMatMul performs logits = state @ OutputHead^T, using quantized kernel if available.
 func (m *ModelRuntime) outputHeadMatMul(statePtr, logitsPtr tensor.DevicePtr, batchSize, vocabSize, hiddenSize int) {
 	if m.OutputHead.DevicePtr().IsNil() {
@@ -298,7 +313,7 @@ func (m *ModelRuntime) outputHeadMatMul(statePtr, logitsPtr tensor.DevicePtr, ba
 			})
 
 			// For batch operations, process one position at a time
-			if batchSize > 1 && (profile == tensor.Q6_K || profile == tensor.Q4_0 || profile == tensor.Q4_K || profile == tensor.Q5_K) {
+			if batchSize > 1 && (profile == tensor.Q6_K || profile == tensor.Q4_0 || profile == tensor.Q4_1 || profile == tensor.Q4_K || profile == tensor.Q5_K) {
 				stateRowBytes := uintptr(hiddenSize * 4)
 				logitsRowBytes := uintptr(vocabSize * 4)
 
@@ -313,6 +328,8 @@ func (m *ModelRuntime) outputHeadMatMul(statePtr, logitsPtr tensor.DevicePtr, ba
 						quantBackend.MatMulQ5_K(rowStatePtr, m.OutputHead.DevicePtr(), rowLogitsPtr, 1, vocabSize, hiddenSize)
 					case tensor.Q4_0:
 						quantBackend.MatMulQ4_0(rowStatePtr, m.OutputHead.DevicePtr(), rowLogitsPtr, 1, vocabSize, hiddenSize)
+					case tensor.Q4_1:
+						quantBackend.MatMulQ4_1(rowStatePtr, m.OutputHead.DevicePtr(), rowLogitsPtr, 1, vocabSize, hiddenSize)
 					case tensor.Q4_K:
 						quantBackend.MatMulQ4_K(rowStatePtr, m.OutputHead.DevicePtr(), rowLogitsPtr, 1, vocabSize, hiddenSize)
 					}
@@ -330,6 +347,9 @@ func (m *ModelRuntime) outputHeadMatMul(statePtr, logitsPtr tensor.DevicePtr, ba
 				return
 			case tensor.Q4_0:
 				quantBackend.MatMulQ4_0(statePtr, m.OutputHead.DevicePtr(), logitsPtr, batchSize, vocabSize, hiddenSize)
+				return
+			case tensor.Q4_1:
+				quantBackend.MatMulQ4_1(statePtr, m.OutputHead.DevicePtr(), logitsPtr, batchSize, vocabSize, hiddenSize)
 				return
 			case tensor.Q4_K:
 				quantBackend.MatMulQ4_K(statePtr, m.OutputHead.DevicePtr(), logitsPtr, batchSize, vocabSize, hiddenSize)

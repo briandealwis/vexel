@@ -47,7 +47,7 @@ type Config struct {
 func New(cfg Config) *Tokenizer {
 	ids := cfg.IDS
 	if ids == nil {
-		ids = make(map[int]string)
+		ids = make(map[int]string, len(cfg.Vocab))
 		for k, v := range cfg.Vocab {
 			ids[v] = k
 		}

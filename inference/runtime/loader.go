@@ -2,10 +2,14 @@ package runtime
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"unsafe"
+	"vexel/inference/backend"
 	"vexel/inference/pkg/bf16"
 	"vexel/inference/pkg/gguf"
 	"vexel/inference/pkg/safetensors"
@@ -21,37 +25,154 @@ func (m *ModelRuntime) LoadWeights(path string) error {
 	return m.LoadWeightsSafetensors(path)
 }
 
-// LoadWeightsGGUF loads model weights from a GGUF file.
-// For GPU backends with QuantizedMatMul support, Q4_0 tensors are kept in raw format.
-// Otherwise, all tensors are dequantized to F32.
+// prefaultMmapPages touches 1 byte per OS page in parallel so the VM page tables
+// are populated before Metal wraps the mapping with newBufferWithBytesNoCopy.
+func prefaultMmapPages(data []byte, pageSize int) {
+	n := len(data)
+	if n == 0 || pageSize <= 0 {
+		return
+	}
+	const workers = 8
+	numPages := (n + pageSize - 1) / pageSize
+	if numPages < workers*4 {
+		var sink byte
+		for off := 0; off < n; off += pageSize {
+			sink ^= data[off]
+		}
+		_ = sink
+		return
+	}
+	pagesPerWorker := (numPages + workers - 1) / workers
+	var wg sync.WaitGroup
+	var sinks [workers]byte
+	for w := 0; w < workers; w++ {
+		start := w * pagesPerWorker * pageSize
+		if start >= n {
+			break
+		}
+		end := start + pagesPerWorker*pageSize
+		if end > n {
+			end = n
+		}
+		wg.Add(1)
+		go func(idx, s, e int) {
+			defer wg.Done()
+			var acc byte
+			for off := s; off < e; off += pageSize {
+				acc ^= data[off]
+			}
+			sinks[idx] = acc
+		}(w, start, end)
+	}
+	wg.Wait()
+	_ = sinks
+}
+
+// ggufQuantProfile maps a GGUF TensorType to a Vexel QuantProfile if supported natively.
+func ggufQuantProfile(t gguf.TensorType) (tensor.QuantProfile, bool) {
+	switch t {
+	case gguf.TensorTypeQ4_0:
+		return tensor.Q4_0, true
+	case gguf.TensorTypeQ4_1:
+		return tensor.Q4_1, true
+	case gguf.TensorTypeQ4_K:
+		return tensor.Q4_K, true
+	case gguf.TensorTypeQ5_K:
+		return tensor.Q5_K, true
+	case gguf.TensorTypeQ6_K:
+		return tensor.Q6_K, true
+	case gguf.TensorTypeQ8_0:
+		return tensor.Q8_0, true
+	case gguf.TensorTypeBF16:
+		return tensor.BF16, true
+	default:
+		return tensor.QuantNone, false
+	}
+}
+
+// LoadWeightsGGUF loads model weights from a GGUF file path.
 func (m *ModelRuntime) LoadWeightsGGUF(path string) error {
-	loader, err := gguf.NewTensorLoader(path)
+	gf, err := gguf.Open(path)
 	if err != nil {
 		return fmt.Errorf("failed to open GGUF file: %w", err)
 	}
+	if err := m.LoadWeightsFromGGUF(gf); err != nil {
+		gf.Close()
+		return err
+	}
+	return nil
+}
+
+// LoadWeightsFromGGUF loads model weights from an already-opened GGUF file,
+// avoiding redundant header parsing. When the backend supports MmapAllocator
+// (e.g., Apple Silicon Metal unified memory), the file is mmap'd once and
+// wrapped as a zero-copy GPU buffer so native tensors require zero reads or copies.
+func (m *ModelRuntime) LoadWeightsFromGGUF(gf *gguf.File) error {
+	loader := gguf.NewTensorLoaderFromFile(gf)
 	// Keep loader open for potential future use
 	m.ggufLoader = loader
 
 	// Validate architecture compatibility
 	if supported, warning := loader.ValidateArchitecture(); !supported {
 		fmt.Printf("\n⚠️  WARNING: %s\n\n", warning)
-	} else {
+	} else if debugDecode {
 		fmt.Printf("Architecture: %s\n", loader.Architecture())
 	}
 
-	// Print stats
-	loader.PrintTensorStats()
+	if debugDecode {
+		loader.PrintTensorStats()
+	}
+
+	_, hasQuantEmbed := m.backend.(backend.QuantizedEmbedding)
+
+	// Attempt zero-copy mmap into a single Metal buffer if supported by backend.
+	var mmapBase tensor.DevicePtr
+	var mmapFileSize uint64
+	if mmapAlloc, ok := m.backend.(backend.MmapAllocator); ok && os.Getenv("VEXEL_NO_MMAP") != "1" {
+		if f := gf.OSFile(); f != nil {
+			if st, err := f.Stat(); err == nil && st.Size() > 0 {
+				fileSize := int(st.Size())
+				pageSize := os.Getpagesize()
+				alignedLen := ((fileSize + pageSize - 1) / pageSize) * pageSize
+				if maxLen := mmapAlloc.MaxBufferLength(); maxLen == 0 || alignedLen <= maxLen {
+					mapped, err := syscall.Mmap(int(f.Fd()), 0, alignedLen, syscall.PROT_READ, syscall.MAP_SHARED)
+					if err == nil {
+						// Prefault pages in parallel on CPU (~16ms for 500MB) before wrapping
+						// in Metal newBufferWithBytesNoCopy so the first GPU command buffer
+						// does not stall on ~30K synchronous GPU page faults (~200ms).
+						prefaultMmapPages(mapped[:fileSize], pageSize)
+						ptr, err := mmapAlloc.WrapMmap(mapped)
+						if err == nil {
+							mmapBase = ptr
+							mmapFileSize = uint64(fileSize)
+						} else {
+							_ = syscall.Munmap(mapped)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Helper to reverse GGUF ne[] dimensions to row-major shape.
+	rowMajorDims := func(info gguf.TensorInfo) []int {
+		dims := make([]int, len(info.Dimensions))
+		for i, d := range info.Dimensions {
+			dims[len(dims)-1-i] = int(d)
+		}
+		return dims
+	}
 
 	// Load each required tensor
 	tensorNames := m.requiredTensorNames(loader)
 	loadedCount := 0
 	q4Count := 0
+	mmapCount := 0
 	for _, hfName := range tensorNames {
 		ggufName := gguf.GetLayerTensorName(hfName)
 
 		// First, check the tensor type to decide loading strategy
 		info, found := loader.GetTensorInfo(ggufName)
-        // ...
 		if !found {
 			// Try alternative naming patterns
 			altNames := m.alternativeGGUFNames(ggufName)
@@ -63,76 +184,64 @@ func (m *ModelRuntime) LoadWeightsGGUF(path string) error {
 				}
 			}
 		}
-	// Handle weight tying for lm_head.weight (output.weight)
-	if hfName == "lm_head.weight" && !found {
-		ggufName = "token_embd.weight"
-		info, found = loader.GetTensorInfo(ggufName)
-		if found {
-			fmt.Printf("Using weight tying for lm_head.weight -> %s\n", ggufName)
+		// Handle weight tying for lm_head.weight (output.weight)
+		tiedToEmbedding := false
+		if hfName == "lm_head.weight" && !found {
+			ggufName = "token_embd.weight"
+			info, found = loader.GetTensorInfo(ggufName)
+			if found {
+				tiedToEmbedding = true
+				if debugDecode {
+					fmt.Printf("Using weight tying for lm_head.weight -> %s\n", ggufName)
+				}
+			}
 		}
-	}
 
-	if found {
-		fmt.Printf("Loading %s (%s): Type=%v\n", hfName, ggufName, info.Type)
-	}
-	if !found {
-		fmt.Printf("Warning: tensor %s (%s) not found\n", hfName, ggufName)
-		continue
-	}
+		if found && debugDecode {
+			fmt.Printf("Loading %s (%s): Type=%v\n", hfName, ggufName, info.Type)
+		}
+		if !found {
+			fmt.Printf("Warning: tensor %s (%s) not found\n", hfName, ggufName)
+			continue
+		}
 
+		// If lm_head is tied to token_embd and Embedding was already loaded in compatible
+		// native format, share the exact same tensor / DevicePtr without duplicating memory!
+		if tiedToEmbedding && !m.Embedding.DevicePtr().IsNil() {
+			qProf, isQuant := ggufQuantProfile(info.Type)
+			if (isQuant && m.Embedding.IsQuantized() && m.Embedding.QuantProfile() == qProf) ||
+				(!isQuant && !m.Embedding.IsQuantized()) {
+				m.mapTensor(hfName, m.Embedding)
+				loadedCount++
+				continue
+			}
+		}
 
 		var t tensor.Tensor
+		qProfile, isNativeQuant := ggufQuantProfile(info.Type)
+		keepQuant := isNativeQuant && (m.isWeightMatrix(hfName) || hfName == "lm_head.weight" || (hfName == "model.embed_tokens.weight" && hasQuantEmbed))
 
-		// For Q4_0/Q4_K weight matrices (not embeddings/norms), keep raw format
-		// This enables GPU-native quantized inference
-		if info.Type == gguf.TensorTypeQ4_0 && m.isWeightMatrix(hfName) {
-			rawData, dims, _, err := loader.LoadTensorRaw(ggufName)
-			if err != nil {
-				fmt.Printf("Warning: failed to load raw tensor %s: %v\n", hfName, err)
+		// Fast path: zero-copy slice directly into the mmap'd GPU buffer!
+		canMmap := !mmapBase.IsNil() && (keepQuant || info.Type == gguf.TensorTypeF32)
+		if canMmap {
+			absOff := uint64(gf.DataOffset) + info.Offset
+			if absOff%16 == 0 && absOff+info.ByteSize() <= mmapFileSize {
+				dims := rowMajorDims(info)
+				devPtr := tensor.DevicePtrOffset(mmapBase, uintptr(absOff))
+				if keepQuant {
+					t = tensor.NewQuantTensor(tensor.NewShape(dims...), m.config.DType, devPtr, qProfile)
+					q4Count++
+				} else {
+					t = tensor.NewTensor(tensor.NewShape(dims...), m.config.DType, devPtr)
+				}
+				m.mapTensor(hfName, t)
+				loadedCount++
+				mmapCount++
 				continue
 			}
+		}
 
-			// Create quantized tensor with raw Q4_0 data
-			t = tensor.NewQuantTensor(
-				tensor.NewShape(dims...),
-				m.config.DType,
-				tensor.NewDevicePtr(tensor.CPU, uintptr(unsafe.Pointer(&rawData[0]))),
-				tensor.Q4_0,
-			)
-			m.keepAliveBytes = append(m.keepAliveBytes, rawData)
-			q4Count++
-		} else if info.Type == gguf.TensorTypeQ4_K && (m.isWeightMatrix(hfName) || hfName == "lm_head.weight") {
-			// Q4_K native GPU kernel - uses get_scale_min_k4 format
-			rawData, dims, _, err := loader.LoadTensorRaw(ggufName)
-			if err != nil {
-				fmt.Printf("Warning: failed to load raw Q4_K tensor %s: %v\n", hfName, err)
-				continue
-			}
-			t = tensor.NewQuantTensor(
-				tensor.NewShape(dims...),
-				m.config.DType,
-				tensor.NewDevicePtr(tensor.CPU, uintptr(unsafe.Pointer(&rawData[0]))),
-				tensor.Q4_K,
-			)
-			m.keepAliveBytes = append(m.keepAliveBytes, rawData)
-			q4Count++
-		} else if info.Type == gguf.TensorTypeQ5_K && (m.isWeightMatrix(hfName) || hfName == "lm_head.weight") {
-			// Q5_K native GPU kernel
-			rawData, dims, _, err := loader.LoadTensorRaw(ggufName)
-			if err != nil {
-				fmt.Printf("Warning: failed to load raw Q5_K tensor %s: %v\n", hfName, err)
-				continue
-			}
-			t = tensor.NewQuantTensor(
-				tensor.NewShape(dims...),
-				m.config.DType,
-				tensor.NewDevicePtr(tensor.CPU, uintptr(unsafe.Pointer(&rawData[0]))),
-				tensor.Q5_K,
-			)
-			m.keepAliveBytes = append(m.keepAliveBytes, rawData)
-			q4Count++
-		} else if info.Type == gguf.TensorTypeQ6_K && (m.isWeightMatrix(hfName) || hfName == "lm_head.weight") {
-			// Keep as Q6_K for GPU-native quantized inference
+		if keepQuant {
 			rawData, dims, _, err := loader.LoadTensorRaw(ggufName)
 			if err != nil {
 				fmt.Printf("Warning: failed to load raw tensor %s: %v\n", hfName, err)
@@ -142,42 +251,12 @@ func (m *ModelRuntime) LoadWeightsGGUF(path string) error {
 				tensor.NewShape(dims...),
 				m.config.DType,
 				tensor.NewDevicePtr(tensor.CPU, uintptr(unsafe.Pointer(&rawData[0]))),
-				tensor.Q6_K,
-			)
-			m.keepAliveBytes = append(m.keepAliveBytes, rawData)
-			q4Count++
-		} else if info.Type == gguf.TensorTypeQ8_0 && (m.isWeightMatrix(hfName) || hfName == "lm_head.weight") {
-			// Q8_0 native GPU kernel
-			rawData, dims, _, err := loader.LoadTensorRaw(ggufName)
-			if err != nil {
-				fmt.Printf("Warning: failed to load raw Q8_0 tensor %s: %v\n", hfName, err)
-				continue
-			}
-			t = tensor.NewQuantTensor(
-				tensor.NewShape(dims...),
-				m.config.DType,
-				tensor.NewDevicePtr(tensor.CPU, uintptr(unsafe.Pointer(&rawData[0]))),
-				tensor.Q8_0,
-			)
-			m.keepAliveBytes = append(m.keepAliveBytes, rawData)
-			q4Count++
-		} else if info.Type == gguf.TensorTypeBF16 && (m.isWeightMatrix(hfName) || hfName == "lm_head.weight") {
-			// BF16 native GPU kernel - keep raw BF16 data on GPU
-			rawData, dims, _, err := loader.LoadTensorRaw(ggufName)
-			if err != nil {
-				fmt.Printf("Warning: failed to load raw BF16 tensor %s: %v\n", hfName, err)
-				continue
-			}
-			t = tensor.NewQuantTensor(
-				tensor.NewShape(dims...),
-				m.config.DType,
-				tensor.NewDevicePtr(tensor.CPU, uintptr(unsafe.Pointer(&rawData[0]))),
-				tensor.BF16,
+				qProfile,
 			)
 			m.keepAliveBytes = append(m.keepAliveBytes, rawData)
 			q4Count++
 		} else {
-			// Dequantize to F32 for embeddings, norms, or non-Q4_0/Q6_K types
+			// Dequantize to F32 for norms, non-native quant types, or F32-only backends
 			data, dims, err := loader.LoadTensor(ggufName)
 			if err != nil {
 				fmt.Printf("Warning: failed to load tensor %s: %v\n", hfName, err)
@@ -197,7 +276,9 @@ func (m *ModelRuntime) LoadWeightsGGUF(path string) error {
 		loadedCount++
 	}
 
-	fmt.Printf("Loaded %d/%d tensors from GGUF (%d quantized raw)\n", loadedCount, len(tensorNames), q4Count)
+	if debugDecode {
+		fmt.Printf("Loaded %d/%d tensors from GGUF (%d quantized raw, %d zero-copy mmap)\n", loadedCount, len(tensorNames), q4Count, mmapCount)
+	}
 
 	return nil
 }
@@ -558,6 +639,10 @@ func (m *ModelRuntime) CopyWeightsToDevice() error {
 				// Q4_0: 18 bytes per 32 elements (2 byte scale + 16 bytes nibbles)
 				numBlocks := (numElements + 31) / 32
 				sizeBytes = numBlocks * 18
+			case tensor.Q4_1:
+				// Q4_1: 20 bytes per 32 elements (2 byte scale + 2 byte min + 16 bytes nibbles)
+				numBlocks := (numElements + 31) / 32
+				sizeBytes = numBlocks * 20
 			case tensor.Q4_K:
 				// Q4_K: 144 bytes per 256 elements
 				numBlocks := (numElements + 255) / 256
@@ -611,6 +696,11 @@ func (m *ModelRuntime) CopyWeightsToDevice() error {
 	}
 
 	// Copy global weights
+	// Preserve weight tying if OutputHead shares the exact same CPU pointer as Embedding.
+	tiedHostPtr := !m.Embedding.DevicePtr().IsNil() &&
+		m.Embedding.DevicePtr() == m.OutputHead.DevicePtr() &&
+		m.Embedding.IsQuantized() == m.OutputHead.IsQuantized() &&
+		m.Embedding.QuantProfile() == m.OutputHead.QuantProfile()
 	if err := copyToDevice(&m.Embedding); err != nil {
 		return fmt.Errorf("embedding: %w", err)
 	}
@@ -620,7 +710,9 @@ func (m *ModelRuntime) CopyWeightsToDevice() error {
 	if err := copyToDevice(&m.FinalNormBias); err != nil {
 		return fmt.Errorf("final_norm_bias: %w", err)
 	}
-	if err := copyToDevice(&m.OutputHead); err != nil {
+	if tiedHostPtr {
+		m.OutputHead = m.Embedding
+	} else if err := copyToDevice(&m.OutputHead); err != nil {
 		return fmt.Errorf("output_head: %w", err)
 	}
 
@@ -1111,6 +1203,8 @@ func (m *ModelRuntime) splitQKVWeight(layer *BlockRuntime, combined tensor.Tenso
 		switch profile {
 		case tensor.Q4_0:
 			blockSize, bytesPerBlock = 32, 18
+		case tensor.Q4_1:
+			blockSize, bytesPerBlock = 32, 20
 		case tensor.Q4_K:
 			blockSize, bytesPerBlock = 256, 144
 		case tensor.Q5_K:

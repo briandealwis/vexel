@@ -19,6 +19,11 @@ func NewTensorLoader(path string) (*TensorLoader, error) {
 	return &TensorLoader{file: f}, nil
 }
 
+// NewTensorLoaderFromFile wraps an already-opened GGUF file without re-parsing its header.
+func NewTensorLoaderFromFile(f *File) *TensorLoader {
+	return &TensorLoader{file: f}
+}
+
 // Close closes the underlying file.
 func (l *TensorLoader) Close() error {
 	return l.file.Close()
