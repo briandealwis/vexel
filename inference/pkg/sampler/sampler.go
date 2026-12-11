@@ -45,6 +45,11 @@ func New(config Config, seed int64) *Sampler {
 	}
 }
 
+// IsGreedy reports whether the sampler performs deterministic greedy argmax (Temperature == 0).
+func (s *Sampler) IsGreedy() bool {
+	return s == nil || s.config.Temperature == 0
+}
+
 // Sample selects a token from the logits distribution.
 func (s *Sampler) Sample(logits []float32) int {
 	// Temperature 0 = greedy

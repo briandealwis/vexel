@@ -235,11 +235,16 @@ type Backend struct {
 	qwen35AttnPrepF16Pipeline           unsafe.Pointer
 	sigmoidMulF16InPipeline             unsafe.Pointer
 
-	// FP16-state Gated DeltaNet & small-M (2<=M<=8) quantized prefill pipelines
+	// FP16-state Gated DeltaNet & small-M (2<=M<=8) quantized prefill/verify pipelines
 	gatedDeltaNetF16StatePipeline       unsafe.Pointer
 	gatedDeltaNetDecodeF16StatePipeline unsafe.Pointer
+	causalConv1dSiLUCkptPipeline        unsafe.Pointer
+	gatedDeltaNetF16StateCkptPipeline   unsafe.Pointer
+	matmulQ4_0SmallMPipeline            unsafe.Pointer
 	matmulQ4_1SmallMPipeline            unsafe.Pointer
 	matmulQ5KSmallMPipeline             unsafe.Pointer
+	matmulQ6KSmallMPipeline             unsafe.Pointer
+	matmulQ8_0SmallMPipeline            unsafe.Pointer
 	deltaNetFusedRMSNormQKVGatePipeline unsafe.Pointer
 
 	// Persistent Argmax scratch buffers (lazy-allocated, reused across tokens)
@@ -320,6 +325,7 @@ func NewBackend(deviceID int) (*Backend, error) {
 		{&b.matvecQ4FusedRMSNormQKVRoPEScatterF16Pipeline, "matvec_q4_0_fused_rmsnorm_qkv_rope_scatter_f16", 1, 256, 0x1E},
 		{&b.matvecQ4FusedRMSNormMLPPipeline, "matvec_q4_0_fused_rmsnorm_mlp_f32", 1, 256, 0xE},
 		{&b.matmulQ4SimdgroupPipeline, "matmul_q4_0_simdgroup_f32", 1, 128, 0x2},
+		{&b.matmulQ4_0SmallMPipeline, "matmul_q4_0_smallm_f32", 2, 128, 0x2},
 		{&b.matvecQ4_1V2Pipeline, "matvec_q4_1_v2_f32", 2, 64, 0x2},
 		{&b.matvecQ4_1V2AddPipeline, "matvec_q4_1_v2_add_f32", 2, 64, 0x2},
 		{&b.matvecQ4_1V2Add2Pipeline, "matvec_q4_1_v2_add2_f32", 2, 64, 0x2},
@@ -328,7 +334,9 @@ func NewBackend(deviceID int) (*Backend, error) {
 		{&b.matvecQ5KV2Pipeline, "matvec_q5k_v2_f32", 2, 64, 0x2},
 		{&b.matmulQ5KSmallMPipeline, "matmul_q5k_smallm_f32", 2, 64, 0x2},
 		{&b.matvecQ6KNR2Pipeline, "matvec_q6k_nr2_f32", 2, 256, 0x2},
+		{&b.matmulQ6KSmallMPipeline, "matmul_q6k_smallm_f32", 2, 64, 0x2},
 		{&b.matvecQ8_0NR2Pipeline, "matvec_q8_0_nr2_f32", 2, 256, 0x2},
+		{&b.matmulQ8_0SmallMPipeline, "matmul_q8_0_smallm_f32", 2, 64, 0x2},
 		{&b.matmulQ8_0BatchedPipeline, "matmul_q8_0_batched_f32", 0, 0, 0x2},
 		{&b.rmsnormPipeline, "rmsnorm_f32", 0, 0, 0},
 		{&b.ropeGQAPipeline, "rope_gqa_f32", 0, 0, 0},
@@ -447,6 +455,8 @@ func NewBackend(deviceID int) (*Backend, error) {
 		{&b.sdpaPagedDecodePipeline, "sdpa_paged_decode_f32", 0, 0, 0},
 		{&b.gatedDeltaNetNormSiLUDecodePipeline, "gated_delta_net_norm_silu_decode_f32", 2, 256, 0x70},
 		{&b.deltaNetQKVConvGatePipeline, "matvec_deltanet_qkv_conv_gate_f32", 2, 64, 0xE},
+		{&b.causalConv1dSiLUCkptPipeline, "causal_conv1d_silu_ckpt_f32", 0, 0, 0x2},
+		{&b.gatedDeltaNetF16StateCkptPipeline, "gated_delta_net_f16state_ckpt_f32", 2, 128, 0x18},
 	}
 
 	b.extraPipeSpecs = extraEntries
@@ -553,7 +563,7 @@ func (b *Backend) Close() {
 		b.library = nil
 	}
 	if b.queue != nil {
-		C.metal_release(b.queue)
+		C.metal_destroy_command_queue(b.queue)
 		b.queue = nil
 	}
 	if b.device != nil {
@@ -791,16 +801,21 @@ func (b *Backend) BeginBatch() {
 	C.metal_begin_batch(b.queue)
 }
 
+// IsMetal4 reports whether this backend is executing on the Metal 4 command path (macOS 26+).
+func (b *Backend) IsMetal4() bool {
+	return b.queue != nil && C.metal_is_metal4(b.queue) != 0
+}
+
 // EndBatch commits all batched operations.
 func (b *Backend) EndBatch() {
-	C.metal_end_batch()
+	C.metal_end_batch(b.queue)
 }
 
 // MemoryBarrier inserts a buffer-scope memory barrier in the current batch encoder.
 // This ensures all prior buffer writes are visible to subsequent reads. Required when
 // multiple dispatches share the same MTLBuffer (scratch allocator). No-op outside batch mode.
 func (b *Backend) MemoryBarrier() {
-	C.metal_memory_barrier()
+	C.metal_memory_barrier(b.queue)
 }
 
 // CopyBuffer copies data from one GPU buffer to another (GPU-to-GPU).
@@ -938,6 +953,9 @@ func (b *Backend) MatMulQ4_0(a, bMat, out tensor.DevicePtr, m, n, k int) {
 		}
 		// Single row (decode) - use v2 matvec (llama.cpp-matched: 64 threads, NR0=4, fused nibble-masking)
 		C.metal_matvec_q4_0_v2_f32(b.queue, b.matvecQ4V2Pipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k))
+	} else if m >= 2 && m <= 8 && k%32 == 0 && b.matmulQ4_0SmallMPipeline != nil {
+		// Small-M (2..8): shift-free FP32 register-resident weight reuse across all M tokens
+		C.metal_matmul_q4_0_smallm_f32(b.queue, b.matmulQ4_0SmallMPipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(m), C.int(n), C.int(k))
 	} else if m >= 2 && k%32 == 0 && b.matmulQ4SimdgroupPipeline != nil {
 		// V1-blocked: 32×64×64 tiles, 8 SG, blocked 8×8 shared memory layout
 		// Reuses weight tiles across all M tokens (critical for short prompts M=2..7 too)
@@ -1083,6 +1101,9 @@ func (b *Backend) MatMulQ6_K(a, bMat, out tensor.DevicePtr, m, n, k int) {
 			panic("MatMulQ6_K called but no Q6_K pipeline available")
 		}
 		C.metal_matvec_q6k_multi_output_f32(b.queue, b.matvecQ6KPipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k))
+	} else if m >= 2 && m <= 8 && k%256 == 0 && b.matmulQ6KSmallMPipeline != nil {
+		// Small-M (2..8): hardware 8x8 MMA reads Q6_K weights ONCE across all M rows (critical for speculative verify lm_head)
+		C.metal_matmul_q6k_smallm_f32(b.queue, b.matmulQ6KSmallMPipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(m), C.int(n), C.int(k))
 	} else {
 		// Looped matvec for prefill
 		stateRowBytes := uintptr(k * 4)
@@ -1414,6 +1435,12 @@ func (b *Backend) MatMulQ8_0(a, bMat, out tensor.DevicePtr, m, n, k int) {
 			unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()),
 			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
 			C.int(n), C.int(k))
+	} else if m >= 2 && m <= 8 && k%32 == 0 && b.matmulQ8_0SmallMPipeline != nil {
+		C.metal_matmul_q8_0_smallm_f32(b.queue, b.matmulQ8_0SmallMPipeline,
+			unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()),
+			unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()),
+			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
+			C.int(m), C.int(n), C.int(k))
 	} else {
 		if b.matmulQ8_0BatchedPipeline == nil {
 			panic("MatMulQ8_0 batched called but no matmulQ8_0BatchedPipeline available")
@@ -1713,7 +1740,7 @@ func (b *Backend) Mul(a, bIn, out tensor.DevicePtr, n int) {
 func (b *Backend) ArgmaxBatched(input tensor.DevicePtr, n int) {
 	b.profiler.RecordDispatch("Argmax")
 	if b.argmaxResultBuf == nil {
-		b.argmaxResultBuf = b.allocRawBuffer(4)
+		b.argmaxResultBuf = b.allocRawBuffer(32 * 4)
 	}
 	if n > 2048 && b.argmaxStage1Pipeline != nil && b.argmaxStage2Pipeline != nil {
 		if b.argmaxPartialValBuf == nil {
@@ -1723,13 +1750,68 @@ func (b *Backend) ArgmaxBatched(input tensor.DevicePtr, n int) {
 		C.metal_argmax_f32_fast(b.queue, b.argmaxStage1Pipeline, b.argmaxStage2Pipeline,
 			unsafe.Pointer(input.Addr()), C.uint64_t(input.Offset()),
 			b.argmaxPartialValBuf, b.argmaxPartialIdxBuf,
-			b.argmaxResultBuf, C.int(n))
+			b.argmaxResultBuf, 0, C.int(n))
 	} else {
 		b.ensureExtraPipelines()
 		C.metal_argmax_f32(b.queue, b.argmaxPipeline,
 			unsafe.Pointer(input.Addr()), C.uint64_t(input.Offset()),
 			b.argmaxResultBuf, 0, C.int(n))
 	}
+}
+
+// ArgmaxRowsBatched encodes GPU argmax for M contiguous rows of length n inside the current batch.
+// Results are stored in b.argmaxResultBuf[0..rows-1] and read via ReadArgmaxRowsResult after Sync().
+func (b *Backend) ArgmaxRowsBatched(input tensor.DevicePtr, rows, n int) {
+	b.profiler.RecordDispatch("ArgmaxRows")
+	if rows <= 0 {
+		return
+	}
+	if rows > 32 {
+		panic("ArgmaxRowsBatched supports up to 32 rows")
+	}
+	if b.argmaxResultBuf == nil {
+		b.argmaxResultBuf = b.allocRawBuffer(32 * 4)
+	}
+	useFast := n > 2048 && b.argmaxStage1Pipeline != nil && b.argmaxStage2Pipeline != nil
+	if useFast && b.argmaxPartialValBuf == nil {
+		b.argmaxPartialValBuf = b.allocRawBuffer(256 * 4)
+		b.argmaxPartialIdxBuf = b.allocRawBuffer(256 * 4)
+	}
+	if !useFast {
+		b.ensureExtraPipelines()
+	}
+	rowBytes := uintptr(n * 4)
+	for r := 0; r < rows; r++ {
+		if r > 0 {
+			b.MemoryBarrier()
+		}
+		rowPtr := tensor.DevicePtrOffset(input, uintptr(r)*rowBytes)
+		resOff := C.uint64_t(r * 4)
+		if useFast {
+			C.metal_argmax_f32_fast(b.queue, b.argmaxStage1Pipeline, b.argmaxStage2Pipeline,
+				unsafe.Pointer(rowPtr.Addr()), C.uint64_t(rowPtr.Offset()),
+				b.argmaxPartialValBuf, b.argmaxPartialIdxBuf,
+				b.argmaxResultBuf, resOff, C.int(n))
+		} else {
+			C.metal_argmax_f32(b.queue, b.argmaxPipeline,
+				unsafe.Pointer(rowPtr.Addr()), C.uint64_t(rowPtr.Offset()),
+				b.argmaxResultBuf, resOff, C.int(n))
+		}
+	}
+}
+
+// ReadArgmaxRowsResult reads back `rows` int32 argmax indices after Sync().
+func (b *Backend) ReadArgmaxRowsResult(rows int) []int {
+	if rows <= 0 {
+		return nil
+	}
+	var raw [32]int32
+	C.metal_copy_from_buffer(unsafe.Pointer(&raw[0]), b.argmaxResultBuf, 0, C.size_t(rows*4))
+	out := make([]int, rows)
+	for i := 0; i < rows; i++ {
+		out[i] = int(raw[i])
+	}
+	return out
 }
 
 // ReadArgmaxResult reads back the 4-byte argmax result after Sync().
@@ -2628,6 +2710,46 @@ func (b *Backend) GatedDeltaNetNormSiLUDecodeF16State(
 		unsafe.Pointer(ssmStateF16.Addr()), C.uint64_t(ssmStateF16.Offset()),
 		unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
 		C.int(numKHeads), C.int(numVHeads), C.int(headKDim), C.int(headVDim), C.float(eps))
+}
+
+// CausalConv1dSiLUCkpt runs depthwise CausalConv1d+SiLU while saving per-step convState
+// checkpoints into convCkpt [seqLen, histLen, channels] for zero-replay speculative rollback.
+func (b *Backend) CausalConv1dSiLUCkpt(
+	x, weight, convState, out, convCkpt tensor.DevicePtr,
+	seqLen, channels, kernelSize int,
+) {
+	b.ensureExtraPipelines()
+	b.profiler.RecordDispatch("CausalConv1dSiLUCkpt")
+	C.metal_causal_conv1d_silu_ckpt_f32(
+		b.queue, b.causalConv1dSiLUCkptPipeline,
+		unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()),
+		unsafe.Pointer(weight.Addr()), C.uint64_t(weight.Offset()),
+		unsafe.Pointer(convState.Addr()), C.uint64_t(convState.Offset()),
+		unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
+		unsafe.Pointer(convCkpt.Addr()), C.uint64_t(convCkpt.Offset()),
+		C.int(seqLen), C.int(channels), C.int(kernelSize))
+}
+
+// GatedDeltaNetF16StateCkpt runs FP16-state GatedDeltaNet while saving per-step FP16 ssmState
+// checkpoints into ssmCkptF16 [seqLen, numVHeads, headVDim, headKDim] for speculative rollback.
+func (b *Backend) GatedDeltaNetF16StateCkpt(
+	qkv, alpha, beta, dtBias, ssmA, ssmStateF16, out, ssmCkptF16 tensor.DevicePtr,
+	seqLen, numKHeads, numVHeads, headKDim, headVDim int, eps float32,
+) {
+	b.ensureExtraPipelines()
+	b.profiler.RecordDispatch("GatedDeltaNetF16StateCkpt")
+	C.metal_gated_delta_net_f16state_ckpt_f32(
+		b.queue, b.gatedDeltaNetF16StateCkptPipeline,
+		unsafe.Pointer(qkv.Addr()), C.uint64_t(qkv.Offset()),
+		unsafe.Pointer(alpha.Addr()), C.uint64_t(alpha.Offset()),
+		unsafe.Pointer(beta.Addr()), C.uint64_t(beta.Offset()),
+		unsafe.Pointer(dtBias.Addr()), C.uint64_t(dtBias.Offset()),
+		unsafe.Pointer(ssmA.Addr()), C.uint64_t(ssmA.Offset()),
+		unsafe.Pointer(ssmStateF16.Addr()), C.uint64_t(ssmStateF16.Offset()),
+		unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
+		unsafe.Pointer(ssmCkptF16.Addr()), C.uint64_t(ssmCkptF16.Offset()),
+		C.int(seqLen), C.int(numKHeads), C.int(numVHeads),
+		C.int(headKDim), C.int(headVDim), C.float(eps))
 }
 
 // MatMulDeltaNetFusedRMSNormQKVGate fuses AttnNorm + Wqkv (Q4_0) + Wgate (Q4_0)

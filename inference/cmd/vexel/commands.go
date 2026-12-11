@@ -307,7 +307,7 @@ func runGenerate(globals GlobalFlags, args []string) error {
 
 	var baseSched *scheduler.Scheduler
 	var runFunc func(context.Context) error
-	var specSched *scheduler.SpeculativeScheduler
+	var specMetricsFn func() scheduler.SpeculativeMetrics
 
 	if globals.DraftModel != "" {
 		draft, err := loadDraftModel(globals.DraftModel, gpuBackend, gf.MaxTokens, globals.Verbose)
@@ -319,10 +319,23 @@ func runGenerate(globals GlobalFlags, args []string) error {
 		if err != nil {
 			return fmt.Errorf("create speculative scheduler: %w", err)
 		}
-		log.Printf("Using speculative decoding with draft model: %s", globals.DraftModel)
+		if globals.Verbose > 0 {
+			log.Printf("Using speculative decoding with draft model: %s", globals.DraftModel)
+		}
 		baseSched = ss.Scheduler
 		runFunc = ss.Run
-		specSched = ss
+		specMetricsFn = ss.SpecMetrics
+	} else if globals.Speculative || gf.Speculative {
+		ns, err := scheduler.NewNGramSpeculativeScheduler(model, tok, schedConfig, 6)
+		if err != nil {
+			return fmt.Errorf("create n-gram speculative scheduler: %w", err)
+		}
+		if globals.Verbose > 0 {
+			log.Printf("Using lossless n-gram / prompt-lookup speculative decoding")
+		}
+		baseSched = ns.Scheduler
+		runFunc = ns.Run
+		specMetricsFn = ns.SpecMetrics
 	} else {
 		sched, err := scheduler.NewScheduler(model, tok, schedConfig)
 		if err != nil {
@@ -363,10 +376,10 @@ func runGenerate(globals GlobalFlags, args []string) error {
 			m.PrefillTokens, float64(m.PrefillTime.Microseconds())/1000.0, m.PrefillTokensPerSecond(),
 			m.DecodeTokens, float64(m.DecodeTime.Microseconds())/1000.0, m.TokensPerSecond(),
 			float64(totalDuration.Microseconds())/1000.0)
-		if specSched != nil {
-			sm := specSched.SpecMetrics()
-			fmt.Fprintf(os.Stderr, "[stats] speculative: acceptance=%.1f%% speedup=%.1fx generated=%d accepted=%d\n",
-				sm.AcceptanceRate()*100, sm.Speedup(), sm.DraftTokensGenerated, sm.DraftTokensAccepted)
+		if specMetricsFn != nil {
+			sm := specMetricsFn()
+			fmt.Fprintf(os.Stderr, "[stats] speculative: acceptance=%.1f%% speedup=%.2fx steps=%d drafted=%d accepted=%d\n",
+				sm.AcceptanceRate()*100, sm.Speedup(), sm.VerificationSteps, sm.DraftTokensGenerated, sm.DraftTokensAccepted)
 		}
 	}
 

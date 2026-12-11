@@ -12,6 +12,8 @@ extern "C" {
 // Device and queue management
 void* metal_create_device(void);
 void* metal_create_command_queue(void* device);
+void metal_destroy_command_queue(void* queue);
+int metal_is_metal4(void* queue);
 const char* metal_device_name(void* device);
 void metal_release(void* obj);
 
@@ -61,10 +63,10 @@ void metal_sync_if_pending(void* commandQueue);
 
 // Command Buffer Batching - reduce commit overhead by batching operations
 void metal_begin_batch(void* commandQueue);
-void metal_end_batch(void);
+void metal_end_batch(void* commandQueue);
 // Memory barrier within a batch — ensures all prior writes are visible to subsequent reads.
 // Only effective when in batch mode (no-op otherwise, since non-batch dispatches are serialized).
-void metal_memory_barrier(void);
+void metal_memory_barrier(void* commandQueue);
 
 // GPU Profiling - enable with VEXEL_GPU_PROFILE=1
 void metal_get_gpu_profile(uint64_t* totalTimeNs, uint64_t* batchCount, uint64_t* kernelCount, uint64_t* syncTimeNs);
@@ -336,7 +338,7 @@ void metal_argmax_f32(void* queue, void* pipeline, void* input, uint64_t inputOf
 void metal_argmax_f32_fast(void* queue, void* stage1Pipeline, void* stage2Pipeline,
                            void* input, uint64_t inputOff,
                            void* partialVals, void* partialIdxs,
-                           void* result, int N);
+                           void* result, uint64_t resultOff, int N);
 
 // Compute-based memory copy (avoids blit encoder transition issues)
 void metal_copy_buffer_compute(void* queue, void* pipeline,
@@ -784,10 +786,19 @@ void metal_gated_delta_net_norm_silu_decode_f16state(
     int numKHeads, int numVHeads, int headKDim, int headVDim, float eps);
 
 // Small-M (2 <= M <= 8) quantized matmul kernels: read each weight block ONCE across all M rows
+void metal_matmul_q4_0_smallm_f32(void* queue, void* pipeline,
+    void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff,
+    int M, int N, int K);
 void metal_matmul_q4_1_smallm_f32(void* queue, void* pipeline,
     void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff,
     int M, int N, int K);
 void metal_matmul_q5k_smallm_f32(void* queue, void* pipeline,
+    void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff,
+    int M, int N, int K);
+void metal_matmul_q6k_smallm_f32(void* queue, void* pipeline,
+    void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff,
+    int M, int N, int K);
+void metal_matmul_q8_0_smallm_f32(void* queue, void* pipeline,
     void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff,
     int M, int N, int K);
 
@@ -802,6 +813,29 @@ void metal_matvec_deltanet_fused_rmsnorm_qkv_gate_f32(
     void* zOut, uint64_t zOutOff,
     void* normOut, uint64_t normOutOff,
     int qkvDim, int valueDim, int K, float eps);
+
+// Checkpointed DeltaNet prefill/verify kernels for zero-replay speculative rollback
+void metal_causal_conv1d_silu_ckpt_f32(
+    void* queue, void* pipeline,
+    void* x, uint64_t xOff,
+    void* weight, uint64_t weightOff,
+    void* convState, uint64_t convStateOff,
+    void* out, uint64_t outOff,
+    void* convCkpt, uint64_t convCkptOff,
+    int seqLen, int channels, int kernelSize);
+
+void metal_gated_delta_net_f16state_ckpt_f32(
+    void* queue, void* pipeline,
+    void* qkv, uint64_t qkvOff,
+    void* alpha, uint64_t alphaOff,
+    void* beta, uint64_t betaOff,
+    void* dtBias, uint64_t dtBiasOff,
+    void* ssmA, uint64_t ssmAOff,
+    void* ssmStateF16, uint64_t ssmStateOff,
+    void* out, uint64_t outOff,
+    void* ssmCkptF16, uint64_t ssmCkptOff,
+    int seqLen, int numKHeads, int numVHeads,
+    int headKDim, int headVDim, float eps);
 
 #ifdef __cplusplus
 }

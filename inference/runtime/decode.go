@@ -1128,9 +1128,16 @@ func (m *ModelRuntime) VerifySpeculative(tokens []int, pos int) (tensor.Tensor, 
 
 	// 5. Run through all layers using GPU KV cache
 	// Cross-layer batching: single CB for all layers
-	if batcher, ok := m.backend.(backend.Batcher); ok && os.Getenv("VEXEL_GPU_PROFILE") != "1" {
+	batcher, hasBatcher := m.backend.(backend.Batcher)
+	inBatch := false
+	if hasBatcher && !cachedGPUProfile {
 		batcher.BeginBatch()
-		defer batcher.EndBatch()
+		inBatch = true
+		defer func() {
+			if inBatch {
+				batcher.EndBatch()
+			}
+		}()
 	}
 	for i := 0; i < m.config.NumHiddenLayers; i++ {
 		layer := m.layers[i]
@@ -1142,7 +1149,7 @@ func (m *ModelRuntime) VerifySpeculative(tokens []int, pos int) (tensor.Tensor, 
 
 	// 6. Final Norm - apply to all positions
 	m.applyFinalNorm(statePtr, statePtr, seqLen, hiddenSize)
-	if batcher, ok := m.backend.(backend.Batcher); ok && os.Getenv("VEXEL_GPU_PROFILE") != "1" {
+	if inBatch {
 		batcher.MemoryBarrier()
 	}
 
@@ -1157,9 +1164,146 @@ func (m *ModelRuntime) VerifySpeculative(tokens []int, pos int) (tensor.Tensor, 
 	// Run output projection for all positions
 	m.outputHeadMatMul(statePtr, logitsPtr, seqLen, vocabSize, hiddenSize)
 
+	if inBatch {
+		batcher.EndBatch()
+		inBatch = false
+	}
 	m.backend.Sync()
 
 	return logits, nil
+}
+
+// VerifySpeculativeGreedy runs speculative verification on `tokens` starting at `pos`,
+// records per-step DeltaNet checkpoints (for O(1) rollback on hybrid models), and computes
+// greedy argmax tokens for all len(tokens) positions on GPU inside a single command buffer.
+// Caller must invoke CommitSpeculative(acceptedIdx, len(tokens), pos+acceptedIdx+1) afterward.
+func (m *ModelRuntime) VerifySpeculativeGreedy(tokens []int, pos int) ([]int, error) {
+	seqLen := len(tokens)
+	if seqLen == 0 {
+		return nil, nil
+	}
+	if m.gpuCache == nil {
+		return nil, fmt.Errorf("GPU KV cache not initialized")
+	}
+	if m.ctx == nil {
+		return nil, fmt.Errorf("inference context not initialized")
+	}
+	arena := m.ctx.GetArena(memory.Scratch)
+	if arena == nil {
+		return nil, fmt.Errorf("scratch arena not initialized")
+	}
+
+	m.gpuCache.EnableSpeculativeCheckpoints(seqLen)
+	m.gpuCache.SetCheckpointActive(true)
+	defer m.gpuCache.SetCheckpointActive(false)
+
+	if pooler, ok := m.backend.(interface{ ResetPool() }); ok {
+		pooler.ResetPool()
+	}
+	m.ctx.ResetScratch()
+
+	hiddenSize := m.config.HiddenSize
+	vocabSize := m.config.VocabSize
+
+	tokenBytes := int32ToBytes(tokens)
+	tokenPtr, err := arena.Alloc(len(tokenBytes))
+	if err != nil {
+		return nil, err
+	}
+	m.backend.ToDevice(tokenPtr, tokenBytes)
+
+	statePtr, err := arena.Alloc(seqLen * hiddenSize * 4)
+	if err != nil {
+		return nil, err
+	}
+	state := tensor.NewTensor(tensor.NewShape(seqLen, hiddenSize), m.config.DType, statePtr)
+	m.embedTokens(tokenPtr, seqLen, statePtr, vocabSize, hiddenSize)
+
+	scratchPtr, err := arena.Alloc(int(m.config.ScratchBytes(seqLen)))
+	if err != nil {
+		return nil, err
+	}
+	scratch := tensor.NewTensor(tensor.NewShape(seqLen, hiddenSize), m.config.DType, scratchPtr)
+
+	batcher, hasBatcher := m.backend.(backend.Batcher)
+	inBatch := false
+	if hasBatcher && !cachedGPUProfile {
+		batcher.BeginBatch()
+		inBatch = true
+		defer func() {
+			if inBatch {
+				batcher.EndBatch()
+			}
+		}()
+	}
+
+	for i := 0; i < m.config.NumHiddenLayers; i++ {
+		state, err = m.layers[i].ExecuteWithGPUKV(state, scratch, m.gpuCache, i, pos)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	m.applyFinalNorm(statePtr, statePtr, seqLen, hiddenSize)
+	if inBatch {
+		batcher.MemoryBarrier()
+	}
+
+	logitsPtr, err := arena.Alloc(seqLen * vocabSize * 4)
+	if err != nil {
+		return nil, err
+	}
+	m.outputHeadMatMul(statePtr, logitsPtr, seqLen, vocabSize, hiddenSize)
+
+	type batchedRowsArgmax interface {
+		ArgmaxRowsBatched(input tensor.DevicePtr, rows, n int)
+		ReadArgmaxRowsResult(rows int) []int
+	}
+	ba, hasBatchedRows := m.backend.(batchedRowsArgmax)
+	if hasBatchedRows {
+		if inBatch {
+			batcher.MemoryBarrier()
+		}
+		ba.ArgmaxRowsBatched(logitsPtr, seqLen, vocabSize)
+	}
+
+	if inBatch {
+		batcher.EndBatch()
+		inBatch = false
+	}
+	m.backend.Sync()
+
+	if hasBatchedRows {
+		return ba.ReadArgmaxRowsResult(seqLen), nil
+	}
+
+	// Fallback: CPU argmax
+	out := make([]int, seqLen)
+	rowBytes := vocabSize * 4
+	buf := make([]byte, rowBytes)
+	for r := 0; r < seqLen; r++ {
+		rowPtr := tensor.DevicePtrOffset(logitsPtr, uintptr(r*rowBytes))
+		m.backend.ToHost(buf, rowPtr)
+		bestIdx := 0
+		bestVal := float32(-math.MaxFloat32)
+		for j := 0; j < vocabSize; j++ {
+			v := math.Float32frombits(binary.LittleEndian.Uint32(buf[j*4:]))
+			if v > bestVal {
+				bestVal = v
+				bestIdx = j
+			}
+		}
+		out[r] = bestIdx
+	}
+	return out, nil
+}
+
+// CommitSpeculative commits acceptedIdx (0..totalM-1) from the last VerifySpeculativeGreedy call,
+// restoring DeltaNet recurrent states if needed and truncating the KV cache to newSeqLen.
+func (m *ModelRuntime) CommitSpeculative(acceptedIdx, totalM, newSeqLen int) {
+	if m.gpuCache != nil {
+		m.gpuCache.CommitSpeculativeCheckpoint(acceptedIdx, totalM, newSeqLen)
+	}
 }
 
 // VerifySpeculativeWithHidden is like VerifySpeculative but also returns post-norm hidden states.

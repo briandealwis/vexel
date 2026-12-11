@@ -312,32 +312,8 @@ func (m *ModelRuntime) outputHeadMatMul(statePtr, logitsPtr tensor.DevicePtr, ba
 					m.OutputHead.IsQuantized(), profile, ok)
 			})
 
-			// For batch operations, process one position at a time
-			if batchSize > 1 && (profile == tensor.Q6_K || profile == tensor.Q4_0 || profile == tensor.Q4_1 || profile == tensor.Q4_K || profile == tensor.Q5_K) {
-				stateRowBytes := uintptr(hiddenSize * 4)
-				logitsRowBytes := uintptr(vocabSize * 4)
-
-				for i := 0; i < batchSize; i++ {
-					rowStatePtr := tensor.DevicePtrOffset(statePtr, uintptr(i)*stateRowBytes)
-					rowLogitsPtr := tensor.DevicePtrOffset(logitsPtr, uintptr(i)*logitsRowBytes)
-
-					switch profile {
-					case tensor.Q6_K:
-						quantBackend.MatMulQ6_K(rowStatePtr, m.OutputHead.DevicePtr(), rowLogitsPtr, 1, vocabSize, hiddenSize)
-					case tensor.Q5_K:
-						quantBackend.MatMulQ5_K(rowStatePtr, m.OutputHead.DevicePtr(), rowLogitsPtr, 1, vocabSize, hiddenSize)
-					case tensor.Q4_0:
-						quantBackend.MatMulQ4_0(rowStatePtr, m.OutputHead.DevicePtr(), rowLogitsPtr, 1, vocabSize, hiddenSize)
-					case tensor.Q4_1:
-						quantBackend.MatMulQ4_1(rowStatePtr, m.OutputHead.DevicePtr(), rowLogitsPtr, 1, vocabSize, hiddenSize)
-					case tensor.Q4_K:
-						quantBackend.MatMulQ4_K(rowStatePtr, m.OutputHead.DevicePtr(), rowLogitsPtr, 1, vocabSize, hiddenSize)
-					}
-				}
-				return
-			}
-
-			// Single position: use optimized kernel directly
+			// Dispatch directly with full batchSize so backend small-M / MMA kernels
+			// read quantized lm_head weights ONCE across all batch positions.
 			switch profile {
 			case tensor.Q6_K:
 				quantBackend.MatMulQ6_K(statePtr, m.OutputHead.DevicePtr(), logitsPtr, batchSize, vocabSize, hiddenSize)

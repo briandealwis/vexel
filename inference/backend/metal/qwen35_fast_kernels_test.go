@@ -523,4 +523,160 @@ func TestFusedQwen35DecodeKernelsParity(t *testing.T) {
 		b.Sync()
 		checkClose("MatMulQ5_K M=5", download(outSmallM, M*N), download(outRef, M*N), 2e-2)
 	})
+
+	// 8. Small-M (M=5) MatMulQ6_K hardware 8x8 MMA vs M=1 NR2 reference
+	t.Run("MatMulQ6KSmallM", func(t *testing.T) {
+		M, N, K := 5, 73, 512 // odd N to exercise tail tile padding
+		numBlocks := K / 256
+		bRaw := make([]byte, N*numBlocks*210)
+		for row := 0; row < N; row++ {
+			for blk := 0; blk < numBlocks; blk++ {
+				off := (row*numBlocks + blk) * 210
+				for i := 0; i < 192; i++ {
+					bRaw[off+i] = byte(rng.Intn(256))
+				}
+				for i := 0; i < 16; i++ {
+					bRaw[off+192+i] = byte(int8(rng.Intn(31) - 15))
+				}
+				// d=0.05 (f16 0x2a66)
+				bRaw[off+208], bRaw[off+209] = 0x66, 0x2a
+			}
+		}
+		aBuf := upload(randF32(M * K))
+		bBuf := b.Alloc(len(bRaw))
+		b.ToDevice(bBuf, bRaw)
+
+		outSmallM := b.Alloc(M * N * 4)
+		b.MatMulQ6_K(aBuf, bBuf, outSmallM, M, N, K)
+
+		outRef := b.Alloc(M * N * 4)
+		for r := 0; r < M; r++ {
+			aRow := tensor.DevicePtrOffset(aBuf, uintptr(r*K*4))
+			cRow := tensor.DevicePtrOffset(outRef, uintptr(r*N*4))
+			b.MatMulQ6_K(aRow, bBuf, cRow, 1, N, K)
+		}
+		b.Sync()
+		checkClose("MatMulQ6_K MMA M=5", download(outSmallM, M*N), download(outRef, M*N), 0.15)
+	})
+
+	// 9. Small-M (M=5) MatMulQ8_0 vs M=1 NR2 reference
+	t.Run("MatMulQ8_0SmallM", func(t *testing.T) {
+		M, N, K := 5, 37, 256
+		numBlocks := K / 32
+		bRaw := make([]byte, N*numBlocks*34)
+		for row := 0; row < N; row++ {
+			for blk := 0; blk < numBlocks; blk++ {
+				off := (row*numBlocks + blk) * 34
+				bRaw[off+0], bRaw[off+1] = 0x66, 0x2a // d=0.05
+				for i := 2; i < 34; i++ {
+					bRaw[off+i] = byte(int8(rng.Intn(200) - 100))
+				}
+			}
+		}
+		aBuf := upload(randF32(M * K))
+		bBuf := b.Alloc(len(bRaw))
+		b.ToDevice(bBuf, bRaw)
+
+		outSmallM := b.Alloc(M * N * 4)
+		b.MatMulQ8_0(aBuf, bBuf, outSmallM, M, N, K)
+
+		outRef := b.Alloc(M * N * 4)
+		for r := 0; r < M; r++ {
+			aRow := tensor.DevicePtrOffset(aBuf, uintptr(r*K*4))
+			cRow := tensor.DevicePtrOffset(outRef, uintptr(r*N*4))
+			b.MatMulQ8_0(aRow, bBuf, cRow, 1, N, K)
+		}
+		b.Sync()
+		checkClose("MatMulQ8_0 M=5", download(outSmallM, M*N), download(outRef, M*N), 1e-3)
+	})
+
+	// 10. ArgmaxRowsBatched (M=5 x 4096) in a single Metal 4 batch
+	t.Run("ArgmaxRowsBatched", func(t *testing.T) {
+		M, V := 5, 4096
+		data := randF32(M * V)
+		want := []int{0, 17, 2048, 4095, 1337}
+		for r, idx := range want {
+			data[r*V+idx] = 999.5
+		}
+		buf := upload(data)
+		b.BeginBatch()
+		b.ArgmaxRowsBatched(buf, M, V)
+		b.EndBatch()
+		b.Sync()
+		got := b.ReadArgmaxRowsResult(M)
+		for r := range want {
+			if got[r] != want[r] {
+				t.Fatalf("ArgmaxRowsBatched row %d = %d, want %d", r, got[r], want[r])
+			}
+		}
+	})
+
+	// 11. DeltaNet checkpoint kernels (CausalConv1dSiLUCkpt + GatedDeltaNetF16StateCkpt)
+	// verify every intermediate step t checkpoint matches sequential t+1 token execution.
+	t.Run("DeltaNetCheckpoints", func(t *testing.T) {
+		seqLen := 4
+		numKHeads, numVHeads := 2, 4
+		headKDim, headVDim := 128, 64
+		keyDim := numKHeads * headKDim
+		valueDim := numVHeads * headVDim
+		qkvDim := 2*keyDim + valueDim
+		convKernel := 4
+		histLen := convKernel - 1
+		eps := float32(1e-6)
+
+		qkvRaw := randF32(seqLen * qkvDim)
+		convW := randF32(qkvDim * convKernel)
+		alpha := randF32(seqLen * numVHeads)
+		beta := randF32(seqLen * numVHeads)
+		dtBias := randF32(numVHeads)
+		ssmA := make([]float32, numVHeads)
+		for i := range ssmA {
+			ssmA[i] = -0.3 - 0.1*float32(i)
+		}
+
+		convWBuf := upload(convW)
+		dtBiasBuf := upload(dtBias)
+		ssmABuf := upload(ssmA)
+		stateElems := numVHeads * headVDim * headKDim
+		convElems := histLen * qkvDim
+
+		// Run checkpointed batched pass
+		convStateCkpt := b.Alloc(convElems * 4)
+		b.ToDevice(convStateCkpt, make([]byte, convElems*4))
+		ssmStateCkpt := b.Alloc(stateElems * 2)
+		b.ToDevice(ssmStateCkpt, make([]byte, stateElems*2))
+		convCkptBuf := b.Alloc(seqLen * convElems * 4)
+		ssmCkptBuf := b.Alloc(seqLen * stateElems * 2)
+		qkvConvCkpt := b.Alloc(seqLen * qkvDim * 4)
+		yCkpt := b.Alloc(seqLen * valueDim * 4)
+
+		b.CausalConv1dSiLUCkpt(upload(qkvRaw), convWBuf, convStateCkpt, qkvConvCkpt, convCkptBuf, seqLen, qkvDim, convKernel)
+		b.GatedDeltaNetF16StateCkpt(qkvConvCkpt, upload(alpha), upload(beta), dtBiasBuf, ssmABuf, ssmStateCkpt, yCkpt, ssmCkptBuf,
+			seqLen, numKHeads, numVHeads, headKDim, headVDim, eps)
+		b.Sync()
+
+		// Compare step t=1 checkpoint (after 2 tokens) against a fresh 2-token run
+		convStateRef := b.Alloc(convElems * 4)
+		b.ToDevice(convStateRef, make([]byte, convElems*4))
+		ssmStateRef := b.Alloc(stateElems * 2)
+		b.ToDevice(ssmStateRef, make([]byte, stateElems*2))
+		qkvConvRef := b.Alloc(2 * qkvDim * 4)
+		yRef := b.Alloc(2 * valueDim * 4)
+		b.CausalConv1dSiLU(upload(qkvRaw[:2*qkvDim]), convWBuf, convStateRef, qkvConvRef, 2, qkvDim, convKernel)
+		b.GatedDeltaNetF16State(qkvConvRef, upload(alpha[:2*numVHeads]), upload(beta[:2*numVHeads]), dtBiasBuf, ssmABuf, ssmStateRef, yRef,
+			2, numKHeads, numVHeads, headKDim, headVDim, eps)
+		b.Sync()
+
+		checkClose("ConvCkpt[1]", download(tensor.DevicePtrOffset(convCkptBuf, uintptr(1*convElems*4)), convElems), download(convStateRef, convElems), 0)
+		// Compare raw FP16 bytes of ssmCkpt[1] vs ssmStateRef
+		gotSSM := make([]byte, stateElems*2)
+		wantSSM := make([]byte, stateElems*2)
+		b.ToHost(gotSSM, tensor.DevicePtrOffset(ssmCkptBuf, uintptr(1*stateElems*2)))
+		b.ToHost(wantSSM, ssmStateRef)
+		for i := range gotSSM {
+			if gotSSM[i] != wantSSM[i] {
+				t.Fatalf("SSMCkpt[1] byte %d mismatch: got %x want %x", i, gotSSM[i], wantSSM[i])
+			}
+		}
+	})
 }

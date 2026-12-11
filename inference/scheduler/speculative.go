@@ -107,23 +107,30 @@ func (sd *SpeculativeDecoder) GenerateDraftTokensFrom(inputToken int, startPos i
 
 	currentToken := inputToken
 	currentPos := startPos
+	isGreedy := sd.sampler.IsGreedy()
 
 	for i := 0; i < sd.config.NumDraftTokens; i++ {
-		// Run draft model decode
-		logits, err := sd.draftModel.DecodeWithGPUKV([]int{currentToken}, currentPos)
-		if err != nil {
-			return draftTokens, draftProbs, err
+		var tokenID int
+		var tokenProb float32
+		if isGreedy {
+			var err error
+			tokenID, err = sd.draftModel.DecodeWithGPUKVGreedy([]int{currentToken}, currentPos)
+			if err != nil {
+				return draftTokens, draftProbs, err
+			}
+			tokenProb = 1.0
+		} else {
+			logits, err := sd.draftModel.DecodeWithGPUKV([]int{currentToken}, currentPos)
+			if err != nil {
+				return draftTokens, draftProbs, err
+			}
+			logitsData := getLogitsSlice(logits, sd.draftModel.Backend(), sd.draftModel.Config().VocabSize)
+			if logitsData == nil {
+				break
+			}
+			tokenID = sd.sampler.Sample(logitsData)
+			tokenProb = getTokenProbability(logitsData, tokenID, sd.sampler)
 		}
-
-		// Get logits on CPU
-		logitsData := getLogitsSlice(logits, sd.draftModel.Backend(), sd.draftModel.Config().VocabSize)
-		if logitsData == nil {
-			break
-		}
-
-		// Sample token
-		tokenID := sd.sampler.Sample(logitsData)
-		tokenProb := getTokenProbability(logitsData, tokenID, sd.sampler)
 
 		draftTokens = append(draftTokens, tokenID)
 		draftProbs = append(draftProbs, tokenProb)
@@ -164,10 +171,32 @@ func (sd *SpeculativeDecoder) VerifyDraftTokens(
 	verifyTokens[0] = inputToken
 	copy(verifyTokens[1:], draftTokens)
 
-	// Run target model on all tokens at once
-	// No reset needed - we append to the existing cache context
-	
-	logits, err := sd.targetModel.DecodeWithGPUKV(verifyTokens, startPos)
+	// Fast GPU-side greedy verification (zero CPU logits copy + DeltaNet checkpoints)
+	if sd.sampler.IsGreedy() {
+		targetTokens, err := sd.targetModel.VerifySpeculativeGreedy(verifyTokens, startPos)
+		sd.metrics.VerifyTime += time.Since(startTime)
+		if err != nil {
+			return 0, 0, nil, err
+		}
+		for i, draftToken := range draftTokens {
+			if i >= len(targetTokens) {
+				break
+			}
+			if draftToken == targetTokens[i] {
+				numAccepted++
+				sd.metrics.DraftTokensAccepted++
+			} else {
+				return numAccepted, targetTokens[i], nil, nil
+			}
+		}
+		if len(draftTokens) < len(targetTokens) {
+			return numAccepted, targetTokens[len(draftTokens)], nil, nil
+		}
+		return numAccepted, 0, nil, nil
+	}
+
+	// Stochastic verification: run target model returning logits for all positions
+	logits, err := sd.targetModel.VerifySpeculative(verifyTokens, startPos)
 	if err != nil {
 		return 0, 0, nil, err
 	}

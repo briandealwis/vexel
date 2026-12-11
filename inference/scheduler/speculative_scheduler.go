@@ -41,7 +41,7 @@ func NewSpeculativeScheduler(
 	adaptiveCfg := AdaptiveConfig{
 		InitialDraftTokens: specConfig.NumDraftTokens,
 		MinDraftTokens:     1,
-		MaxDraftTokens:     8,
+		MaxDraftTokens:     7, // keeps M = 1+K <= 8 inside hardware 8x8 MMA tile
 		WindowSize:         10,
 		IncreaseThreshold:  0.80,
 		DecreaseThreshold:  0.40,
@@ -161,19 +161,13 @@ func (ss *SpeculativeScheduler) runSpeculativeDecodeStep(ctx context.Context, ba
 	// Step 4: Record acceptance for adaptive draft length tuning
 	ss.adaptive.RecordStep(numAccepted, len(draftTokens))
 
-	// Step 5: Truncate target KV cache to keep only accepted tokens
-	// Verification added (1 + len(draftTokens)) entries to cache.
-	// We want to keep entries up to pos + 1 + numAccepted.
-	if cache := ss.runtime.GPUKVCache(); cache != nil {
-		newLen := pos + 1 + numAccepted
-		cache.Truncate(newLen)
-	}
+	// Step 5: Commit target KV cache + DeltaNet recurrent checkpoints to keep only accepted tokens.
+	// Verification processed (1 + len(draftTokens)) tokens starting at pos; keep pos + 1 + numAccepted.
+	newLen := pos + 1 + numAccepted
+	ss.runtime.CommitSpeculative(numAccepted, 1+len(draftTokens), newLen)
 
-	// Step 6: Truncate draft model KV cache too
-	// Draft generated draftTokens entries starting at pos.
-	// We want to keep entries up to pos + numAccepted.
+	// Step 6: Truncate draft model KV cache to match (contains 0..pos+numAccepted).
 	if cache := ss.draftRuntime.GPUKVCache(); cache != nil {
-		newLen := pos + numAccepted
 		cache.Truncate(newLen)
 	}
 
@@ -195,6 +189,7 @@ func (ss *SpeculativeScheduler) runSpeculativeDecodeStep(ctx context.Context, ba
 		eosToken = ss.tokenizer.EOS()
 	}
 
+	emitted := 0
 	for _, tokenID := range acceptedTokens {
 		seq.AdvancePosition()
 		if seq.State() == StatePending {
@@ -202,6 +197,7 @@ func (ss *SpeculativeScheduler) runSpeculativeDecodeStep(ctx context.Context, ba
 		}
 
 		seq.AddGeneratedToken(tokenID)
+		emitted++
 
 		// Check for EOS
 		if tokenID == eosToken {
@@ -229,8 +225,8 @@ func (ss *SpeculativeScheduler) runSpeculativeDecodeStep(ctx context.Context, ba
 
 	// Update metrics
 	ss.mu.Lock()
-	ss.metrics.TotalTokens += len(acceptedTokens)
-	ss.metrics.DecodeTokens += len(acceptedTokens)
+	ss.metrics.TotalTokens += emitted
+	ss.metrics.DecodeTokens += emitted
 	ss.metrics.DecodeTime += decodeTime
 	ss.mu.Unlock()
 

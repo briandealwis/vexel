@@ -10,11 +10,12 @@ import (
 
 // GlobalFlags holds flags shared across all subcommands.
 type GlobalFlags struct {
-	Model      string
-	Tokenizer  string // Path to tokenizer.json or GGUF
-	DraftModel string // Optional: path to draft model for speculative decoding
-	Verbose    int    // Verbosity level: 0=quiet, 1=stats/loading, >2=dump tokenizer vocab
-	Stats      bool   // Print performance statistics (load/prefill/decode timing and tok/s)
+	Model       string
+	Tokenizer   string // Path to tokenizer.json or GGUF
+	DraftModel  string // Optional: path to draft model for speculative decoding
+	Speculative bool   // Enable lossless n-gram / prompt-lookup speculative decoding
+	Verbose     int    // Verbosity level: 0=quiet, 1=stats/loading, >2=dump tokenizer vocab
+	Stats       bool   // Print performance statistics (load/prefill/decode timing and tok/s)
 }
 
 // validSubcommands lists the recognized subcommand names.
@@ -62,6 +63,9 @@ func parseArgs(args []string) (string, GlobalFlags, error) {
 			i += 2
 		case "--stats":
 			globals.Stats = true
+			i++
+		case "--speculative":
+			globals.Speculative = true
 			i++
 		case "--verbose":
 			// Optional integer level: --verbose [N]; without N, increments verbosity.
@@ -148,6 +152,7 @@ type GenerateFlags struct {
 	Temperature float64
 	ShowTokens  bool
 	Stats       bool
+	Speculative bool
 }
 
 // parseGenerateFlags parses generate-specific flags.
@@ -159,6 +164,7 @@ func parseGenerateFlags(args []string) (GenerateFlags, error) {
 	fs.Float64Var(&gf.Temperature, "temperature", 0.0, "Sampling temperature (0=greedy)")
 	fs.BoolVar(&gf.ShowTokens, "show-tokens", false, "Dump token IDs and corresponding text")
 	fs.BoolVar(&gf.Stats, "stats", false, "Print load, prefill, and decode performance statistics")
+	fs.BoolVar(&gf.Speculative, "speculative", false, "Enable lossless n-gram / prompt-lookup speculative decoding")
 	if err := fs.Parse(args); err != nil {
 		return GenerateFlags{}, err
 	}
@@ -231,13 +237,15 @@ Subcommands:
   tokenize   Tokenize text to token IDs
 
 Subcommand flags:
-  generate --show-tokens  Dump token IDs and corresponding text
-  generate --stats        Print load, prefill, and decode tok/s statistics
+  generate --show-tokens   Dump token IDs and corresponding text
+  generate --stats         Print load, prefill, and decode tok/s statistics
+  generate --speculative   Enable lossless n-gram / prompt-lookup speculative decoding
 
 Global flags:
   --model        Path to GGUF model file (required for serve/generate/chat)
   --tokenizer    Path to tokenizer.json (defaults to model's GGUF or folder)
   --draft-model  Path to draft model for speculative decoding (optional)
+  --speculative  Enable lossless n-gram / prompt-lookup speculative decoding
   --stats        Print performance statistics (load/prefill/decode tok/s)
   --verbose [N]  Enable verbose logging (optional level N; >2 dumps tokenizer vocab)
 

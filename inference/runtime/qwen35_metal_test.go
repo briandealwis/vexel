@@ -299,3 +299,100 @@ func TestQwen35CPUvsMetalParity(t *testing.T) {
 		nextTok = gTok
 	}
 }
+
+func TestQwen35SpeculativeVerifyRollbackParity(t *testing.T) {
+	if _, err := os.Stat(qwen35ModelPath); os.IsNotExist(err) {
+		t.Skipf("Qwen3.5 model not found at %s", qwen35ModelPath)
+	}
+
+	b, err := metal.NewBackend(0)
+	if err != nil {
+		t.Fatalf("NewBackend: %v", err)
+	}
+	defer b.Close()
+
+	gf, err := gguf.Open(qwen35ModelPath)
+	if err != nil {
+		t.Fatalf("gguf.Open: %v", err)
+	}
+	defer gf.Close()
+	cfg := runtime.ModelConfigFromGGUF(gf.GetModelConfig())
+	tok, err := tokenizer.FromGGUF(gf)
+	if err != nil {
+		t.Fatalf("FromGGUF: %v", err)
+	}
+
+	memCtx := memory.NewInferenceContext(tensor.Metal)
+	memCtx.AddArenaWithBackend(memory.Scratch, int(cfg.TotalArenaBytes(64)), b.Alloc)
+	model, err := runtime.NewModelRuntime(b, memCtx, nil, cfg)
+	if err != nil {
+		t.Fatalf("NewModelRuntime: %v", err)
+	}
+	if err := model.LoadWeightsFromGGUF(gf); err != nil {
+		t.Fatalf("LoadWeightsFromGGUF: %v", err)
+	}
+	if err := model.CopyWeightsToDevice(); err != nil {
+		t.Fatalf("CopyWeightsToDevice: %v", err)
+	}
+	cache := model.CreateGPUKVCache(256)
+	if err := b.InitScratch(int(cfg.ScratchBytes(32)) + 32*256); err != nil {
+		t.Fatalf("InitScratch: %v", err)
+	}
+
+	prompt := "How's it going?"
+	promptToks, err := tok.Encode(prompt)
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+
+	// Reference: prefill + 10 standard M=1 greedy tokens
+	firstTok, err := model.DecodeWithGPUKVGreedy(promptToks, 0)
+	if err != nil {
+		t.Fatalf("prefill: %v", err)
+	}
+	ref := make([]int, 10)
+	ref[0] = firstTok
+	for i := 1; i < len(ref); i++ {
+		ref[i], err = model.DecodeWithGPUKVGreedy([]int{ref[i-1]}, len(promptToks)+i-1)
+		if err != nil {
+			t.Fatalf("ref decode %d: %v", i, err)
+		}
+	}
+
+	// Speculative path with deliberate partial acceptance (2 right, 2 wrong drafts) -> rollback -> continue!
+	cache.Reset()
+	firstTok2, err := model.DecodeWithGPUKVGreedy(promptToks, 0)
+	if err != nil {
+		t.Fatalf("prefill 2: %v", err)
+	}
+	if firstTok2 != ref[0] {
+		t.Fatalf("prefill token mismatch: got %d want %d", firstTok2, ref[0])
+	}
+
+	// Propose [ref[1], ref[2], 99999 (wrong), 88888 (wrong)] starting from ref[0] at pos=len(promptToks)
+	verifyInput := []int{ref[0], ref[1], ref[2], 99999, 88888}
+	gotTargets, err := model.VerifySpeculativeGreedy(verifyInput, len(promptToks))
+	if err != nil {
+		t.Fatalf("VerifySpeculativeGreedy: %v", err)
+	}
+	// Expect first 2 drafts accepted, 3rd rejected with target == ref[3]
+	if gotTargets[0] != ref[1] || gotTargets[1] != ref[2] || gotTargets[2] != ref[3] {
+		t.Fatalf("VerifySpeculativeGreedy targets=%v, want prefix [%d %d %d]", gotTargets, ref[1], ref[2], ref[3])
+	}
+	// Roll back DeltaNet + KV cache to acceptedIdx=2 (kept ref[0], ref[1], ref[2]; next input is ref[3])
+	model.CommitSpeculative(2, len(verifyInput), len(promptToks)+3)
+
+	// Continue 6 more M=1 tokens after rollback and verify exact parity with reference!
+	cur := ref[3]
+	for i := 4; i < len(ref); i++ {
+		next, err := model.DecodeWithGPUKVGreedy([]int{cur}, len(promptToks)+i-1)
+		if err != nil {
+			t.Fatalf("post-rollback decode %d: %v", i, err)
+		}
+		if next != ref[i] {
+			t.Fatalf("post-rollback token %d mismatch: got %d want %d", i, next, ref[i])
+		}
+		cur = next
+	}
+	t.Logf("Verified exact DeltaNet+KV speculative rollback parity across all %d tokens (Metal4=%v)", len(ref), b.IsMetal4())
+}

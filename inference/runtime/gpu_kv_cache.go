@@ -49,6 +49,13 @@ type GPUKVCache struct {
 	ssmStateBytes  int
 	useFP16SSM     bool
 
+	// Optional per-step DeltaNet checkpoint buffers for zero-replay speculative rollback.
+	// Lazy-allocated only when EnableSpeculativeCheckpoints is called.
+	convCkpts  []tensor.DevicePtr
+	ssmCkpts   []tensor.DevicePtr
+	ckptMaxM   int
+	ckptActive bool
+
 	// Current sequence length (same for all layers in single-sequence case)
 	seqLen int
 }
@@ -407,6 +414,98 @@ func (c *GPUKVCache) Truncate(newSeqLen int) {
 	c.seqLen = newSeqLen
 }
 
+// EnableSpeculativeCheckpoints lazily allocates per-step DeltaNet checkpoint buffers
+// capable of storing up to maxM steps so speculative verification can roll back in O(1) GPU copy.
+// No-op for pure attention models (no DeltaNet states).
+func (c *GPUKVCache) EnableSpeculativeCheckpoints(maxM int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.ssmStates) == 0 || maxM <= c.ckptMaxM {
+		return
+	}
+	// Free any smaller prior checkpoint buffers
+	for i := range c.convCkpts {
+		if !c.convCkpts[i].IsNil() {
+			c.backend.Free(c.convCkpts[i])
+		}
+	}
+	for i := range c.ssmCkpts {
+		if !c.ssmCkpts[i].IsNil() {
+			c.backend.Free(c.ssmCkpts[i])
+		}
+	}
+	c.convCkpts = make([]tensor.DevicePtr, c.numLayers)
+	c.ssmCkpts = make([]tensor.DevicePtr, c.numLayers)
+	for i := 0; i < c.numLayers; i++ {
+		if !c.convStates[i].IsNil() && c.convStateBytes > 0 {
+			c.convCkpts[i] = c.backend.Alloc(maxM * c.convStateBytes)
+		}
+		if !c.ssmStates[i].IsNil() && c.ssmStateBytes > 0 {
+			c.ssmCkpts[i] = c.backend.Alloc(maxM * c.ssmStateBytes)
+		}
+	}
+	c.ckptMaxM = maxM
+}
+
+// SetCheckpointActive toggles whether DeltaNet layers record per-step checkpoints.
+func (c *GPUKVCache) SetCheckpointActive(active bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ckptActive = active
+}
+
+// IsCheckpointActive reports whether DeltaNet checkpoint recording is currently enabled.
+func (c *GPUKVCache) IsCheckpointActive() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ckptActive && c.ckptMaxM > 0
+}
+
+// DeltaNetCheckpoints returns the per-step checkpoint buffers for a DeltaNet layer.
+func (c *GPUKVCache) DeltaNetCheckpoints(layerIdx int) (convCkpt, ssmCkpt tensor.DevicePtr) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if layerIdx < len(c.convCkpts) {
+		convCkpt = c.convCkpts[layerIdx]
+	}
+	if layerIdx < len(c.ssmCkpts) {
+		ssmCkpt = c.ssmCkpts[layerIdx]
+	}
+	return convCkpt, ssmCkpt
+}
+
+// CommitSpeculativeCheckpoint restores DeltaNet recurrent states to step acceptedIdx
+// (0 <= acceptedIdx < totalM) when a draft was partially rejected, and truncates KV cache
+// to newSeqLen. When acceptedIdx == totalM-1, recurrent states are already exact (zero copy).
+func (c *GPUKVCache) CommitSpeculativeCheckpoint(acceptedIdx, totalM, newSeqLen int) {
+	c.mu.Lock()
+	needRestore := acceptedIdx >= 0 && acceptedIdx < totalM-1 && c.ckptMaxM > acceptedIdx && len(c.ssmStates) > 0
+	convBytes := c.convStateBytes
+	ssmBytes := c.ssmStateBytes
+	c.mu.Unlock()
+
+	if needRestore {
+		if copier, ok := c.backend.(backend.BufferCopier); ok {
+			batcher, hasBatcher := c.backend.(backend.Batcher)
+			if hasBatcher {
+				batcher.BeginBatch()
+			}
+			for i := 0; i < c.numLayers; i++ {
+				if i < len(c.convStates) && !c.convStates[i].IsNil() && !c.convCkpts[i].IsNil() && convBytes > 0 {
+					copier.CopyBuffer(c.convCkpts[i], acceptedIdx*convBytes, c.convStates[i], 0, convBytes)
+				}
+				if i < len(c.ssmStates) && !c.ssmStates[i].IsNil() && !c.ssmCkpts[i].IsNil() && ssmBytes > 0 {
+					copier.CopyBuffer(c.ssmCkpts[i], acceptedIdx*ssmBytes, c.ssmStates[i], 0, ssmBytes)
+				}
+			}
+			if hasBatcher {
+				batcher.EndBatch()
+			}
+		}
+	}
+	c.Truncate(newSeqLen)
+}
+
 // Free releases all GPU buffers.
 func (c *GPUKVCache) Free() {
 	for i := 0; i < c.numLayers; i++ {
@@ -421,6 +520,16 @@ func (c *GPUKVCache) Free() {
 	for i := range c.ssmStates {
 		if !c.ssmStates[i].IsNil() {
 			c.backend.Free(c.ssmStates[i])
+		}
+	}
+	for i := range c.convCkpts {
+		if !c.convCkpts[i].IsNil() {
+			c.backend.Free(c.convCkpts[i])
+		}
+	}
+	for i := range c.ssmCkpts {
+		if !c.ssmCkpts[i].IsNil() {
+			c.backend.Free(c.ssmCkpts[i])
 		}
 	}
 }

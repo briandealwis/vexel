@@ -1271,8 +1271,27 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 			})
 			barrier()
 
+			type ckptDeltaNetOps interface {
+				CausalConv1dSiLUCkpt(x, weight, convState, out, convCkpt tensor.DevicePtr, seqLen, channels, kernelSize int)
+				GatedDeltaNetF16StateCkpt(qkv, alpha, beta, dtBias, ssmA, ssmStateF16, out, ssmCkptF16 tensor.DevicePtr,
+					seqLen, numKHeads, numVHeads, headKDim, headVDim int, eps float32)
+			}
+			var convCkptPtr tensor.DevicePtr
+			useCkpt := seqLen > 1 && gpuCache.IsCheckpointActive()
+			if useCkpt {
+				convCkptPtr, _ = gpuCache.DeltaNetCheckpoints(layerIdx)
+			}
+
 			profileOp("CausalConv1dSiLU+Wgate", func() {
-				b.hybridOps.CausalConv1dSiLU(qkvRawPtr, b.SSMConv1d.DevicePtr(), convState, qkvConvPtr, seqLen, qkvDim, convKernel)
+				if useCkpt && !convCkptPtr.IsNil() {
+					if ckptOps, ok := b.backend.(ckptDeltaNetOps); ok {
+						ckptOps.CausalConv1dSiLUCkpt(qkvRawPtr, b.SSMConv1d.DevicePtr(), convState, qkvConvPtr, convCkptPtr, seqLen, qkvDim, convKernel)
+					} else {
+						b.hybridOps.CausalConv1dSiLU(qkvRawPtr, b.SSMConv1d.DevicePtr(), convState, qkvConvPtr, seqLen, qkvDim, convKernel)
+					}
+				} else {
+					b.hybridOps.CausalConv1dSiLU(qkvRawPtr, b.SSMConv1d.DevicePtr(), convState, qkvConvPtr, seqLen, qkvDim, convKernel)
+				}
 				b.matMulTransposed(normOutPtr, b.Wgate, zPtr, seqLen, valueDim, hiddenSize)
 			})
 			barrier()
@@ -1291,6 +1310,11 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 			GatedDeltaNetNormSiLUDecodeF16State(
 				qkv, z, alpha, beta, dtBias, ssmA, ssmNorm, ssmStateF16, out tensor.DevicePtr,
 				numKHeads, numVHeads, headKDim, headVDim int, eps float32)
+		}
+		type f16StateDeltaNetCkptOps interface {
+			GatedDeltaNetF16StateCkpt(
+				qkv, alpha, beta, dtBias, ssmA, ssmStateF16, out, ssmCkptF16 tensor.DevicePtr,
+				seqLen, numKHeads, numVHeads, headKDim, headVDim int, eps float32)
 		}
 		useFP16SSM := gpuCache.UseFP16SSMState()
 		usedFusedGDN := false
@@ -1320,6 +1344,14 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 		if !usedFusedGDN {
 			profileOp("GatedDeltaNet", func() {
 				if useFP16SSM {
+					if seqLen > 1 && gpuCache.IsCheckpointActive() {
+						_, ssmCkpt := gpuCache.DeltaNetCheckpoints(layerIdx)
+						if ckptOps, ok := b.backend.(f16StateDeltaNetCkptOps); ok && !ssmCkpt.IsNil() {
+							ckptOps.GatedDeltaNetF16StateCkpt(qkvConvPtr, alphaPtr, betaPtr, b.SSMDtBias.DevicePtr(), b.SSMA.DevicePtr(), ssmState, yPtr, ssmCkpt,
+								seqLen, numKHeads, numVHeads, headKDim, headVDim, float32(b.RMSNormEPS))
+							return
+						}
+					}
 					if fgdn16, ok := b.backend.(f16StateDeltaNetOps); ok {
 						fgdn16.GatedDeltaNetF16State(qkvConvPtr, alphaPtr, betaPtr, b.SSMDtBias.DevicePtr(), b.SSMA.DevicePtr(), ssmState, yPtr,
 							seqLen, numKHeads, numVHeads, headKDim, headVDim, float32(b.RMSNormEPS))
@@ -1866,8 +1898,41 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 					b.backend.SDPA(qPtr, sdpaKPtr, sdpaVPtr, attnOutPtr, effKVLen, numHeads, numKVHeads, headDim, scale, gpuCache.KVHeadStride())
 				}
 			}
+		} else if startPos > 0 {
+			// Multi-token continuation / speculative verification (seqLen > 1, startPos > 0):
+			// Each query token t attends causally to cached KV positions [0 .. startPos + t].
+			// Dispatching all seqLen positions concurrently on the Metal 4 compute encoder
+			// avoids any barrier between tokens while preserving exact KV cache attention.
+			if useFP16KVCache {
+				b.fp16Ops.ConvertF32ToF16(qPtr, qF16Ptr, qSize)
+				barrier()
+				qTokBytes := uintptr(numHeads * headDim * 2)
+				for t := 0; t < seqLen; t++ {
+					qtPtr := tensor.DevicePtrOffset(qF16Ptr, uintptr(t)*qTokBytes)
+					outtPtr := tensor.DevicePtrOffset(attnOutF16Ptr, uintptr(t)*qTokBytes)
+					b.fp16Ops.SDPAF16(qtPtr, fullKPtr, fullVPtr, outtPtr, startPos+t+1, numHeads, numKVHeads, headDim, scale, gpuCache.KVHeadStride())
+				}
+				barrier()
+				b.fp16Ops.ConvertF16ToF32(attnOutF16Ptr, attnOutPtr, qSize)
+			} else if useQ8KVCache {
+				barrier()
+				qTokBytes := uintptr(numHeads * headDim * 4)
+				for t := 0; t < seqLen; t++ {
+					qtPtr := tensor.DevicePtrOffset(qPtr, uintptr(t)*qTokBytes)
+					outtPtr := tensor.DevicePtrOffset(attnOutPtr, uintptr(t)*qTokBytes)
+					b.q8Ops.SDPAQ8_0(qtPtr, fullKPtr, fullVPtr, outtPtr, startPos+t+1, numHeads, numKVHeads, headDim, scale)
+				}
+			} else {
+				barrier()
+				qTokBytes := uintptr(numHeads * headDim * 4)
+				for t := 0; t < seqLen; t++ {
+					qtPtr := tensor.DevicePtrOffset(qPtr, uintptr(t)*qTokBytes)
+					outtPtr := tensor.DevicePtrOffset(attnOutPtr, uintptr(t)*qTokBytes)
+					b.backend.SDPA(qtPtr, fullKPtr, fullVPtr, outtPtr, startPos+t+1, numHeads, numKVHeads, headDim, scale, gpuCache.KVHeadStride())
+				}
+			}
 		} else {
-			// Prefill: use causal SDPAPrefill
+			// Prefill from position 0: use causal SDPAPrefill
 			// Always use FP32 path for prefill — FA2v2 kernel is dramatically faster
 			// than the FP16 FA2v1 path (11x at seq128), and kPtr/vPtr still hold
 			// the original FP32 K/V in scratch memory even when KV cache is FP16.
