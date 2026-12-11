@@ -103,8 +103,79 @@ func TestGlobalFlags(t *testing.T) {
 	if globals.Model != "/path/to/model.gguf" {
 		t.Errorf("got model=%q, want /path/to/model.gguf", globals.Model)
 	}
-	if !globals.Verbose {
-		t.Error("expected verbose=true")
+	if globals.Verbose != 1 {
+		t.Errorf("got verbose=%d, want 1", globals.Verbose)
+	}
+}
+
+func TestVerboseLevels(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		want    int
+		wantErr bool
+	}{
+		{
+			name: "default_zero",
+			args: []string{"vexel", "--model", "m.gguf", "generate", "--prompt", "hi"},
+			want: 0,
+		},
+		{
+			name: "bare_flag",
+			args: []string{"vexel", "--verbose", "--model", "m.gguf", "generate", "--prompt", "hi"},
+			want: 1,
+		},
+		{
+			name: "explicit_space_arg",
+			args: []string{"vexel", "--verbose", "3", "--model", "m.gguf", "generate", "--prompt", "hi"},
+			want: 3,
+		},
+		{
+			name: "explicit_equals_arg",
+			args: []string{"vexel", "--verbose=3", "--model", "m.gguf", "generate", "--prompt", "hi"},
+			want: 3,
+		},
+		{
+			name: "repeated_flags",
+			args: []string{"vexel", "--verbose", "--verbose", "--verbose", "generate", "--prompt", "hi"},
+			want: 3,
+		},
+		{
+			name: "zero_explicit",
+			args: []string{"vexel", "--verbose=0", "generate", "--prompt", "hi"},
+			want: 0,
+		},
+		{
+			name:    "invalid_equals_arg",
+			args:    []string{"vexel", "--verbose=abc", "generate", "--prompt", "hi"},
+			wantErr: true,
+		},
+		{
+			name:    "negative_equals_arg",
+			args:    []string{"vexel", "--verbose=-1", "generate", "--prompt", "hi"},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd, globals, err := parseArgs(tc.args)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got cmd=%q verbose=%d", cmd, globals.Verbose)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if cmd != "generate" {
+				t.Errorf("got cmd=%q, want generate", cmd)
+			}
+			if globals.Verbose != tc.want {
+				t.Errorf("got verbose=%d, want %d", globals.Verbose, tc.want)
+			}
+		})
 	}
 }
 

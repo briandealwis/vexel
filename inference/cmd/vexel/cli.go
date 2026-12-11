@@ -4,6 +4,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strconv"
+	"strings"
 )
 
 // GlobalFlags holds flags shared across all subcommands.
@@ -11,7 +13,7 @@ type GlobalFlags struct {
 	Model      string
 	Tokenizer  string // Path to tokenizer.json or GGUF
 	DraftModel string // Optional: path to draft model for speculative decoding
-	Verbose    bool
+	Verbose    int    // Verbosity level: 0=quiet, 1=stats/loading, >2=dump tokenizer vocab
 }
 
 // validSubcommands lists the recognized subcommand names.
@@ -58,9 +60,27 @@ func parseArgs(args []string) (string, GlobalFlags, error) {
 			globals.DraftModel = args[i+1]
 			i += 2
 		case "--verbose":
-			globals.Verbose = true
+			// Optional integer level: --verbose [N]; without N, increments verbosity.
+			if i+1 < len(args) {
+				if lvl, err := strconv.Atoi(args[i+1]); err == nil && lvl >= 0 {
+					globals.Verbose = lvl
+					i += 2
+					continue
+				}
+			}
+			globals.Verbose++
 			i++
 		default:
+			if strings.HasPrefix(args[i], "--verbose=") {
+				valStr := strings.TrimPrefix(args[i], "--verbose=")
+				lvl, err := strconv.Atoi(valStr)
+				if err != nil || lvl < 0 {
+					return "", GlobalFlags{}, fmt.Errorf("invalid --verbose level %q: must be a non-negative integer", valStr)
+				}
+				globals.Verbose = lvl
+				i++
+				continue
+			}
 			// Not a global flag — must be the subcommand
 			goto foundCmd
 		}
@@ -211,7 +231,7 @@ Global flags:
   --model        Path to GGUF model file (required for serve/generate/chat)
   --tokenizer    Path to tokenizer.json (defaults to model's GGUF or folder)
   --draft-model  Path to draft model for speculative decoding (optional)
-  --verbose      Enable verbose logging
+  --verbose [N]  Enable verbose logging (optional level N; >2 dumps tokenizer vocab)
 
 Examples:
   vexel --model model.gguf serve --port 8080 --grpc-port 9090

@@ -29,7 +29,7 @@ import (
 
 // initModel loads the model from a GGUF file and returns the runtime, tokenizer, and backend.
 // This is shared setup used by serve, generate, and chat subcommands.
-func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose bool) (*runtime.ModelRuntime, *tokenizer.Tokenizer, *metal.Backend, error) {
+func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose int) (*runtime.ModelRuntime, *tokenizer.Tokenizer, *metal.Backend, error) {
 	if modelPath == "" {
 		return nil, nil, nil, fmt.Errorf("--model flag is required")
 	}
@@ -86,7 +86,7 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose bo
 			}
 		}
 	}
-	if verbose {
+	if verbose > 2 {
 		fmt.Print(tok.Dump())
 	}
 
@@ -118,7 +118,7 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose bo
 		return nil, nil, nil, fmt.Errorf("create runtime: %w", err)
 	}
 
-	if verbose {
+	if verbose > 0 {
 		log.Printf("Loading weights from %s...", modelPath)
 	}
 	if err := model.LoadWeightsFromGGUF(gf); err != nil {
@@ -146,7 +146,7 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose bo
 
 // loadDraftModel loads a separate draft model for speculative decoding.
 // It shares the same GPU backend as the target model for efficient memory use.
-func loadDraftModel(draftPath string, gpuBackend *metal.Backend, maxTokens int, verbose bool) (*runtime.ModelRuntime, error) {
+func loadDraftModel(draftPath string, gpuBackend *metal.Backend, maxTokens int, verbose int) (*runtime.ModelRuntime, error) {
 	gf, err := gguf.Open(draftPath)
 	if err != nil {
 		return nil, fmt.Errorf("open draft GGUF: %w", err)
@@ -169,7 +169,7 @@ func loadDraftModel(draftPath string, gpuBackend *metal.Backend, maxTokens int, 
 		return nil, fmt.Errorf("create draft runtime: %w", err)
 	}
 
-	if verbose {
+	if verbose > 0 {
 		log.Printf("Loading draft model from %s...", draftPath)
 	}
 	if err := draft.LoadWeightsFromGGUF(gf); err != nil {
@@ -344,7 +344,7 @@ func runGenerate(globals GlobalFlags, args []string) error {
 		fmt.Println()
 	}
 
-	if globals.Verbose {
+	if globals.Verbose > 0 {
 		m := baseSched.Metrics()
 		log.Printf("[%d tokens | prefill: %.1f tok/s | decode: %.1f tok/s]",
 			tokenCount, m.PrefillTokensPerSecond(), m.TokensPerSecond())
@@ -482,7 +482,7 @@ func runTokenize(globals GlobalFlags, args []string) error {
 		return fmt.Errorf("--tokenizer flag is required (or --model to infer)")
 	}
 
-	if globals.Verbose {
+	if globals.Verbose > 2 {
 		fmt.Print(tok.Dump())
 	}
 
