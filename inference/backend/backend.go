@@ -460,3 +460,57 @@ type HybridAttnOps interface {
 	GatedDeltaNet(qkv, alpha, beta, dtBias, ssmA, ssmState, out tensor.DevicePtr,
 		seqLen, numKHeads, numVHeads, headKDim, headVDim int, eps float32)
 }
+
+// Qwen4Ops is an optional interface for backends supporting Qwen 4 (qwen4exp)
+// Gated Hyper-Connections, Sparse MoE (Q4_K 3D experts), and PLE (Per-Layer Embeddings).
+type Qwen4Ops interface {
+	// GroupedRMSNorm computes per-stream RMSNorm over [seqLen, hcCount, hiddenDim]
+	// with per-stream weight [hcCount, hiddenDim].
+	GroupedRMSNorm(x, weight, out tensor.DevicePtr, seqLen, hcCount, hiddenDim int, eps float32)
+
+	// HCRepeatInit replicates token embeddings [seqLen, hiddenDim] into [seqLen, hcCount, hiddenDim].
+	HCRepeatInit(emb, out tensor.DevicePtr, seqLen, hcCount, hiddenDim int)
+
+	// HCScaleSplitSiLU scales merged lo_inject [seqLen, lowRank + hcCount] by scale,
+	// writes SiLU(scaled[0:lowRank]) to loOut [seqLen, lowRank], and (if injectOut is non-nil)
+	// writes scaled[lowRank:lowRank+hcCount] to injectOut [seqLen, hcCount].
+	HCScaleSplitSiLU(loInject, loOut, injectOut tensor.DevicePtr, seqLen, lowRank, hcCount int, scale float32)
+
+	// HCSigmoidMean computes out[t,d] = (1/hcCount) * sum_s xn[t,s,d] * sigmoid(gate[t,s,d]).
+	HCSigmoidMean(xn, gate, out tensor.DevicePtr, seqLen, hcCount, hiddenDim int)
+
+	// HCCombine computes out[t,s,d] = residual[t,s,d] + 2*sigmoid(inject[t,s]) * blockOut[t,d].
+	// Safe in-place when out == residual.
+	HCCombine(residual, blockOut, inject, out tensor.DevicePtr, seqLen, hcCount, hiddenDim int)
+
+	// MoERouterTopK computes softmax over numExperts logits per token, selects topK experts,
+	// and normalizes their weights by max(sum, 6.103515625e-5).
+	// logits: [seqLen, numExperts] F32
+	// expertIndices: [seqLen, topK] Int32
+	// expertWeights: [seqLen, topK] F32
+	MoERouterTopK(logits, expertIndices, expertWeights tensor.DevicePtr, seqLen, numExperts, topK int)
+
+	// MoEExpertGateUpSiLU_Q4K computes fused SiLU(x @ W_gate[e]^T) * (x @ W_up[e]^T)
+	// for each selected expert e = expertIndices[t, k].
+	// x: [seqLen, nIn] F32, gateExps/upExps: [numExperts, nFF, nIn] Q4_K,
+	// expertIndices: [seqLen, topK] Int32, out: [seqLen, topK, nFF] F32.
+	MoEExpertGateUpSiLU_Q4K(x, gateExps, upExps, expertIndices, out tensor.DevicePtr, seqLen, topK, nIn, nFF int)
+
+	// MoEExpertDownWeightedAccum_Q4K computes out[t] = sum_k w[t,k] * (hidden[t,k] @ W_down[e]^T).
+	// hidden: [seqLen, topK, nFF] F32, downExps: [numExperts, nOut, nFF] Q4_K,
+	// expertIndices: [seqLen, topK] Int32, expertWeights: [seqLen, topK] F32,
+	// out: [seqLen, nOut] F32.
+	MoEExpertDownWeightedAccum_Q4K(hidden, downExps, expertIndices, expertWeights, out tensor.DevicePtr, seqLen, topK, nFF, nOut int)
+
+	// SigmoidDotScaleAdd computes g = sigmoid(dot(cur[t], gateVec)),
+	// out[t,d] = moeOut[t,d] + g * shexpOut[t,d].
+	SigmoidDotScaleAdd(cur, gateVec, shexpOut, moeOut, out tensor.DevicePtr, seqLen, hiddenDim int)
+
+	// PLEGateBroadcast computes per-stream dot product s = dot(keyNorm, queryNorm)/sqrt(hiddenDim),
+	// gate = sigmoid(sgn(s)*sqrt(max(|s|, 1e-6))), gatedOut[t,s,d] = value[t,d] * gate[t,s].
+	PLEGateBroadcast(keyNorm, queryNorm, value, gatedOut tensor.DevicePtr, seqLen, hcCount, hiddenDim int)
+
+	// DilatedCausalConv1dSiLU applies dilated causal depthwise conv1d + SiLU, updating
+	// convState [(kernelSize-1)*dilation, channels] in-place.
+	DilatedCausalConv1dSiLU(x, weight, convState, out tensor.DevicePtr, seqLen, channels, kernelSize, dilation int)
+}

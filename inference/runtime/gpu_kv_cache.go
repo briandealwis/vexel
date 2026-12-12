@@ -56,6 +56,11 @@ type GPUKVCache struct {
 	ckptMaxM   int
 	ckptActive bool
 
+	// Optional PLE (Per-Layer N-gram Embedding) dilated causal conv1d state & token history (Qwen 4).
+	pleConvStates     []tensor.DevicePtr
+	pleConvStateBytes int
+	pleTokenHistory   []int // full sequence of token IDs seen so far (for n-gram lookback)
+
 	// Current sequence length (same for all layers in single-sequence case)
 	seqLen int
 }
@@ -190,6 +195,87 @@ func (c *GPUKVCache) UseFP16SSMState() bool {
 	return c.useFP16SSM
 }
 
+// InitPLEState allocates and zeroes the dilated causal conv1d history buffer(s)
+// for PLE layers (Qwen 4 layer 1: hist = (convKernel - 1) * ngramSize = 9, channels = hc * hidden).
+func (c *GPUKVCache) InitPLEState(cfg ModelConfig) {
+	if !cfg.HasPLE() {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	hc := cfg.HyperConnectionCount
+	if hc < 1 {
+		hc = 1
+	}
+	hist := (cfg.PLEConvKernel - 1) * cfg.PLENgramSize
+	if hist <= 0 {
+		return
+	}
+	channels := hc * cfg.HiddenSize
+	c.pleConvStateBytes = hist * channels * 4
+	c.pleConvStates = make([]tensor.DevicePtr, c.numLayers)
+	zeros := make([]byte, c.pleConvStateBytes)
+	for _, il := range cfg.PLELayers {
+		if il >= 0 && il < c.numLayers {
+			c.pleConvStates[il] = c.backend.Alloc(c.pleConvStateBytes)
+			c.backend.ToDevice(c.pleConvStates[il], zeros)
+		}
+	}
+	c.pleTokenHistory = c.pleTokenHistory[:0]
+	c.backend.Sync()
+}
+
+// GetPLEConvState returns the dilated causal conv1d state buffer for layerIdx.
+func (c *GPUKVCache) GetPLEConvState(layerIdx int) tensor.DevicePtr {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if layerIdx >= 0 && layerIdx < len(c.pleConvStates) {
+		return c.pleConvStates[layerIdx]
+	}
+	return tensor.DevicePtr{}
+}
+
+// PLEPrevTokensAt returns up to nPrev token IDs immediately preceding position pos (oldest-first).
+func (c *GPUKVCache) PLEPrevTokensAt(pos, nPrev int) []int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if pos <= 0 || nPrev <= 0 || len(c.pleTokenHistory) == 0 {
+		return nil
+	}
+	end := pos
+	if end > len(c.pleTokenHistory) {
+		end = len(c.pleTokenHistory)
+	}
+	start := end - nPrev
+	if start < 0 {
+		start = 0
+	}
+	out := make([]int, end-start)
+	copy(out, c.pleTokenHistory[start:end])
+	return out
+}
+
+// RecordPLETokens records tokens processed starting at position pos for future n-gram lookback.
+func (c *GPUKVCache) RecordPLETokens(pos int, tokens []int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if pos < 0 {
+		pos = 0
+	}
+	need := pos + len(tokens)
+	if len(c.pleTokenHistory) < need {
+		grown := make([]int, need)
+		copy(grown, c.pleTokenHistory)
+		for i := len(c.pleTokenHistory); i < pos; i++ {
+			grown[i] = -1
+		}
+		c.pleTokenHistory = grown
+	}
+	copy(c.pleTokenHistory[pos:], tokens)
+	c.pleTokenHistory = c.pleTokenHistory[:need]
+}
+
 // GetSSMState returns the conv1d rolling history and recurrent state matrix for layerIdx.
 func (c *GPUKVCache) GetSSMState(layerIdx int) (convState, ssmState tensor.DevicePtr) {
 	c.mu.Lock()
@@ -240,6 +326,16 @@ func (c *GPUKVCache) Reset() {
 			}
 		}
 	}
+	if len(c.pleConvStates) > 0 && c.pleConvStateBytes > 0 {
+		c.backend.Sync()
+		pleZeros := make([]byte, c.pleConvStateBytes)
+		for i := range c.pleConvStates {
+			if !c.pleConvStates[i].IsNil() {
+				c.backend.ToDevice(c.pleConvStates[i], pleZeros)
+			}
+		}
+	}
+	c.pleTokenHistory = c.pleTokenHistory[:0]
 }
 
 // SeqLen returns the current sequence length.
@@ -412,6 +508,9 @@ func (c *GPUKVCache) Truncate(newSeqLen int) {
 		newSeqLen = c.seqLen
 	}
 	c.seqLen = newSeqLen
+	if len(c.pleTokenHistory) > newSeqLen {
+		c.pleTokenHistory = c.pleTokenHistory[:newSeqLen]
+	}
 }
 
 // EnableSpeculativeCheckpoints lazily allocates per-step DeltaNet checkpoint buffers
@@ -530,6 +629,11 @@ func (c *GPUKVCache) Free() {
 	for i := range c.ssmCkpts {
 		if !c.ssmCkpts[i].IsNil() {
 			c.backend.Free(c.ssmCkpts[i])
+		}
+	}
+	for i := range c.pleConvStates {
+		if !c.pleConvStates[i].IsNil() {
+			c.backend.Free(c.pleConvStates[i])
 		}
 	}
 }

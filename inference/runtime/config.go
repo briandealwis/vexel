@@ -114,14 +114,44 @@ type ModelConfig struct {
 	RoPEFreqScales        []float32 // Per-dimension inverse frequency values for learned RoPE (nil = use theta-based)
 
 	// Hybrid full-attention + Gated DeltaNet / SSM settings (Qwen 3.5 / Qwen 4)
-	FullAttentionInterval int // Full attention every Nth layer (1-indexed: (layer+1)%N == 0); 0 = all full attention
-	SSMConvKernel         int // Causal depthwise conv1d kernel size (e.g. 4)
-	SSMStateSize          int // Linear attention head key dim (e.g. 128)
-	SSMGroupCount         int // Linear attention key head count (e.g. 16)
-	SSMTimeStepRank       int // Linear attention value head count (e.g. 16 or 32)
-	SSMInnerSize          int // Linear attention total value dim = numVHeads * headVDim (e.g. 2048 or 4096)
+	FullAttentionInterval int    // Full attention every Nth layer (1-indexed: (layer+1)%N == 0); 0 = all full attention
+	RecurrentLayers       []bool // Explicit per-layer recurrent mask if provided (qwen4exp)
+	SSMConvKernel         int    // Causal depthwise conv1d kernel size (e.g. 4)
+	SSMStateSize          int    // Linear attention head key dim (e.g. 128)
+	SSMGroupCount         int    // Linear attention key head count (e.g. 16)
+	SSMTimeStepRank       int    // Linear attention value head count (e.g. 16 or 32)
+	SSMInnerSize          int    // Linear attention total value dim = numVHeads * headVDim (e.g. 2048 or 4096)
+	DeltaNetSigmoidGate   bool   // True for Qwen 4 (sigmoid output gate); false for Qwen 3.5 (SiLU output gate)
 
-	Architecture string // Architecture name from GGUF (e.g., "llama", "phi2", "qwen35")
+	// Sparse MoE settings (Qwen 4 / qwen4exp)
+	ExpertCount                   int // Total experts per MoE layer (e.g. 256)
+	ExpertUsedCount               int // Active experts per token (e.g. 8)
+	ExpertFeedForwardLength       int // Per-expert FFN hidden dim (e.g. 512)
+	ExpertSharedFeedForwardLength int // Shared expert FFN hidden dim (e.g. 512)
+
+	// Gated Hyper-Connections (Qwen 4 / qwen4exp)
+	HyperConnectionCount   int // Parallel residual stream count (e.g. 4; 0 or 1 = standard residual)
+	HyperConnectionLowRank int // Low-rank gate projection dim (e.g. 256)
+
+	// Qwen Sparse Attention (QSA) / Lightning Indexer
+	CompressRatios   []int // Per-layer KV block compression ratio (0 = none/recurrent, 4 = QSA)
+	IndexerHeadCount int   // Indexer query head count (e.g. 4)
+	IndexerKeyLength int   // Indexer head dimension (e.g. 128)
+	IndexerTopK      int   // Token budget selected by indexer (e.g. 2048)
+
+	// Per-Layer Embeddings / Engram N-Gram Table (PLE)
+	PLELayers           []int    // Layer indices with PLE injection (e.g. [1])
+	PLEEmbedDim         int      // Embedding dim per n-gram head (e.g. 128)
+	PLENgramSize        int      // Max n-gram order (e.g. 3 -> bigrams + trigrams)
+	PLEHeadsPerNgram    int      // Number of hash heads per n-gram order (e.g. 8 -> 16 heads total)
+	PLEConvKernel       int      // Dilated causal depthwise conv1d kernel size (e.g. 4)
+	PLEEOSTokenID       int      // EOS token ID that resets n-gram context window
+	PLEImageTokenID     int      // Stand-in token ID for multimodal embeddings
+	PLELayerMultipliers []uint64 // Hash multipliers (len = PLENgramSize)
+	PLEHeadOffsets      []uint64 // Row offset per head into per_layer_token_embd
+	PLEHeadVocabSizes   []uint64 // Prime table size per head
+
+	Architecture string // Architecture name from GGUF (e.g., "llama", "phi2", "qwen35", "qwen4exp")
 }
 
 // EffectiveHeadDim returns the attention head dimension, preferring explicit HeadDim
@@ -144,10 +174,46 @@ func (c ModelConfig) HasLinearAttn() bool {
 // IsLinearAttnLayer returns true if layerIdx uses linear attention (Gated DeltaNet)
 // rather than full softmax attention.
 func (c ModelConfig) IsLinearAttnLayer(layerIdx int) bool {
+	if len(c.RecurrentLayers) > layerIdx && layerIdx >= 0 {
+		return c.RecurrentLayers[layerIdx]
+	}
 	if !c.HasLinearAttn() || c.FullAttentionInterval <= 0 {
 		return false
 	}
 	return (layerIdx+1)%c.FullAttentionInterval != 0
+}
+
+// HasHyperConnections returns true if the model uses multi-stream Gated Hyper-Connections.
+func (c ModelConfig) HasHyperConnections() bool {
+	return c.HyperConnectionCount > 1
+}
+
+// HasMoE returns true if the model uses sparse Mixture-of-Experts FFN layers.
+func (c ModelConfig) HasMoE() bool {
+	return c.ExpertCount > 0 && c.ExpertUsedCount > 0
+}
+
+// PLENumHeads returns total PLE n-gram heads: (ngram_size - 1) * heads_per_ngram.
+func (c ModelConfig) PLENumHeads() int {
+	if c.PLENgramSize < 2 || c.PLEHeadsPerNgram <= 0 {
+		return 0
+	}
+	return (c.PLENgramSize - 1) * c.PLEHeadsPerNgram
+}
+
+// HasPLE returns true if the model uses Per-Layer N-gram Embeddings.
+func (c ModelConfig) HasPLE() bool {
+	return len(c.PLELayers) > 0 && c.PLENumHeads() > 0 && c.PLEEmbedDim > 0
+}
+
+// IsPLELayer returns true if layerIdx applies PLE injection.
+func (c ModelConfig) IsPLELayer(layerIdx int) bool {
+	for _, il := range c.PLELayers {
+		if il == layerIdx {
+			return true
+		}
+	}
+	return false
 }
 
 // MemoryPlan holds the estimated memory usage breakdown.
@@ -337,13 +403,26 @@ func (c ModelConfig) ScratchBytes(maxBatchSize int) int64 {
 		keyDim := int64(c.SSMGroupCount) * int64(c.SSMStateSize)
 		valDim := int64(c.SSMInnerSize)
 		qkvDim := 2*keyDim + valDim
-		ssmElems := int64(maxBatchSize) * (2*qkvDim + 2*valDim + 2*int64(c.SSMTimeStepRank))
+		ssmElems := int64(maxBatchSize) * (2*qkvDim + 3*valDim + 4*int64(c.SSMTimeStepRank))
 		gatedQElems := int64(maxBatchSize) * 3 * int64(c.NumAttentionHeads) * headDim
 		extra := ssmElems
 		if gatedQElems > extra {
 			extra = gatedQElems
 		}
 		blockScratch += extra
+	}
+
+	// Hyper-Connections, MoE, and PLE scratch requirements (Qwen 4)
+	if c.HasHyperConnections() {
+		hcDim := int64(c.HyperConnectionCount) * int64(c.HiddenSize)
+		// xn + gate + lo_inject + mixed + blockOut + PLE intermediates (key, query, gated, normed, convOut)
+		blockScratch += int64(maxBatchSize) * (5*hcDim + int64(c.HyperConnectionLowRank) + int64(c.HyperConnectionCount) + 4*int64(c.HiddenSize))
+	}
+	if c.HasMoE() {
+		// router logits + expert indices/weights + K expert hidden buffers + moeOut + shexp buffers
+		expHidden := int64(c.ExpertUsedCount) * int64(c.ExpertFeedForwardLength)
+		shexpHidden := int64(c.ExpertSharedFeedForwardLength)
+		blockScratch += int64(maxBatchSize) * (int64(c.ExpertCount) + 2*int64(c.ExpertUsedCount) + expHidden + 2*shexpHidden + 3*int64(c.HiddenSize))
 	}
 
 	// Logits calculation needs separate buffer (in DecodeStep)
@@ -364,17 +443,25 @@ func (c ModelConfig) ScratchBytes(maxBatchSize int) int64 {
 // (DecodeWithGPUKV, DecodeStep, PrefillWithPagedKV, etc.) make from the scratch arena:
 //
 //   - Token IDs buffer:     maxBatchSize * 4 bytes (int32)
-//   - Hidden state buffer:  maxBatchSize * HiddenSize * 4 bytes (float32)
+//   - Hidden state buffer:  maxBatchSize * HiddenSize * hc * 4 bytes (float32)
 //   - Layer scratch buffer: ScratchBytes(maxBatchSize)
 //   - Output logits buffer: VocabSize * 4 bytes (float32, last-token only)
 //
 // The maxBatchSize should be the maximum number of tokens in any single forward pass,
 // including prefill (where batchSize = prompt length). Use max(maxPromptLen, maxGenBatch).
 func (c ModelConfig) TotalArenaBytes(maxBatchSize int) int64 {
-	tokenBytes := int64(maxBatchSize) * 4                          // int32 token IDs
-	stateBytes := int64(maxBatchSize) * int64(c.HiddenSize) * 4   // [batch, hidden] float32
-	scratchBytes := c.ScratchBytes(maxBatchSize)                   // layer scratch (Q/K/V/scores/gate/up)
-	logitsBytes := int64(c.VocabSize) * 4                          // [1, vocab] float32 output logits
+	tokenBytes := int64(maxBatchSize) * 4 // int32 token IDs
+	logitsBytes := int64(c.VocabSize) * 4 // [1, vocab] float32 output logits
+
+	if c.HasHyperConnections() {
+		// Qwen 4 allocates all layer intermediates from the backend pool/scratch allocator;
+		// the inference arena only holds token IDs and last-token logits (saves ~2 GB for 248K vocab).
+		total := tokenBytes + logitsBytes + 64*1024
+		return total + total/10
+	}
+
+	stateBytes := int64(maxBatchSize) * int64(c.HiddenSize) * 4 // [batch, hidden] float32
+	scratchBytes := c.ScratchBytes(maxBatchSize)                // layer scratch
 
 	total := tokenBytes + stateBytes + scratchBytes + logitsBytes
 
@@ -422,6 +509,8 @@ func ModelConfigFromGGUF(g gguf.ModelConfigValues) ModelConfig {
 	attnWindowType := WindowGlobal         // Default: full context on every layer
 	hasPostNorms := false                  // Default: no post-norms
 
+	deltaNetSigmoidGate := false
+
 	switch g.Architecture {
 	case "phi", "phi2", "phi3":
 		normType = NormLayerNorm
@@ -455,11 +544,18 @@ func ModelConfigFromGGUF(g gguf.ModelConfigValues) ModelConfig {
 		hasBias = false
 		// LLaMA-style RoPE (interleaved pairs)
 	case "qwen35":
-		// Qwen 3.5 hybrid architecture: RMSNorm, SwiGLU, partial NeoX RoPE, Gated DeltaNet
+		// Qwen 3.5 hybrid architecture: RMSNorm, SwiGLU, partial NeoX RoPE, Gated DeltaNet (SiLU gate)
 		normType = NormRMSNorm
 		mlpType = MLPSwiGLU
 		hasBias = false
 		ropeNeox = true
+	case "qwen4exp":
+		// Qwen 4 hybrid MoE architecture: Hyper-Connections, Gated DeltaNet (sigmoid gate), QSA, Sparse MoE, PLE
+		normType = NormRMSNorm
+		mlpType = MLPSwiGLU
+		hasBias = false
+		ropeNeox = true
+		deltaNetSigmoidGate = true
 	}
 
 	rmsNormEPS := 1e-5
@@ -467,37 +563,64 @@ func ModelConfigFromGGUF(g gguf.ModelConfigValues) ModelConfig {
 		rmsNormEPS = float64(g.RMSNormEPS)
 	}
 
+	intermediateSize := g.IntermediateSize
+	if intermediateSize == 0 && g.ExpertFeedForwardLength > 0 {
+		intermediateSize = g.ExpertFeedForwardLength
+	}
+
 	fmt.Printf("[CONFIG] Architecture=%s: NormType=%v, MLPType=%v, HasBias=%v, ParallelResidual=%v, RoPENeox=%v, HeadDim=%d, RoPEDim=%d, EPS=%g\n",
 		g.Architecture, normType, mlpType, hasBias, parallelResidual, ropeNeox, g.KeyLength, g.RoPEDimCount, rmsNormEPS)
 
 	return ModelConfig{
-		HiddenSize:            g.HiddenSize,
-		IntermediateSize:      g.IntermediateSize,
-		NumHiddenLayers:       g.NumLayers,
-		NumAttentionHeads:     g.NumHeads,
-		NumKeyValueHeads:      g.NumKVHeads,
-		HeadDim:               g.KeyLength, // 0 falls back to HiddenSize / NumAttentionHeads via EffectiveHeadDim()
-		VocabSize:             g.VocabSize,
-		MaxSeqLen:             maxSeqLen,
-		RoPETheta:             ropeTheta,
-		RMSNormEPS:            rmsNormEPS,
-		DType:                 tensor.Float32, // We dequantize to F32 for CPU
-		NormType:              normType,
-		MLPType:               mlpType,
-		HasBias:               hasBias,
-		ParallelResidual:      parallelResidual,
-		RoPEDim:               g.RoPEDimCount, // 0 = full headDim, otherwise partial RoPE
-		RoPENeox:              ropeNeox,       // NEOX-style (split) vs LLaMA-style (interleaved) RoPE
-		SlidingWindow:         g.SlidingWindow,
-		AttentionWindowType:   attnWindowType,
-		AttentionLogitSoftCap: attnLogitSoftCap,
-		HasPostNorms:          hasPostNorms,
-		FullAttentionInterval: g.FullAttentionInterval,
-		SSMConvKernel:         g.SSMConvKernel,
-		SSMStateSize:          g.SSMStateSize,
-		SSMGroupCount:         g.SSMGroupCount,
-		SSMTimeStepRank:       g.SSMTimeStepRank,
-		SSMInnerSize:          g.SSMInnerSize,
-		Architecture:          g.Architecture,
+		HiddenSize:                    g.HiddenSize,
+		IntermediateSize:              intermediateSize,
+		NumHiddenLayers:               g.NumLayers,
+		NumAttentionHeads:             g.NumHeads,
+		NumKeyValueHeads:              g.NumKVHeads,
+		HeadDim:                       g.KeyLength, // 0 falls back to HiddenSize / NumAttentionHeads via EffectiveHeadDim()
+		VocabSize:                     g.VocabSize,
+		MaxSeqLen:                     maxSeqLen,
+		RoPETheta:                     ropeTheta,
+		RMSNormEPS:                    rmsNormEPS,
+		DType:                         tensor.Float32, // We dequantize to F32 for CPU
+		NormType:                      normType,
+		MLPType:                       mlpType,
+		HasBias:                       hasBias,
+		ParallelResidual:              parallelResidual,
+		RoPEDim:                       g.RoPEDimCount, // 0 = full headDim, otherwise partial RoPE
+		RoPENeox:                      ropeNeox,       // NEOX-style (split) vs LLaMA-style (interleaved) RoPE
+		SlidingWindow:                 g.SlidingWindow,
+		AttentionWindowType:           attnWindowType,
+		AttentionLogitSoftCap:         attnLogitSoftCap,
+		HasPostNorms:                  hasPostNorms,
+		FullAttentionInterval:         g.FullAttentionInterval,
+		RecurrentLayers:               g.RecurrentLayers,
+		SSMConvKernel:                 g.SSMConvKernel,
+		SSMStateSize:                  g.SSMStateSize,
+		SSMGroupCount:                 g.SSMGroupCount,
+		SSMTimeStepRank:               g.SSMTimeStepRank,
+		SSMInnerSize:                  g.SSMInnerSize,
+		DeltaNetSigmoidGate:           deltaNetSigmoidGate,
+		ExpertCount:                   g.ExpertCount,
+		ExpertUsedCount:               g.ExpertUsedCount,
+		ExpertFeedForwardLength:       g.ExpertFeedForwardLength,
+		ExpertSharedFeedForwardLength: g.ExpertSharedFeedForwardLength,
+		HyperConnectionCount:          g.HyperConnectionCount,
+		HyperConnectionLowRank:        g.HyperConnectionLowRank,
+		CompressRatios:                g.CompressRatios,
+		IndexerHeadCount:              g.IndexerHeadCount,
+		IndexerKeyLength:              g.IndexerKeyLength,
+		IndexerTopK:                   g.IndexerTopK,
+		PLELayers:                     g.PLELayers,
+		PLEEmbedDim:                   g.PLEEmbedDim,
+		PLENgramSize:                  g.PLENgramSize,
+		PLEHeadsPerNgram:              g.PLEHeadsPerNgram,
+		PLEConvKernel:                 g.PLEConvKernel,
+		PLEEOSTokenID:                 g.PLEEOSTokenID,
+		PLEImageTokenID:               g.PLEImageTokenID,
+		PLELayerMultipliers:           g.PLELayerMultipliers,
+		PLEHeadOffsets:                g.PLEHeadOffsets,
+		PLEHeadVocabSizes:             g.PLEHeadVocabSizes,
+		Architecture:                  g.Architecture,
 	}
 }

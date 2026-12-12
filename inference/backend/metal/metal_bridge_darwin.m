@@ -10875,8 +10875,7 @@ kernel void gated_delta_net_f32(
     int vh = (int)gid.y;
     if (vh >= numVHeads || vd >= headVDim) return;
 
-    int vPerK = numVHeads / numKHeads;
-    int kh = vh / vPerK;
+    int kh = vh % numKHeads;
     int keyDim = numKHeads * headKDim;
     int valueDim = numVHeads * headVDim;
     int qkvDim = 2 * keyDim + valueDim;
@@ -11339,8 +11338,7 @@ kernel void gated_delta_net_norm_silu_decode_f32(
     int vh = (int)tgid;
     if (vh >= numVHeads) return;
 
-    int vPerK = numVHeads / numKHeads;
-    int kh = vh / vPerK;
+    int kh = vh % numKHeads;
     int keyDim = numKHeads * headKDim;
 
     threadgroup float4 q_sh[32];
@@ -11866,8 +11864,7 @@ kernel void gated_delta_net_f16state_f32(
     int vh = (int)gid.y;
     if (vh >= numVHeads || vd >= headVDim) return;
 
-    int vPerK = numVHeads / numKHeads;
-    int kh = vh / vPerK;
+    int kh = vh % numKHeads;
     int keyDim = numKHeads * headKDim;
     int valueDim = numVHeads * headVDim;
     int qkvDim = 2 * keyDim + valueDim;
@@ -11967,8 +11964,7 @@ kernel void gated_delta_net_f16state_ckpt_f32(
     int vh = (int)gid.y;
     if (vh >= numVHeads || vd >= headVDim) return;
 
-    int vPerK = numVHeads / numKHeads;
-    int kh = vh / vPerK;
+    int kh = vh % numKHeads;
     int keyDim = numKHeads * headKDim;
     int valueDim = numVHeads * headVDim;
     int qkvDim = 2 * keyDim + valueDim;
@@ -12073,8 +12069,7 @@ kernel void gated_delta_net_norm_silu_decode_f16state_f32(
     int vh = (int)tgid;
     if (vh >= numVHeads) return;
 
-    int vPerK = numVHeads / numKHeads;
-    int kh = vh / vPerK;
+    int kh = vh % numKHeads;
     int keyDim = numKHeads * headKDim;
 
     threadgroup float4 q_sh[32];
@@ -12668,6 +12663,506 @@ kernel void matvec_deltanet_fused_rmsnorm_qkv_gate_f32(
         if (simd_lane == 0 && r0 + row < N) {
             C[r0 + row] = tot;
         }
+    }
+}
+
+// =============================================================================
+// Qwen 4 (qwen4exp) Kernels: Hyper-Connections, Sparse MoE (Q4_K), PLE
+// =============================================================================
+
+kernel void grouped_rmsnorm_f32(
+    device const float* x [[buffer(0)]],
+    device const float* weight [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant int& seqLen [[buffer(3)]],
+    constant int& hcCount [[buffer(4)]],
+    constant int& hiddenDim [[buffer(5)]],
+    constant float& eps [[buffer(6)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]
+) {
+    int s = gid.x;
+    int t = gid.y;
+    if (s >= hcCount || t >= seqLen) return;
+
+    int base = (t * hcCount + s) * hiddenDim;
+    int wBase = s * hiddenDim;
+
+    float sumSq = 0.0f;
+    for (int d = tid; d < hiddenDim; d += 256) {
+        float v = x[base + d];
+        sumSq += v * v;
+    }
+    sumSq = simd_sum(sumSq);
+    threadgroup float sgSum[8];
+    if (simd_lane == 0) sgSum[simd_group] = sumSq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float total = 0.0f;
+    if (simd_group == 0) {
+        total = (simd_lane < 8) ? sgSum[simd_lane] : 0.0f;
+        total = simd_sum(total);
+        if (simd_lane == 0) sgSum[0] = rsqrt(total / float(hiddenDim) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float invRMS = sgSum[0];
+
+    for (int d = tid; d < hiddenDim; d += 256) {
+        out[base + d] = x[base + d] * invRMS * weight[wBase + d];
+    }
+}
+
+kernel void hc_repeat_init_f32(
+    device const float* emb [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant int& seqLen [[buffer(2)]],
+    constant int& hcCount [[buffer(3)]],
+    constant int& hiddenDim [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    int total = seqLen * hcCount * hiddenDim;
+    int idx = int(gid);
+    if (idx >= total) return;
+    int d = idx % hiddenDim;
+    int t = idx / (hcCount * hiddenDim);
+    out[idx] = emb[t * hiddenDim + d];
+}
+
+kernel void hc_scale_split_silu_f32(
+    device const float* loInject [[buffer(0)]],
+    device float* loOut [[buffer(1)]],
+    device float* injectOut [[buffer(2)]],
+    constant int& seqLen [[buffer(3)]],
+    constant int& lowRank [[buffer(4)]],
+    constant int& hcCount [[buffer(5)]],
+    constant int& hasInject [[buffer(6)]],
+    constant float& scale [[buffer(7)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int col = int(gid.x);
+    int t = int(gid.y);
+    int inStride = hasInject ? (lowRank + hcCount) : lowRank;
+    if (t >= seqLen || col >= inStride) return;
+    float v = loInject[t * inStride + col] * scale;
+    if (col < lowRank) {
+        loOut[t * lowRank + col] = v / (1.0f + exp(-v));
+    } else if (hasInject) {
+        injectOut[t * hcCount + (col - lowRank)] = v;
+    }
+}
+
+kernel void hc_sigmoid_mean_f32(
+    device const float* xn [[buffer(0)]],
+    device const float* gate [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant int& seqLen [[buffer(3)]],
+    constant int& hcCount [[buffer(4)]],
+    constant int& hiddenDim [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int d = int(gid.x);
+    int t = int(gid.y);
+    if (d >= hiddenDim || t >= seqLen) return;
+    float acc = 0.0f;
+    for (int s = 0; s < hcCount; s++) {
+        int idx = (t * hcCount + s) * hiddenDim + d;
+        float g = gate[idx];
+        acc += xn[idx] / (1.0f + exp(-g));
+    }
+    out[t * hiddenDim + d] = acc / float(hcCount);
+}
+
+kernel void hc_combine_f32(
+    device const float* residual [[buffer(0)]],
+    device const float* blockOut [[buffer(1)]],
+    device const float* inject [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant int& seqLen [[buffer(4)]],
+    constant int& hcCount [[buffer(5)]],
+    constant int& hiddenDim [[buffer(6)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    int d = int(gid.x);
+    int s = int(gid.y);
+    int t = int(gid.z);
+    if (d >= hiddenDim || s >= hcCount || t >= seqLen) return;
+    float inj = inject[t * hcCount + s];
+    float w = 2.0f / (1.0f + exp(-inj));
+    int idx = (t * hcCount + s) * hiddenDim + d;
+    out[idx] = residual[idx] + w * blockOut[t * hiddenDim + d];
+}
+
+kernel void moe_router_topk_f32(
+    device const float* logits [[buffer(0)]],
+    device int* expertIndices [[buffer(1)]],
+    device float* expertWeights [[buffer(2)]],
+    constant int& seqLen [[buffer(3)]],
+    constant int& numExperts [[buffer(4)]],
+    constant int& topK [[buffer(5)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]
+) {
+    int t = int(tg_id);
+    if (t >= seqLen) return;
+
+    device const float* row = logits + t * numExperts;
+    threadgroup float probs[512];
+    threadgroup float sgVal[8];
+    threadgroup int sgIdx[8];
+    threadgroup float shMax;
+    threadgroup float shInvSum;
+
+    // 1. Max for numerical stability
+    float localMax = -INFINITY;
+    for (int e = int(tid); e < numExperts; e += 256) {
+        float v = row[e];
+        probs[e] = v;
+        if (v > localMax) localMax = v;
+    }
+    localMax = simd_max(localMax);
+    if (simd_lane == 0) sgVal[simd_group] = localMax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_group == 0) {
+        float m = (simd_lane < 8) ? sgVal[simd_lane] : -INFINITY;
+        m = simd_max(m);
+        if (simd_lane == 0) shMax = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float maxVal = shMax;
+
+    // 2. Exp and sum
+    float localSum = 0.0f;
+    for (int e = int(tid); e < numExperts; e += 256) {
+        float ex = exp(probs[e] - maxVal);
+        probs[e] = ex;
+        localSum += ex;
+    }
+    localSum = simd_sum(localSum);
+    if (simd_lane == 0) sgVal[simd_group] = localSum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_group == 0) {
+        float s = (simd_lane < 8) ? sgVal[simd_lane] : 0.0f;
+        s = simd_sum(s);
+        if (simd_lane == 0) shInvSum = (s > 0.0f) ? (1.0f / s) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float invSum = shInvSum;
+    for (int e = int(tid); e < numExperts; e += 256) {
+        probs[e] *= invSum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 3. Iteratively pick topK experts (deterministic tie-break: smaller index wins)
+    threadgroup int selIdx[32];
+    threadgroup float selW[32];
+
+    for (int k = 0; k < topK; k++) {
+        float bestV = -INFINITY;
+        int bestI = numExperts;
+        for (int e = int(tid); e < numExperts; e += 256) {
+            float v = probs[e];
+            if (v > bestV || (v == bestV && e < bestI)) {
+                bestV = v;
+                bestI = e;
+            }
+        }
+        // Reduce within simdgroup
+        for (ushort off = 16; off > 0; off >>= 1) {
+            float ov = simd_shuffle_down(bestV, off);
+            int oi = simd_shuffle_down(bestI, off);
+            if (ov > bestV || (ov == bestV && oi < bestI)) {
+                bestV = ov;
+                bestI = oi;
+            }
+        }
+        if (simd_lane == 0) {
+            sgVal[simd_group] = bestV;
+            sgIdx[simd_group] = bestI;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0) {
+            float gV = sgVal[0];
+            int gI = sgIdx[0];
+            for (int g = 1; g < 8; g++) {
+                if (sgVal[g] > gV || (sgVal[g] == gV && sgIdx[g] < gI)) {
+                    gV = sgVal[g];
+                    gI = sgIdx[g];
+                }
+            }
+            selIdx[k] = gI;
+            selW[k] = gV;
+            if (gI < numExperts) probs[gI] = -INFINITY;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // 4. Normalize selected topK weights
+    if (tid == 0) {
+        float wSum = 0.0f;
+        for (int k = 0; k < topK; k++) wSum += selW[k];
+        wSum = max(wSum, 6.103515625e-5f);
+        float invW = 1.0f / wSum;
+        for (int k = 0; k < topK; k++) {
+            expertIndices[t * topK + k] = selIdx[k];
+            expertWeights[t * topK + k] = selW[k] * invW;
+        }
+    }
+}
+
+// Inline helper: partial dot product of one 256-element Q4_K super-block for one SIMD lane.
+// Caller performs simd_sum() across the 32 lanes.
+static inline float q4k_block_lane_dot(device const float* x_blk, device const uchar* bp, uint simd_lane) {
+    float d  = float(as_type<half>(*((device const ushort*)bp)));
+    float dm = float(as_type<half>(*((device const ushort*)(bp + 2))));
+    device const uchar* sd = bp + 4;
+    device const uchar* qs = bp + 16;
+
+    uchar sc[8], mn[8];
+    sc[0] = sd[0] & 0x3F; sc[1] = sd[1] & 0x3F; sc[2] = sd[2] & 0x3F; sc[3] = sd[3] & 0x3F;
+    mn[0] = sd[4] & 0x3F; mn[1] = sd[5] & 0x3F; mn[2] = sd[6] & 0x3F; mn[3] = sd[7] & 0x3F;
+    sc[4] = (sd[8]  & 0x0F) | ((sd[0] >> 6) << 4);
+    sc[5] = (sd[9]  & 0x0F) | ((sd[1] >> 6) << 4);
+    sc[6] = (sd[10] & 0x0F) | ((sd[2] >> 6) << 4);
+    sc[7] = (sd[11] & 0x0F) | ((sd[3] >> 6) << 4);
+    mn[4] = (sd[8]  >> 4) | ((sd[4] >> 6) << 4);
+    mn[5] = (sd[9]  >> 4) | ((sd[5] >> 6) << 4);
+    mn[6] = (sd[10] >> 4) | ((sd[6] >> 6) << 4);
+    mn[7] = (sd[11] >> 4) | ((sd[7] >> 6) << 4);
+
+    float acc = 0.0f;
+    for (int pair = 0; pair < 4; pair++) {
+        uchar qbyte = qs[pair * 32 + simd_lane];
+        int is0 = pair * 2;
+        int is1 = is0 + 1;
+        float x0 = x_blk[pair * 64 + simd_lane];
+        float x1 = x_blk[pair * 64 + 32 + simd_lane];
+        acc += x0 * (d * float(sc[is0]) * float(qbyte & 0x0F) - dm * float(mn[is0]));
+        acc += x1 * (d * float(sc[is1]) * float(qbyte >> 4)   - dm * float(mn[is1]));
+    }
+    return acc;
+}
+
+// Fused MoE gate + up + SiLU * up over 3D Q4_K expert tensors.
+// Grid: ((nFF + 3) / 4, topK, seqLen), TG: (128, 1, 1) (4 simdgroups, 1 row/SG).
+kernel void moe_expert_gate_up_silu_q4k_f32(
+    device const float* x [[buffer(0)]],
+    device const uchar* gateExps [[buffer(1)]],
+    device const uchar* upExps [[buffer(2)]],
+    device const int* expertIndices [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant int& seqLen [[buffer(5)]],
+    constant int& topK [[buffer(6)]],
+    constant int& nIn [[buffer(7)]],
+    constant int& nFF [[buffer(8)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]
+) {
+    int r = int(gid.x) * 4 + int(simd_group);
+    int kSlot = int(gid.y);
+    int t = int(gid.z);
+    if (r >= nFF || kSlot >= topK || t >= seqLen) return;
+
+    int e = expertIndices[t * topK + kSlot];
+    int numBlocks = nIn / 256;
+    ulong rowStride = (ulong)numBlocks * 144UL;
+    ulong expStride = (ulong)nFF * rowStride;
+    ulong rowOff = (ulong)e * expStride + (ulong)r * rowStride;
+
+    device const float* xRow = x + t * nIn;
+    device const uchar* gRow = gateExps + rowOff;
+    device const uchar* uRow = upExps + rowOff;
+
+    float gSum = 0.0f;
+    float uSum = 0.0f;
+    for (int blk = 0; blk < numBlocks; blk++) {
+        device const float* xBlk = xRow + blk * 256;
+        ulong bOff = (ulong)blk * 144UL;
+        gSum += q4k_block_lane_dot(xBlk, gRow + bOff, simd_lane);
+        uSum += q4k_block_lane_dot(xBlk, uRow + bOff, simd_lane);
+    }
+
+    gSum = simd_sum(gSum);
+    uSum = simd_sum(uSum);
+    if (simd_lane == 0) {
+        float gSilu = gSum / (1.0f + exp(-gSum));
+        out[(t * topK + kSlot) * nFF + r] = gSilu * uSum;
+    }
+}
+
+// Fused MoE down-projection + weighted accumulation across all topK selected experts.
+// Grid: ((nOut + 3) / 4, seqLen, 1), TG: (128, 1, 1) (4 simdgroups, 1 row/SG).
+kernel void moe_expert_down_weighted_accum_q4k_f32(
+    device const float* hidden [[buffer(0)]],
+    device const uchar* downExps [[buffer(1)]],
+    device const int* expertIndices [[buffer(2)]],
+    device const float* expertWeights [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant int& seqLen [[buffer(5)]],
+    constant int& topK [[buffer(6)]],
+    constant int& nFF [[buffer(7)]],
+    constant int& nOut [[buffer(8)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]
+) {
+    int r = int(gid.x) * 4 + int(simd_group);
+    int t = int(gid.y);
+    if (r >= nOut || t >= seqLen) return;
+
+    int numBlocks = nFF / 256;
+    ulong rowStride = (ulong)numBlocks * 144UL;
+    ulong expStride = (ulong)nOut * rowStride;
+
+    float acc = 0.0f;
+    for (int kSlot = 0; kSlot < topK; kSlot++) {
+        int e = expertIndices[t * topK + kSlot];
+        float wk = expertWeights[t * topK + kSlot];
+        device const float* hRow = hidden + (t * topK + kSlot) * nFF;
+        device const uchar* dRow = downExps + (ulong)e * expStride + (ulong)r * rowStride;
+
+        float dot = 0.0f;
+        for (int blk = 0; blk < numBlocks; blk++) {
+            dot += q4k_block_lane_dot(hRow + blk * 256, dRow + (ulong)blk * 144UL, simd_lane);
+        }
+        acc += wk * dot;
+    }
+
+    acc = simd_sum(acc);
+    if (simd_lane == 0) {
+        out[t * nOut + r] = acc;
+    }
+}
+
+kernel void sigmoid_dot_scale_add_f32(
+    device const float* cur [[buffer(0)]],
+    device const float* gateVec [[buffer(1)]],
+    device const float* shexpOut [[buffer(2)]],
+    device const float* moeOut [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant int& seqLen [[buffer(5)]],
+    constant int& hiddenDim [[buffer(6)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]
+) {
+    int t = int(tg_id);
+    if (t >= seqLen) return;
+
+    int base = t * hiddenDim;
+    float dot = 0.0f;
+    for (int d = int(tid); d < hiddenDim; d += 256) {
+        dot += cur[base + d] * gateVec[d];
+    }
+    dot = simd_sum(dot);
+    threadgroup float sgSum[8];
+    if (simd_lane == 0) sgSum[simd_group] = dot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_group == 0) {
+        float s = (simd_lane < 8) ? sgSum[simd_lane] : 0.0f;
+        s = simd_sum(s);
+        if (simd_lane == 0) sgSum[0] = 1.0f / (1.0f + exp(-s));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float g = sgSum[0];
+
+    for (int d = int(tid); d < hiddenDim; d += 256) {
+        out[base + d] = moeOut[base + d] + g * shexpOut[base + d];
+    }
+}
+
+kernel void ple_gate_broadcast_f32(
+    device const float* keyNorm [[buffer(0)]],
+    device const float* queryNorm [[buffer(1)]],
+    device const float* value [[buffer(2)]],
+    device float* gatedOut [[buffer(3)]],
+    constant int& seqLen [[buffer(4)]],
+    constant int& hcCount [[buffer(5)]],
+    constant int& hiddenDim [[buffer(6)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]
+) {
+    int s = int(gid.x);
+    int t = int(gid.y);
+    if (s >= hcCount || t >= seqLen) return;
+
+    int base = (t * hcCount + s) * hiddenDim;
+    float dot = 0.0f;
+    for (int d = int(tid); d < hiddenDim; d += 256) {
+        dot += keyNorm[base + d] * queryNorm[base + d];
+    }
+    dot = simd_sum(dot);
+    threadgroup float sgSum[8];
+    if (simd_lane == 0) sgSum[simd_group] = dot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_group == 0) {
+        float tot = (simd_lane < 8) ? sgSum[simd_lane] : 0.0f;
+        tot = simd_sum(tot);
+        if (simd_lane == 0) {
+            float sc = tot * rsqrt(float(hiddenDim));
+            float mag = sqrt(max(fabs(sc), 1e-6f));
+            float sgn = (sc > 0.0f) ? 1.0f : ((sc < 0.0f) ? -1.0f : 0.0f);
+            sgSum[0] = 1.0f / (1.0f + exp(-(sgn * mag)));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float gate = sgSum[0];
+
+    int vBase = t * hiddenDim;
+    for (int d = int(tid); d < hiddenDim; d += 256) {
+        gatedOut[base + d] = value[vBase + d] * gate;
+    }
+}
+
+kernel void dilated_causal_conv1d_silu_f32(
+    device const float* x [[buffer(0)]],
+    device const float* weight [[buffer(1)]],
+    device float* convState [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant int& seqLen [[buffer(4)]],
+    constant int& channels [[buffer(5)]],
+    constant int& kernelSize [[buffer(6)]],
+    constant int& dilation [[buffer(7)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    int c = int(gid);
+    if (c >= channels) return;
+
+    int hist = (kernelSize - 1) * dilation;
+    float ring[32];
+    for (int h = 0; h < hist; h++) {
+        ring[h] = convState[h * channels + c];
+    }
+
+    device const float* w = weight + c * kernelSize;
+    for (int t = 0; t < seqLen; t++) {
+        float curX = x[t * channels + c];
+        float acc = w[kernelSize - 1] * curX;
+        for (int k = 0; k < kernelSize - 1; k++) {
+            int age = (kernelSize - 1 - k) * dilation;
+            acc += w[k] * ring[hist - age];
+        }
+        out[t * channels + c] = acc / (1.0f + exp(-acc));
+        for (int h = 0; h < hist - 1; h++) {
+            ring[h] = ring[h + 1];
+        }
+        if (hist > 0) {
+            ring[hist - 1] = curX;
+        }
+    }
+
+    for (int h = 0; h < hist; h++) {
+        convState[h * channels + c] = ring[h];
     }
 }
 )";
@@ -13547,17 +14042,17 @@ static void dispatch_kernel(VexelQueue* vq, id<MTLComputePipelineState> pipeline
         enc_set_bytes(encoder, [data bytes], [data length], constIdx + i);
     }
 
+    if (gridSize.width == 0 || gridSize.height == 0 || gridSize.depth == 0) {
+        finish_encode(encoder);
+        return;
+    }
+
     MTLSize threadgroupSize = MTLSizeMake(
         MIN(pipeline.maxTotalThreadsPerThreadgroup, gridSize.width),
         1, 1
     );
-    MTLSize threadgroups = MTLSizeMake(
-        (gridSize.width + threadgroupSize.width - 1) / threadgroupSize.width,
-        gridSize.height,
-        gridSize.depth
-    );
 
-    enc_dispatch_tgs(encoder, threadgroups, threadgroupSize);
+    enc_dispatch_threads(encoder, gridSize, threadgroupSize);
     finish_encode(encoder);
 }
 
@@ -17538,5 +18033,281 @@ void metal_gated_delta_net_f16state_ckpt_f32(
 
     int vdGroups = (headVDim + 3) / 4;
     enc_dispatch_tgs(encoder, MTLSizeMake(vdGroups, numVHeads, 1), MTLSizeMake(128, 1, 1));
+    finish_encode(encoder);
+}
+
+// =============================================================================
+// Qwen 4 (qwen4exp) Dispatch Functions
+// =============================================================================
+
+void metal_grouped_rmsnorm_f32(
+    void* queuePtr, void* pipelinePtr,
+    void* x, uint64_t xOff,
+    void* weight, uint64_t weightOff,
+    void* out, uint64_t outOff,
+    int seqLen, int hcCount, int hiddenDim, float eps) {
+    VexelQueue* queue = (VexelQueue*)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    VexelEncoder encoder = get_encoder(queue);
+    enc_set_pso(encoder, pipeline);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)x, xOff, 0);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)weight, weightOff, 1);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)out, outOff, 2);
+    enc_set_bytes(encoder, &seqLen, sizeof(seqLen), 3);
+    enc_set_bytes(encoder, &hcCount, sizeof(hcCount), 4);
+    enc_set_bytes(encoder, &hiddenDim, sizeof(hiddenDim), 5);
+    enc_set_bytes(encoder, &eps, sizeof(eps), 6);
+
+    enc_dispatch_tgs(encoder, MTLSizeMake(hcCount, seqLen, 1), MTLSizeMake(256, 1, 1));
+    finish_encode(encoder);
+}
+
+void metal_hc_repeat_init_f32(
+    void* queuePtr, void* pipelinePtr,
+    void* emb, uint64_t embOff,
+    void* out, uint64_t outOff,
+    int seqLen, int hcCount, int hiddenDim) {
+    VexelQueue* queue = (VexelQueue*)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    VexelEncoder encoder = get_encoder(queue);
+    enc_set_pso(encoder, pipeline);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)emb, embOff, 0);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)out, outOff, 1);
+    enc_set_bytes(encoder, &seqLen, sizeof(seqLen), 2);
+    enc_set_bytes(encoder, &hcCount, sizeof(hcCount), 3);
+    enc_set_bytes(encoder, &hiddenDim, sizeof(hiddenDim), 4);
+
+    int total = seqLen * hcCount * hiddenDim;
+    int numTGs = (total + 255) / 256;
+    enc_dispatch_tgs(encoder, MTLSizeMake(numTGs, 1, 1), MTLSizeMake(256, 1, 1));
+    finish_encode(encoder);
+}
+
+void metal_hc_scale_split_silu_f32(
+    void* queuePtr, void* pipelinePtr,
+    void* loInject, uint64_t loInjectOff,
+    void* loOut, uint64_t loOutOff,
+    void* injectOut, uint64_t injectOutOff,
+    int seqLen, int lowRank, int hcCount, int hasInject, float scale) {
+    VexelQueue* queue = (VexelQueue*)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    VexelEncoder encoder = get_encoder(queue);
+    enc_set_pso(encoder, pipeline);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)loInject, loInjectOff, 0);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)loOut, loOutOff, 1);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)(hasInject ? injectOut : loOut), hasInject ? injectOutOff : loOutOff, 2);
+    enc_set_bytes(encoder, &seqLen, sizeof(seqLen), 3);
+    enc_set_bytes(encoder, &lowRank, sizeof(lowRank), 4);
+    enc_set_bytes(encoder, &hcCount, sizeof(hcCount), 5);
+    enc_set_bytes(encoder, &hasInject, sizeof(hasInject), 6);
+    enc_set_bytes(encoder, &scale, sizeof(scale), 7);
+
+    int inStride = hasInject ? (lowRank + hcCount) : lowRank;
+    int numTGsX = (inStride + 255) / 256;
+    enc_dispatch_tgs(encoder, MTLSizeMake(numTGsX, seqLen, 1), MTLSizeMake(256, 1, 1));
+    finish_encode(encoder);
+}
+
+void metal_hc_sigmoid_mean_f32(
+    void* queuePtr, void* pipelinePtr,
+    void* xn, uint64_t xnOff,
+    void* gate, uint64_t gateOff,
+    void* out, uint64_t outOff,
+    int seqLen, int hcCount, int hiddenDim) {
+    VexelQueue* queue = (VexelQueue*)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    VexelEncoder encoder = get_encoder(queue);
+    enc_set_pso(encoder, pipeline);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)xn, xnOff, 0);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)gate, gateOff, 1);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)out, outOff, 2);
+    enc_set_bytes(encoder, &seqLen, sizeof(seqLen), 3);
+    enc_set_bytes(encoder, &hcCount, sizeof(hcCount), 4);
+    enc_set_bytes(encoder, &hiddenDim, sizeof(hiddenDim), 5);
+
+    int numTGsX = (hiddenDim + 255) / 256;
+    enc_dispatch_tgs(encoder, MTLSizeMake(numTGsX, seqLen, 1), MTLSizeMake(256, 1, 1));
+    finish_encode(encoder);
+}
+
+void metal_hc_combine_f32(
+    void* queuePtr, void* pipelinePtr,
+    void* residual, uint64_t residualOff,
+    void* blockOut, uint64_t blockOutOff,
+    void* inject, uint64_t injectOff,
+    void* out, uint64_t outOff,
+    int seqLen, int hcCount, int hiddenDim) {
+    VexelQueue* queue = (VexelQueue*)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    VexelEncoder encoder = get_encoder(queue);
+    enc_set_pso(encoder, pipeline);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)residual, residualOff, 0);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)blockOut, blockOutOff, 1);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)inject, injectOff, 2);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)out, outOff, 3);
+    enc_set_bytes(encoder, &seqLen, sizeof(seqLen), 4);
+    enc_set_bytes(encoder, &hcCount, sizeof(hcCount), 5);
+    enc_set_bytes(encoder, &hiddenDim, sizeof(hiddenDim), 6);
+
+    int numTGsX = (hiddenDim + 255) / 256;
+    enc_dispatch_tgs(encoder, MTLSizeMake(numTGsX, hcCount, seqLen), MTLSizeMake(256, 1, 1));
+    finish_encode(encoder);
+}
+
+void metal_moe_router_topk_f32(
+    void* queuePtr, void* pipelinePtr,
+    void* logits, uint64_t logitsOff,
+    void* expertIndices, uint64_t expertIndicesOff,
+    void* expertWeights, uint64_t expertWeightsOff,
+    int seqLen, int numExperts, int topK) {
+    VexelQueue* queue = (VexelQueue*)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    VexelEncoder encoder = get_encoder(queue);
+    enc_set_pso(encoder, pipeline);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)logits, logitsOff, 0);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)expertIndices, expertIndicesOff, 1);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)expertWeights, expertWeightsOff, 2);
+    enc_set_bytes(encoder, &seqLen, sizeof(seqLen), 3);
+    enc_set_bytes(encoder, &numExperts, sizeof(numExperts), 4);
+    enc_set_bytes(encoder, &topK, sizeof(topK), 5);
+
+    enc_dispatch_tgs(encoder, MTLSizeMake(seqLen, 1, 1), MTLSizeMake(256, 1, 1));
+    finish_encode(encoder);
+}
+
+void metal_moe_expert_gate_up_silu_q4k_f32(
+    void* queuePtr, void* pipelinePtr,
+    void* x, uint64_t xOff,
+    void* gateExps, uint64_t gateExpsOff,
+    void* upExps, uint64_t upExpsOff,
+    void* expertIndices, uint64_t expertIndicesOff,
+    void* out, uint64_t outOff,
+    int seqLen, int topK, int nIn, int nFF) {
+    VexelQueue* queue = (VexelQueue*)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    VexelEncoder encoder = get_encoder(queue);
+    enc_set_pso(encoder, pipeline);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)x, xOff, 0);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)gateExps, gateExpsOff, 1);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)upExps, upExpsOff, 2);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)expertIndices, expertIndicesOff, 3);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)out, outOff, 4);
+    enc_set_bytes(encoder, &seqLen, sizeof(seqLen), 5);
+    enc_set_bytes(encoder, &topK, sizeof(topK), 6);
+    enc_set_bytes(encoder, &nIn, sizeof(nIn), 7);
+    enc_set_bytes(encoder, &nFF, sizeof(nFF), 8);
+
+    int numTGsX = (nFF + 3) / 4;
+    enc_dispatch_tgs(encoder, MTLSizeMake(numTGsX, topK, seqLen), MTLSizeMake(128, 1, 1));
+    finish_encode(encoder);
+}
+
+void metal_moe_expert_down_weighted_accum_q4k_f32(
+    void* queuePtr, void* pipelinePtr,
+    void* hidden, uint64_t hiddenOff,
+    void* downExps, uint64_t downExpsOff,
+    void* expertIndices, uint64_t expertIndicesOff,
+    void* expertWeights, uint64_t expertWeightsOff,
+    void* out, uint64_t outOff,
+    int seqLen, int topK, int nFF, int nOut) {
+    VexelQueue* queue = (VexelQueue*)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    VexelEncoder encoder = get_encoder(queue);
+    enc_set_pso(encoder, pipeline);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)hidden, hiddenOff, 0);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)downExps, downExpsOff, 1);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)expertIndices, expertIndicesOff, 2);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)expertWeights, expertWeightsOff, 3);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)out, outOff, 4);
+    enc_set_bytes(encoder, &seqLen, sizeof(seqLen), 5);
+    enc_set_bytes(encoder, &topK, sizeof(topK), 6);
+    enc_set_bytes(encoder, &nFF, sizeof(nFF), 7);
+    enc_set_bytes(encoder, &nOut, sizeof(nOut), 8);
+
+    int numTGsX = (nOut + 3) / 4;
+    enc_dispatch_tgs(encoder, MTLSizeMake(numTGsX, seqLen, 1), MTLSizeMake(128, 1, 1));
+    finish_encode(encoder);
+}
+
+void metal_sigmoid_dot_scale_add_f32(
+    void* queuePtr, void* pipelinePtr,
+    void* cur, uint64_t curOff,
+    void* gateVec, uint64_t gateVecOff,
+    void* shexpOut, uint64_t shexpOutOff,
+    void* moeOut, uint64_t moeOutOff,
+    void* out, uint64_t outOff,
+    int seqLen, int hiddenDim) {
+    VexelQueue* queue = (VexelQueue*)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    VexelEncoder encoder = get_encoder(queue);
+    enc_set_pso(encoder, pipeline);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)cur, curOff, 0);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)gateVec, gateVecOff, 1);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)shexpOut, shexpOutOff, 2);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)moeOut, moeOutOff, 3);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)out, outOff, 4);
+    enc_set_bytes(encoder, &seqLen, sizeof(seqLen), 5);
+    enc_set_bytes(encoder, &hiddenDim, sizeof(hiddenDim), 6);
+
+    enc_dispatch_tgs(encoder, MTLSizeMake(seqLen, 1, 1), MTLSizeMake(256, 1, 1));
+    finish_encode(encoder);
+}
+
+void metal_ple_gate_broadcast_f32(
+    void* queuePtr, void* pipelinePtr,
+    void* keyNorm, uint64_t keyNormOff,
+    void* queryNorm, uint64_t queryNormOff,
+    void* value, uint64_t valueOff,
+    void* gatedOut, uint64_t gatedOutOff,
+    int seqLen, int hcCount, int hiddenDim) {
+    VexelQueue* queue = (VexelQueue*)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    VexelEncoder encoder = get_encoder(queue);
+    enc_set_pso(encoder, pipeline);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)keyNorm, keyNormOff, 0);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)queryNorm, queryNormOff, 1);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)value, valueOff, 2);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)gatedOut, gatedOutOff, 3);
+    enc_set_bytes(encoder, &seqLen, sizeof(seqLen), 4);
+    enc_set_bytes(encoder, &hcCount, sizeof(hcCount), 5);
+    enc_set_bytes(encoder, &hiddenDim, sizeof(hiddenDim), 6);
+
+    enc_dispatch_tgs(encoder, MTLSizeMake(hcCount, seqLen, 1), MTLSizeMake(256, 1, 1));
+    finish_encode(encoder);
+}
+
+void metal_dilated_causal_conv1d_silu_f32(
+    void* queuePtr, void* pipelinePtr,
+    void* x, uint64_t xOff,
+    void* weight, uint64_t weightOff,
+    void* convState, uint64_t convStateOff,
+    void* out, uint64_t outOff,
+    int seqLen, int channels, int kernelSize, int dilation) {
+    VexelQueue* queue = (VexelQueue*)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+
+    VexelEncoder encoder = get_encoder(queue);
+    enc_set_pso(encoder, pipeline);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)x, xOff, 0);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)weight, weightOff, 1);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)convState, convStateOff, 2);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)out, outOff, 3);
+    enc_set_bytes(encoder, &seqLen, sizeof(seqLen), 4);
+    enc_set_bytes(encoder, &channels, sizeof(channels), 5);
+    enc_set_bytes(encoder, &kernelSize, sizeof(kernelSize), 6);
+    enc_set_bytes(encoder, &dilation, sizeof(dilation), 7);
+
+    int numTGs = (channels + 255) / 256;
+    enc_dispatch_tgs(encoder, MTLSizeMake(numTGs, 1, 1), MTLSizeMake(256, 1, 1));
     finish_encode(encoder);
 }

@@ -33,6 +33,20 @@ type ModelRuntime struct {
 	FinalNormBias tensor.Tensor // For LayerNorm architectures (Phi)
 	OutputHead    tensor.Tensor
 
+	// Final Hyper-Connection mixer weights (Qwen 4 / qwen4exp; replaces FinalNorm)
+	OutputHCNorm tensor.Tensor // [hc * hiddenSize] F32
+	OutputHCDown tensor.Tensor // [lowRank, hc * hiddenSize] BF16/Q8_0
+	OutputHCUp   tensor.Tensor // [hc * hiddenSize, lowRank] BF16/Q8_0
+
+	// Per-Layer Token Embedding (PLE / Engram) CPU-only mmap table (Qwen 4 / qwen4exp).
+	// Kept strictly on CPU (never wired into GPU memory) because it is ~11.5 GB and
+	// only 16 rows (1,152 bytes) are read per token on demand.
+	pleTableMmap []byte          // page-aligned mmap region (unmapped on Close)
+	pleTableRaw  []byte          // exact slice over per_layer_token_embd.weight bytes
+	pleTableType gguf.TensorType // e.g. gguf.TensorTypeIQ4_NL
+	pleRowBytes  int             // bytes per row (e.g. 72 for dim=128 IQ4_NL)
+	pleNumRows   int             // total rows (e.g. 160,003,584)
+
 	// Keep mapped file alive
 	mappedFile interface{ Close() error }
 
@@ -50,6 +64,10 @@ func NewModelRuntime(b backend.Backend, ctx *memory.InferenceContext, cache *kv.
 	layers := make([]*BlockRuntime, config.NumHiddenLayers)
 	for i := range layers {
 		layers[i] = NewBlockRuntime(b, config)
+		layers[i].IsPLE = config.IsPLELayer(i)
+		if i < len(config.CompressRatios) {
+			layers[i].CompressRatio = config.CompressRatios[i]
+		}
 	}
 
 	return &ModelRuntime{
@@ -245,6 +263,9 @@ func (m *ModelRuntime) CreateGPUKVCache(maxSeqLen int) *GPUKVCache {
 	if m.config.HasLinearAttn() {
 		cache.InitSSMState(m.config)
 	}
+	if m.config.HasPLE() {
+		cache.InitPLEState(m.config)
+	}
 	m.gpuCache = cache
 	return cache
 }
@@ -330,6 +351,12 @@ func (m *ModelRuntime) outputHeadMatMul(statePtr, logitsPtr tensor.DevicePtr, ba
 			case tensor.Q4_K:
 				quantBackend.MatMulQ4_K(statePtr, m.OutputHead.DevicePtr(), logitsPtr, batchSize, vocabSize, hiddenSize)
 				return
+			case tensor.Q8_0:
+				quantBackend.MatMulQ8_0(statePtr, m.OutputHead.DevicePtr(), logitsPtr, batchSize, vocabSize, hiddenSize)
+				return
+			case tensor.BF16:
+				quantBackend.MatMulBF16(statePtr, m.OutputHead.DevicePtr(), logitsPtr, batchSize, vocabSize, hiddenSize)
+				return
 			}
 		}
 	}
@@ -371,6 +398,12 @@ func (m *ModelRuntime) GetOutputHeadWeightsF32() []float32 {
 			// Q4_0: 18 bytes per 32 elements
 			numBlocks := (numElements + 31) / 32
 			dataSize = numBlocks * 18
+		case tensor.Q8_0:
+			// Q8_0: 34 bytes per 32 elements
+			numBlocks := (numElements + 31) / 32
+			dataSize = numBlocks * 34
+		case tensor.BF16:
+			dataSize = numElements * 2
 		default:
 			// Unknown quantization, try F32
 			dataSize = numElements * 4
@@ -396,6 +429,10 @@ func (m *ModelRuntime) GetOutputHeadWeightsF32() []float32 {
 			tensorType = gguf.TensorTypeQ5_K
 		case tensor.Q4_0:
 			tensorType = gguf.TensorTypeQ4_0
+		case tensor.Q8_0:
+			tensorType = gguf.TensorTypeQ8_0
+		case tensor.BF16:
+			tensorType = gguf.TensorTypeBF16
 		default:
 			tensorType = gguf.TensorTypeF32
 		}

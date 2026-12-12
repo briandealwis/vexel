@@ -250,18 +250,70 @@ type BlockRuntime struct {
 	KNorm tensor.Tensor // Per-head RMSNorm on K [headDim]
 
 	// Gated DeltaNet / SSM config & weights (Qwen 3.5 / Qwen 4 linear-attention layers)
-	IsLinearAttn    bool
-	SSMConvKernel   int
-	SSMStateSize    int
-	SSMGroupCount   int
-	SSMTimeStepRank int
-	SSMInnerSize    int
-	SSMConv1d       tensor.Tensor // [qkvDim, convKernel] F32
-	SSMA            tensor.Tensor // [numVHeads] F32 (-exp(A_log))
-	SSMDtBias       tensor.Tensor // [numVHeads] F32
-	SSMAlpha        tensor.Tensor // [numVHeads, hiddenSize]
-	SSMBeta         tensor.Tensor // [numVHeads, hiddenSize]
-	SSMNorm         tensor.Tensor // [headVDim] F32
+	IsLinearAttn        bool
+	DeltaNetSigmoidGate bool // True for Qwen 4 (sigmoid output gate); false for Qwen 3.5 (SiLU)
+	SSMConvKernel       int
+	SSMStateSize        int
+	SSMGroupCount       int
+	SSMTimeStepRank     int
+	SSMInnerSize        int
+	WqkvGate            tensor.Tensor // Merged [qkv | z] projection (Qwen 4 DeltaNet: [12288, 2048])
+	SSMBetaAlpha        tensor.Tensor // Merged [beta | alpha] projection (Qwen 4 DeltaNet: [64, 2048])
+	SSMConv1d           tensor.Tensor // [qkvDim, convKernel] F32
+	SSMA                tensor.Tensor // [numVHeads] F32 (-exp(A_log))
+	SSMDtBias           tensor.Tensor // [numVHeads] F32
+	SSMAlpha            tensor.Tensor // [numVHeads, hiddenSize]
+	SSMBeta             tensor.Tensor // [numVHeads, hiddenSize]
+	SSMNorm             tensor.Tensor // [headVDim] F32
+
+	// Gated Hyper-Connections config & weights (Qwen 4 / qwen4exp)
+	HyperConnectionCount   int
+	HyperConnectionLowRank int
+	HCAttnNorm             tensor.Tensor // [hc * hiddenSize] F32
+	HCAttnDownInject       tensor.Tensor // [lowRank + hc, hc * hiddenSize] merged
+	HCAttnDown             tensor.Tensor // [lowRank, hc * hiddenSize] optional unmerged
+	HCAttnInject           tensor.Tensor // [hc, hc * hiddenSize] optional unmerged
+	HCAttnUp               tensor.Tensor // [hc * hiddenSize, lowRank]
+	HCFFNNorm              tensor.Tensor // [hc * hiddenSize] F32
+	HCFFNDownInject        tensor.Tensor // [lowRank + hc, hc * hiddenSize] merged
+	HCFFNDown              tensor.Tensor // [lowRank, hc * hiddenSize] optional unmerged
+	HCFFNInject            tensor.Tensor // [hc, hc * hiddenSize] optional unmerged
+	HCFFNUp                tensor.Tensor // [hc * hiddenSize, lowRank]
+
+	// Sparse MoE + Shared Expert config & weights (Qwen 4 / qwen4exp)
+	ExpertCount                   int
+	ExpertUsedCount               int
+	ExpertFeedForwardLength       int
+	ExpertSharedFeedForwardLength int
+	FFNGateInp                    tensor.Tensor // Router [numExperts, hiddenSize] F32
+	FFNGateExps                   tensor.Tensor // 3D stacked [numExperts, expFF, hiddenSize] Q4_K
+	FFNUpExps                     tensor.Tensor // 3D stacked [numExperts, expFF, hiddenSize] Q4_K
+	FFNDownExps                   tensor.Tensor // 3D stacked [numExperts, hiddenSize, expFF] Q4_K
+	FFNGateInpShexp               tensor.Tensor // Shared expert gate [hiddenSize] F32
+	FFNGateShexp                  tensor.Tensor // Shared expert gate proj [shExpFF, hiddenSize]
+	FFNUpShexp                    tensor.Tensor // Shared expert up proj [shExpFF, hiddenSize]
+	FFNDownShexp                  tensor.Tensor // Shared expert down proj [hiddenSize, shExpFF]
+
+	// Per-Layer Embedding / Engram injection (Qwen 4 layer 1)
+	IsPLE         bool
+	PLEConvKernel int
+	PLENgramSize  int
+	PLEKey        tensor.Tensor // [hc * hiddenSize, hiddenSize]
+	PLEValue      tensor.Tensor // [hiddenSize, hiddenSize]
+	PLENormKey    tensor.Tensor // [hc * hiddenSize] F32
+	PLENormQuery  tensor.Tensor // [hc * hiddenSize] F32
+	PLENormConv   tensor.Tensor // [hc * hiddenSize] F32
+	PLEConv1d     tensor.Tensor // [hc * hiddenSize, convKernel] F32
+
+	// Qwen Sparse Attention (QSA) / Lightning Indexer (full-attention layers)
+	CompressRatio    int
+	IndexerHeadCount int
+	IndexerKeyLength int
+	IndexerTopK      int
+	IndexerQProj     tensor.Tensor // [indexerHeads * idxDim, hiddenSize] BF16
+	IndexerKProj     tensor.Tensor // [idxDim, hiddenSize] BF16
+	IndexerQNorm     tensor.Tensor // [idxDim] F32
+	IndexerKNorm     tensor.Tensor // [idxDim] F32
 
 	FFNNorm      tensor.Tensor
 	PostAttnNorm tensor.Tensor // Post-attention RMSNorm weight (Gemma 2)
@@ -369,11 +421,23 @@ func NewBlockRuntime(b backend.Backend, config ModelConfig) *BlockRuntime {
 		MLPType:             config.MLPType,
 		HasBias:             config.HasBias,
 		ParallelResidual:    config.ParallelResidual,
-		SSMConvKernel:       config.SSMConvKernel,
-		SSMStateSize:        config.SSMStateSize,
-		SSMGroupCount:       config.SSMGroupCount,
-		SSMTimeStepRank:     config.SSMTimeStepRank,
-		SSMInnerSize:        config.SSMInnerSize,
+		SSMConvKernel:                 config.SSMConvKernel,
+		SSMStateSize:                  config.SSMStateSize,
+		SSMGroupCount:                 config.SSMGroupCount,
+		SSMTimeStepRank:               config.SSMTimeStepRank,
+		SSMInnerSize:                  config.SSMInnerSize,
+		DeltaNetSigmoidGate:           config.DeltaNetSigmoidGate,
+		HyperConnectionCount:          config.HyperConnectionCount,
+		HyperConnectionLowRank:        config.HyperConnectionLowRank,
+		ExpertCount:                   config.ExpertCount,
+		ExpertUsedCount:               config.ExpertUsedCount,
+		ExpertFeedForwardLength:       config.ExpertFeedForwardLength,
+		ExpertSharedFeedForwardLength: config.ExpertSharedFeedForwardLength,
+		PLEConvKernel:                 config.PLEConvKernel,
+		PLENgramSize:                  config.PLENgramSize,
+		IndexerHeadCount:              config.IndexerHeadCount,
+		IndexerKeyLength:              config.IndexerKeyLength,
+		IndexerTopK:                   config.IndexerTopK,
 	}
 
 	// Cache quantized matmul interface check

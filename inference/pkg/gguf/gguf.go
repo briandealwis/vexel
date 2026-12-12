@@ -9,6 +9,8 @@ import (
 	"io"
 	"math"
 	"os"
+	"regexp"
+	"strconv"
 	"unsafe"
 )
 
@@ -55,10 +57,11 @@ const (
 	TensorTypeQ5_K TensorType = 13
 	TensorTypeQ6_K TensorType = 14
 	TensorTypeQ8_K TensorType = 15
-	TensorTypeIQ2  TensorType = 16
-	TensorTypeIQ3  TensorType = 17
-	TensorTypeIQ1  TensorType = 18
-	TensorTypeBF16 TensorType = 30
+	TensorTypeIQ2    TensorType = 16
+	TensorTypeIQ3    TensorType = 17
+	TensorTypeIQ1    TensorType = 18
+	TensorTypeIQ4_NL TensorType = 20
+	TensorTypeBF16   TensorType = 30
 )
 
 // String returns the name of the tensor type.
@@ -86,6 +89,8 @@ func (t TensorType) String() string {
 		return "Q5_K"
 	case TensorTypeQ6_K:
 		return "Q6_K"
+	case TensorTypeIQ4_NL:
+		return "IQ4_NL"
 	case TensorTypeBF16:
 		return "BF16"
 	default:
@@ -98,7 +103,7 @@ func (t TensorType) BlockSize() int {
 	switch t {
 	case TensorTypeF32, TensorTypeF16, TensorTypeBF16:
 		return 1
-	case TensorTypeQ4_0, TensorTypeQ4_1, TensorTypeQ5_0, TensorTypeQ5_1, TensorTypeQ8_0, TensorTypeQ8_1:
+	case TensorTypeQ4_0, TensorTypeQ4_1, TensorTypeQ5_0, TensorTypeQ5_1, TensorTypeQ8_0, TensorTypeQ8_1, TensorTypeIQ4_NL:
 		return 32
 	case TensorTypeQ4_K, TensorTypeQ5_K, TensorTypeQ6_K:
 		return 256
@@ -114,7 +119,7 @@ func (t TensorType) BytesPerBlock() int {
 		return 4
 	case TensorTypeF16, TensorTypeBF16:
 		return 2
-	case TensorTypeQ4_0:
+	case TensorTypeQ4_0, TensorTypeIQ4_NL:
 		return 2 + 16 // scale (f16) + 32 * 4 bits
 	case TensorTypeQ4_1:
 		return 2 + 2 + 16 // scale (f16) + min (f16) + 32 * 4 bits
@@ -166,12 +171,20 @@ func (v MetadataValue) AsString() string {
 // AsUint32 returns the value as uint32.
 func (v MetadataValue) AsUint32() uint32 {
 	switch v.Type {
+	case MetaTypeUint8:
+		return uint32(v.Uint8)
+	case MetaTypeUint16:
+		return uint32(v.Uint16)
 	case MetaTypeUint32:
 		return v.Uint32
 	case MetaTypeUint64:
 		return uint32(v.Uint64)
 	case MetaTypeInt32:
 		return uint32(v.Int32)
+	case MetaTypeInt16:
+		return uint32(v.Int16)
+	case MetaTypeInt8:
+		return uint32(v.Int8)
 	default:
 		return 0
 	}
@@ -184,9 +197,87 @@ func (v MetadataValue) AsUint64() uint64 {
 		return v.Uint64
 	case MetaTypeUint32:
 		return uint64(v.Uint32)
+	case MetaTypeUint16:
+		return uint64(v.Uint16)
+	case MetaTypeUint8:
+		return uint64(v.Uint8)
+	case MetaTypeInt64:
+		return uint64(v.Int64)
+	case MetaTypeInt32:
+		return uint64(v.Int32)
 	default:
 		return 0
 	}
+}
+
+// AsIntSlice extracts an integer slice from a MetadataValue array.
+func (v MetadataValue) AsIntSlice() []int {
+	if v.Type != MetaTypeArray {
+		return nil
+	}
+	if len(v.Int32Array) > 0 {
+		out := make([]int, len(v.Int32Array))
+		for i, x := range v.Int32Array {
+			out[i] = int(x)
+		}
+		return out
+	}
+	if len(v.Uint32Array) > 0 {
+		out := make([]int, len(v.Uint32Array))
+		for i, x := range v.Uint32Array {
+			out[i] = int(x)
+		}
+		return out
+	}
+	if len(v.Array) > 0 {
+		out := make([]int, len(v.Array))
+		for i, elem := range v.Array {
+			out[i] = int(elem.AsUint64())
+		}
+		return out
+	}
+	return nil
+}
+
+// AsUint64Slice extracts a uint64 slice from a MetadataValue array.
+func (v MetadataValue) AsUint64Slice() []uint64 {
+	if v.Type != MetaTypeArray {
+		return nil
+	}
+	if len(v.Uint32Array) > 0 {
+		out := make([]uint64, len(v.Uint32Array))
+		for i, x := range v.Uint32Array {
+			out[i] = uint64(x)
+		}
+		return out
+	}
+	if len(v.Int32Array) > 0 {
+		out := make([]uint64, len(v.Int32Array))
+		for i, x := range v.Int32Array {
+			out[i] = uint64(x)
+		}
+		return out
+	}
+	if len(v.Array) > 0 {
+		out := make([]uint64, len(v.Array))
+		for i, elem := range v.Array {
+			out[i] = elem.AsUint64()
+		}
+		return out
+	}
+	return nil
+}
+
+// AsBoolSlice extracts a bool slice from a MetadataValue array.
+func (v MetadataValue) AsBoolSlice() []bool {
+	if v.Type != MetaTypeArray || len(v.Array) == 0 {
+		return nil
+	}
+	out := make([]bool, len(v.Array))
+	for i, elem := range v.Array {
+		out[i] = elem.Bool
+	}
+	return out
 }
 
 // AsFloat32 returns the value as float32.
@@ -206,7 +297,15 @@ type TensorInfo struct {
 	Name       string
 	Dimensions []uint64
 	Type       TensorType
-	Offset     uint64 // Offset from start of tensor data section
+	Offset     uint64 // Offset from start of tensor data section in its shard
+	ShardIdx   int    // Shard index (0 for single-file GGUF or first shard)
+}
+
+// ShardInfo describes a single GGUF file shard (for split GGUF models).
+type ShardInfo struct {
+	Path       string
+	File       *os.File
+	DataOffset int64
 }
 
 // NumElements returns the total number of elements in the tensor.
@@ -221,12 +320,13 @@ func (t TensorInfo) NumElements() uint64 {
 	return n
 }
 
-// File represents a parsed GGUF file.
+// File represents a parsed GGUF file (single-file or multi-shard split GGUF).
 type File struct {
 	Version    uint32
 	Metadata   map[string]MetadataValue
 	Tensors    []TensorInfo
-	DataOffset int64 // Offset to tensor data section
+	DataOffset int64 // Offset to tensor data section of shard 0
+	Shards     []ShardInfo
 
 	// Cached model config values
 	Architecture          string
@@ -241,19 +341,108 @@ type File struct {
 	ContextLength         int
 	RoPETheta             float32
 	RoPEDimCount          int     // Dimensions for RoPE (0 = full headDim). For partial RoPE like Phi-2/Qwen3.5.
-	RMSNormEPS            float32 // LayerNorm/RMSNorm epsilon (0 = use architecture default)
+	RMSNormEPS            float32 // LayerNorm/RMSNorm epsilon (0 = use default)
 	SlidingWindow         int     // Sliding window size
-	FullAttentionInterval int     // Hybrid models (Qwen3.5): interval of full-attention layers (0 = all full attention)
+	FullAttentionInterval int     // Hybrid models (Qwen3.5/Qwen4): interval of full-attention layers (0 = all full attention)
 	SSMConvKernel         int     // Linear attention / SSM conv1d kernel size
 	SSMStateSize          int     // Linear attention / SSM state size (head_k_dim)
 	SSMGroupCount         int     // Linear attention / SSM key head group count (num_k_heads)
 	SSMTimeStepRank       int     // Linear attention / SSM value head count (num_v_heads)
 	SSMInnerSize          int     // Linear attention / SSM value inner dim (num_v_heads * head_v_dim)
-	file                  *os.File // Underlying file for mmap access
+
+	// Sparse MoE & Qwen 4 (qwen4exp) config values
+	ExpertCount                   int
+	ExpertUsedCount               int
+	ExpertFeedForwardLength       int
+	ExpertSharedFeedForwardLength int
+	HyperConnectionCount          int
+	HyperConnectionLowRank        int
+	RecurrentLayers               []bool
+	CompressRatios                []int
+	IndexerHeadCount              int
+	IndexerKeyLength              int
+	IndexerTopK                   int
+	PLELayers                     []int
+	PLEEmbedDim                   int
+	PLENgramSize                  int
+	PLEHeadsPerNgram              int
+	PLEConvKernel                 int
+	PLEEOSTokenID                 int
+	PLEImageTokenID               int
+	PLELayerMultipliers           []uint64
+	PLEHeadOffsets                []uint64
+	PLEHeadVocabSizes             []uint64
+
+	tensorIndex map[string]int
+	file        *os.File // Underlying file of shard 0 for backward compatibility
 }
 
-// Open opens and parses a GGUF file.
+var splitGGUFRe = regexp.MustCompile(`^(.*)-(\d{5})-of-(\d{5})\.gguf$`)
+
+// Open opens and parses a GGUF file. If the file is part of a split multi-shard
+// GGUF (split.count > 1), all sibling shards are discovered and merged transparently.
 func Open(path string) (*File, error) {
+	// If the caller passed a non-first shard (e.g. -00002-of-00003.gguf),
+	// redirect to shard 1 so full metadata & tokenizer are loaded.
+	if m := splitGGUFRe.FindStringSubmatch(path); m != nil {
+		shardNum, _ := strconv.Atoi(m[2])
+		shardTotal, _ := strconv.Atoi(m[3])
+		if shardNum > 1 && shardTotal > 1 {
+			firstPath := fmt.Sprintf("%s-%05d-of-%05d.gguf", m[1], 1, shardTotal)
+			if _, err := os.Stat(firstPath); err == nil {
+				path = firstPath
+			}
+		}
+	}
+
+	gf, err := openSingleShard(path)
+	if err != nil {
+		return nil, err
+	}
+
+	// Check for multi-shard split GGUF
+	splitCount := 1
+	if v, ok := gf.Metadata["split.count"]; ok {
+		if sc := int(v.AsUint32()); sc > 1 {
+			splitCount = sc
+		}
+	}
+
+	if splitCount > 1 {
+		m := splitGGUFRe.FindStringSubmatch(path)
+		if m != nil {
+			prefix := m[1]
+			splitNo := 0
+			if v, ok := gf.Metadata["split.no"]; ok {
+				splitNo = int(v.AsUint32())
+			}
+			// Only expand siblings when opening shard 0
+			if splitNo == 0 {
+				for s := 1; s < splitCount; s++ {
+					shardPath := fmt.Sprintf("%s-%05d-of-%05d.gguf", prefix, s+1, splitCount)
+					sf, err := openSingleShard(shardPath)
+					if err != nil {
+						gf.Close()
+						return nil, fmt.Errorf("failed to open split GGUF shard %d/%d (%s): %w", s+1, splitCount, shardPath, err)
+					}
+					shardIdx := len(gf.Shards)
+					gf.Shards = append(gf.Shards, sf.Shards[0])
+					for i := range sf.Tensors {
+						sf.Tensors[i].ShardIdx = shardIdx
+					}
+					gf.Tensors = append(gf.Tensors, sf.Tensors...)
+				}
+			}
+		}
+	}
+
+	gf.rebuildTensorIndex()
+	gf.extractModelConfig()
+
+	return gf, nil
+}
+
+func openSingleShard(path string) (*File, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open file: %w", err)
@@ -269,17 +458,39 @@ func Open(path string) (*File, error) {
 		return nil, err
 	}
 
-	gf.extractModelConfig()
-
+	gf.Shards = []ShardInfo{{
+		Path:       path,
+		File:       f,
+		DataOffset: gf.DataOffset,
+	}}
 	return gf, nil
 }
 
-// Close closes the underlying file.
-func (f *File) Close() error {
-	if f.file != nil {
-		return f.file.Close()
+func (f *File) rebuildTensorIndex() {
+	f.tensorIndex = make(map[string]int, len(f.Tensors))
+	for i, t := range f.Tensors {
+		f.tensorIndex[t.Name] = i
 	}
-	return nil
+}
+
+// Close closes all underlying shard files.
+func (f *File) Close() error {
+	var firstErr error
+	closed := make(map[*os.File]bool)
+	for _, s := range f.Shards {
+		if s.File != nil && !closed[s.File] {
+			closed[s.File] = true
+			if err := s.File.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if f.file != nil && !closed[f.file] {
+		if err := f.file.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // ggufReader provides fast, buffered, reflection-free little-endian reads
@@ -723,6 +934,71 @@ func (f *File) extractModelConfig() {
 		f.SSMInnerSize = int(v.AsUint32())
 	}
 
+	// Sparse MoE & Qwen 4 (qwen4exp) fields
+	if v, ok := f.Metadata[prefix+"expert_count"]; ok {
+		f.ExpertCount = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"expert_used_count"]; ok {
+		f.ExpertUsedCount = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"expert_feed_forward_length"]; ok {
+		f.ExpertFeedForwardLength = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"expert_shared_feed_forward_length"]; ok {
+		f.ExpertSharedFeedForwardLength = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"hyper_connection.count"]; ok {
+		f.HyperConnectionCount = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"hyper_connection.low_rank"]; ok {
+		f.HyperConnectionLowRank = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"attention.recurrent_layers"]; ok {
+		f.RecurrentLayers = v.AsBoolSlice()
+	}
+	if v, ok := f.Metadata[prefix+"attention.compress_ratios"]; ok {
+		f.CompressRatios = v.AsIntSlice()
+	}
+	if v, ok := f.Metadata[prefix+"attention.indexer.head_count"]; ok {
+		f.IndexerHeadCount = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"attention.indexer.key_length"]; ok {
+		f.IndexerKeyLength = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"attention.indexer.top_k"]; ok {
+		f.IndexerTopK = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"ple.layers"]; ok {
+		f.PLELayers = v.AsIntSlice()
+	}
+	if v, ok := f.Metadata[prefix+"embedding_length_per_layer_input"]; ok {
+		f.PLEEmbedDim = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"ple.ngram_size"]; ok {
+		f.PLENgramSize = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"ple.heads_per_ngram"]; ok {
+		f.PLEHeadsPerNgram = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"ple.conv_kernel"]; ok {
+		f.PLEConvKernel = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"ple.eos_token_id"]; ok {
+		f.PLEEOSTokenID = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"ple.image_token_id"]; ok {
+		f.PLEImageTokenID = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"ple.layer_multipliers"]; ok {
+		f.PLELayerMultipliers = v.AsUint64Slice()
+	}
+	if v, ok := f.Metadata[prefix+"ple.head_offsets"]; ok {
+		f.PLEHeadOffsets = v.AsUint64Slice()
+	}
+	if v, ok := f.Metadata[prefix+"ple.head_vocab_sizes"]; ok {
+		f.PLEHeadVocabSizes = v.AsUint64Slice()
+	}
+
 	// Vocab size from tokenizer
 	if v, ok := f.Metadata["tokenizer.ggml.tokens"]; ok && v.Type == MetaTypeArray {
 		if len(v.StringArray) > 0 {
@@ -735,6 +1011,12 @@ func (f *File) extractModelConfig() {
 
 // GetTensor returns the tensor info by name.
 func (f *File) GetTensor(name string) (TensorInfo, bool) {
+	if f.tensorIndex != nil {
+		if idx, ok := f.tensorIndex[name]; ok {
+			return f.Tensors[idx], true
+		}
+		return TensorInfo{}, false
+	}
 	for _, t := range f.Tensors {
 		if t.Name == name {
 			return t, true
@@ -743,7 +1025,7 @@ func (f *File) GetTensor(name string) (TensorInfo, bool) {
 	return TensorInfo{}, false
 }
 
-// Path returns the filesystem path of the opened GGUF file.
+// Path returns the filesystem path of the opened GGUF file (shard 0).
 func (f *File) Path() string {
 	if f.file != nil {
 		return f.file.Name()
@@ -751,9 +1033,34 @@ func (f *File) Path() string {
 	return ""
 }
 
-// OSFile returns the underlying *os.File (for mmap / zero-copy loading).
+// OSFile returns the underlying *os.File of shard 0 (for single-file mmap loading).
 func (f *File) OSFile() *os.File {
 	return f.file
+}
+
+// NumShards returns the number of GGUF file shards (1 for single-file GGUF).
+func (f *File) NumShards() int {
+	if len(f.Shards) > 0 {
+		return len(f.Shards)
+	}
+	if f.file != nil {
+		return 1
+	}
+	return 0
+}
+
+// Shard returns the ShardInfo for shard index idx.
+func (f *File) Shard(idx int) ShardInfo {
+	if idx >= 0 && idx < len(f.Shards) {
+		return f.Shards[idx]
+	}
+	return ShardInfo{Path: f.Path(), File: f.file, DataOffset: f.DataOffset}
+}
+
+// TensorFileOffset returns the *os.File and absolute byte offset of a tensor's raw data.
+func (f *File) TensorFileOffset(info TensorInfo) (*os.File, int64) {
+	s := f.Shard(info.ShardIdx)
+	return s.File, s.DataOffset + int64(info.Offset)
 }
 
 // ByteSize returns the number of raw bytes occupied by this tensor in the GGUF data section.
@@ -765,17 +1072,16 @@ func (t TensorInfo) ByteSize() uint64 {
 	return numBlocks * bytesPerBlock
 }
 
-// ReadTensorData reads the raw data for a tensor.
+// ReadTensorData reads the raw data for a tensor (handling multi-shard split GGUF).
 func (f *File) ReadTensorData(info TensorInfo) ([]byte, error) {
-	if f.file == nil {
+	fp, offset := f.TensorFileOffset(info)
+	if fp == nil {
 		return nil, fmt.Errorf("file not open")
 	}
 
 	dataSize := info.ByteSize()
-
-	offset := f.DataOffset + int64(info.Offset)
 	data := make([]byte, dataSize)
-	if _, err := f.file.ReadAt(data, offset); err != nil {
+	if _, err := fp.ReadAt(data, offset); err != nil {
 		return nil, err
 	}
 
@@ -793,7 +1099,7 @@ func (f *File) PrintSummary() {
 	fmt.Printf("Vocab Size: %d\n", f.VocabSize)
 	fmt.Printf("Context Length: %d\n", f.ContextLength)
 	fmt.Printf("RoPE Theta: %.1f\n", f.RoPETheta)
-	fmt.Printf("Tensors: %d\n", len(f.Tensors))
+	fmt.Printf("Tensors: %d (shards: %d)\n", len(f.Tensors), f.NumShards())
 	fmt.Printf("Data Offset: %d\n", f.DataOffset)
 }
 
@@ -820,31 +1126,75 @@ type ModelConfigValues struct {
 	SSMGroupCount         int     // Linear attention / SSM key head count
 	SSMTimeStepRank       int     // Linear attention / SSM value head count
 	SSMInnerSize          int     // Linear attention / SSM inner dim (num_v_heads * head_v_dim)
+
+	// Sparse MoE & Qwen 4 (qwen4exp) config values
+	ExpertCount                   int
+	ExpertUsedCount               int
+	ExpertFeedForwardLength       int
+	ExpertSharedFeedForwardLength int
+	HyperConnectionCount          int
+	HyperConnectionLowRank        int
+	RecurrentLayers               []bool
+	CompressRatios                []int
+	IndexerHeadCount              int
+	IndexerKeyLength              int
+	IndexerTopK                   int
+	PLELayers                     []int
+	PLEEmbedDim                   int
+	PLENgramSize                  int
+	PLEHeadsPerNgram              int
+	PLEConvKernel                 int
+	PLEEOSTokenID                 int
+	PLEImageTokenID               int
+	PLELayerMultipliers           []uint64
+	PLEHeadOffsets                []uint64
+	PLEHeadVocabSizes             []uint64
 }
 
 // GetModelConfig returns the extracted model configuration.
 func (f *File) GetModelConfig() ModelConfigValues {
 	return ModelConfigValues{
-		Architecture:          f.Architecture,
-		NumLayers:             f.NumLayers,
-		HiddenSize:            f.HiddenSize,
-		IntermediateSize:      f.IntermediateSize,
-		NumHeads:              f.NumHeads,
-		NumKVHeads:            f.NumKVHeads,
-		KeyLength:             f.KeyLength,
-		ValueLength:           f.ValueLength,
-		VocabSize:             f.VocabSize,
-		ContextLength:         f.ContextLength,
-		RoPETheta:             f.RoPETheta,
-		RoPEDimCount:          f.RoPEDimCount,
-		RMSNormEPS:            f.RMSNormEPS,
-		SlidingWindow:         f.SlidingWindow,
-		FullAttentionInterval: f.FullAttentionInterval,
-		SSMConvKernel:         f.SSMConvKernel,
-		SSMStateSize:          f.SSMStateSize,
-		SSMGroupCount:         f.SSMGroupCount,
-		SSMTimeStepRank:       f.SSMTimeStepRank,
-		SSMInnerSize:          f.SSMInnerSize,
+		Architecture:                  f.Architecture,
+		NumLayers:                     f.NumLayers,
+		HiddenSize:                    f.HiddenSize,
+		IntermediateSize:              f.IntermediateSize,
+		NumHeads:                      f.NumHeads,
+		NumKVHeads:                    f.NumKVHeads,
+		KeyLength:                     f.KeyLength,
+		ValueLength:                   f.ValueLength,
+		VocabSize:                     f.VocabSize,
+		ContextLength:                 f.ContextLength,
+		RoPETheta:                     f.RoPETheta,
+		RoPEDimCount:                  f.RoPEDimCount,
+		RMSNormEPS:                    f.RMSNormEPS,
+		SlidingWindow:                 f.SlidingWindow,
+		FullAttentionInterval:         f.FullAttentionInterval,
+		SSMConvKernel:                 f.SSMConvKernel,
+		SSMStateSize:                  f.SSMStateSize,
+		SSMGroupCount:                 f.SSMGroupCount,
+		SSMTimeStepRank:               f.SSMTimeStepRank,
+		SSMInnerSize:                  f.SSMInnerSize,
+		ExpertCount:                   f.ExpertCount,
+		ExpertUsedCount:               f.ExpertUsedCount,
+		ExpertFeedForwardLength:       f.ExpertFeedForwardLength,
+		ExpertSharedFeedForwardLength: f.ExpertSharedFeedForwardLength,
+		HyperConnectionCount:          f.HyperConnectionCount,
+		HyperConnectionLowRank:        f.HyperConnectionLowRank,
+		RecurrentLayers:               f.RecurrentLayers,
+		CompressRatios:                f.CompressRatios,
+		IndexerHeadCount:              f.IndexerHeadCount,
+		IndexerKeyLength:              f.IndexerKeyLength,
+		IndexerTopK:                   f.IndexerTopK,
+		PLELayers:                     f.PLELayers,
+		PLEEmbedDim:                   f.PLEEmbedDim,
+		PLENgramSize:                  f.PLENgramSize,
+		PLEHeadsPerNgram:              f.PLEHeadsPerNgram,
+		PLEConvKernel:                 f.PLEConvKernel,
+		PLEEOSTokenID:                 f.PLEEOSTokenID,
+		PLEImageTokenID:               f.PLEImageTokenID,
+		PLELayerMultipliers:           f.PLELayerMultipliers,
+		PLEHeadOffsets:                f.PLEHeadOffsets,
+		PLEHeadVocabSizes:             f.PLEHeadVocabSizes,
 	}
 }
 

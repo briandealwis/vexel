@@ -543,6 +543,58 @@ func DequantizeQ5_K(data []byte, numElements int) []float32 {
 	return result
 }
 
+// kvaluesIQ4NL is the 16-entry non-linear 4-bit quantization lookup table from llama.cpp (ggml-common.h).
+var kvaluesIQ4NL = [16]float32{
+	-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+}
+
+// DequantizeIQ4_NLInto dequantizes IQ4_NL blocks into preallocated dst (len(dst) == numElements).
+// Block layout: [d:f16][qs:16 bytes] = 18 bytes per 32 elements.
+// Low nibbles go to positions 0..15, high nibbles go to positions 16..31.
+func DequantizeIQ4_NLInto(data []byte, dst []float32) {
+	const blockSize = 32
+	const bytesPerBlock = 18
+
+	numElements := len(dst)
+	numBlocks := (numElements + blockSize - 1) / blockSize
+
+	for b := 0; b < numBlocks; b++ {
+		blockOffset := b * bytesPerBlock
+		if blockOffset+bytesPerBlock > len(data) {
+			break
+		}
+
+		d := float16ToFloat32(binary.LittleEndian.Uint16(data[blockOffset:]))
+		base := b * blockSize
+		qs := data[blockOffset+2 : blockOffset+18]
+
+		if base+32 <= numElements {
+			for j := 0; j < 16; j++ {
+				bv := qs[j]
+				dst[base+j] = d * kvaluesIQ4NL[bv&0x0F]
+				dst[base+j+16] = d * kvaluesIQ4NL[bv>>4]
+			}
+		} else {
+			for j := 0; j < 16; j++ {
+				bv := qs[j]
+				if base+j < numElements {
+					dst[base+j] = d * kvaluesIQ4NL[bv&0x0F]
+				}
+				if base+j+16 < numElements {
+					dst[base+j+16] = d * kvaluesIQ4NL[bv>>4]
+				}
+			}
+		}
+	}
+}
+
+// DequantizeIQ4_NL converts IQ4_NL quantized data to float32.
+func DequantizeIQ4_NL(data []byte, numElements int) []float32 {
+	result := make([]float32, numElements)
+	DequantizeIQ4_NLInto(data, result)
+	return result
+}
+
 // Dequantize converts quantized tensor data to float32 based on tensor type.
 func Dequantize(data []byte, tensorType TensorType, numElements int) []float32 {
 	switch tensorType {
@@ -577,6 +629,8 @@ func Dequantize(data []byte, tensorType TensorType, numElements int) []float32 {
 		return DequantizeQ4_K(data, numElements)
 	case TensorTypeQ5_K:
 		return DequantizeQ5_K(data, numElements)
+	case TensorTypeIQ4_NL:
+		return DequantizeIQ4_NL(data, numElements)
 	default:
 		// Unsupported type - return zeros
 		return make([]float32, numElements)

@@ -1109,13 +1109,11 @@ func (b *CPUBackend) GatedDeltaNet(qkv, alpha, beta, dtBias, ssmA, ssmState, out
 	outData := ptrToFloat32Slice(out, seqLen*valueDim)
 
 	scale := float32(1.0 / math.Sqrt(float64(headKDim)))
-	vPerK := numVHeads / numKHeads
-
 	qNormed := make([]float32, headKDim)
 	kNormed := make([]float32, headKDim)
 
 	for vh := 0; vh < numVHeads; vh++ {
-		kh := vh / vPerK
+		kh := vh % numKHeads
 		stateHeadBase := vh * headVDim * headKDim
 		aMul := ssmAData[vh]
 		bias := dtBiasData[vh]

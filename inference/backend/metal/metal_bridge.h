@@ -837,6 +837,95 @@ void metal_gated_delta_net_f16state_ckpt_f32(
     int seqLen, int numKHeads, int numVHeads,
     int headKDim, int headVDim, float eps);
 
+// =============================================================================
+// Qwen 4 (qwen4exp) Kernels: Hyper-Connections, Sparse MoE (Q4_K), PLE
+// =============================================================================
+
+void metal_grouped_rmsnorm_f32(
+    void* queue, void* pipeline,
+    void* x, uint64_t xOff,
+    void* weight, uint64_t weightOff,
+    void* out, uint64_t outOff,
+    int seqLen, int hcCount, int hiddenDim, float eps);
+
+void metal_hc_repeat_init_f32(
+    void* queue, void* pipeline,
+    void* emb, uint64_t embOff,
+    void* out, uint64_t outOff,
+    int seqLen, int hcCount, int hiddenDim);
+
+void metal_hc_scale_split_silu_f32(
+    void* queue, void* pipeline,
+    void* loInject, uint64_t loInjectOff,
+    void* loOut, uint64_t loOutOff,
+    void* injectOut, uint64_t injectOutOff,
+    int seqLen, int lowRank, int hcCount, int hasInject, float scale);
+
+void metal_hc_sigmoid_mean_f32(
+    void* queue, void* pipeline,
+    void* xn, uint64_t xnOff,
+    void* gate, uint64_t gateOff,
+    void* out, uint64_t outOff,
+    int seqLen, int hcCount, int hiddenDim);
+
+void metal_hc_combine_f32(
+    void* queue, void* pipeline,
+    void* residual, uint64_t residualOff,
+    void* blockOut, uint64_t blockOutOff,
+    void* inject, uint64_t injectOff,
+    void* out, uint64_t outOff,
+    int seqLen, int hcCount, int hiddenDim);
+
+void metal_moe_router_topk_f32(
+    void* queue, void* pipeline,
+    void* logits, uint64_t logitsOff,
+    void* expertIndices, uint64_t expertIndicesOff,
+    void* expertWeights, uint64_t expertWeightsOff,
+    int seqLen, int numExperts, int topK);
+
+void metal_moe_expert_gate_up_silu_q4k_f32(
+    void* queue, void* pipeline,
+    void* x, uint64_t xOff,
+    void* gateExps, uint64_t gateExpsOff,
+    void* upExps, uint64_t upExpsOff,
+    void* expertIndices, uint64_t expertIndicesOff,
+    void* out, uint64_t outOff,
+    int seqLen, int topK, int nIn, int nFF);
+
+void metal_moe_expert_down_weighted_accum_q4k_f32(
+    void* queue, void* pipeline,
+    void* hidden, uint64_t hiddenOff,
+    void* downExps, uint64_t downExpsOff,
+    void* expertIndices, uint64_t expertIndicesOff,
+    void* expertWeights, uint64_t expertWeightsOff,
+    void* out, uint64_t outOff,
+    int seqLen, int topK, int nFF, int nOut);
+
+void metal_sigmoid_dot_scale_add_f32(
+    void* queue, void* pipeline,
+    void* cur, uint64_t curOff,
+    void* gateVec, uint64_t gateVecOff,
+    void* shexpOut, uint64_t shexpOutOff,
+    void* moeOut, uint64_t moeOutOff,
+    void* out, uint64_t outOff,
+    int seqLen, int hiddenDim);
+
+void metal_ple_gate_broadcast_f32(
+    void* queue, void* pipeline,
+    void* keyNorm, uint64_t keyNormOff,
+    void* queryNorm, uint64_t queryNormOff,
+    void* value, uint64_t valueOff,
+    void* gatedOut, uint64_t gatedOutOff,
+    int seqLen, int hcCount, int hiddenDim);
+
+void metal_dilated_causal_conv1d_silu_f32(
+    void* queue, void* pipeline,
+    void* x, uint64_t xOff,
+    void* weight, uint64_t weightOff,
+    void* convState, uint64_t convStateOff,
+    void* out, uint64_t outOff,
+    int seqLen, int channels, int kernelSize, int dilation);
+
 #ifdef __cplusplus
 }
 #endif

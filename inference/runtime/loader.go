@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -103,10 +104,207 @@ func (m *ModelRuntime) LoadWeightsGGUF(path string) error {
 	return nil
 }
 
+// mmapSegment represents one page-aligned GPU-wrapped mmap slice of a GGUF shard.
+type mmapSegment struct {
+	shardIdx int
+	fileOff  int64 // page-aligned file offset
+	fileEnd  int64 // valid data end offset in file
+	basePtr  tensor.DevicePtr
+}
+
+// isLazyCPUTensor returns true for massive lookup tables (like Qwen 4's 11.5 GB
+// per_layer_token_embd.weight) that must remain CPU-mmap'd on demand and never
+// be wired into GPU memory.
+func isLazyCPUTensor(ggufName string) bool {
+	return ggufName == "per_layer_token_embd.weight"
+}
+
+// buildShardMmapSegments maps all non-lazy tensors across all shards of gf into
+// page-aligned GPU-wrapped zero-copy buffers, splitting around large gaps (e.g.
+// the 11.5 GB PLE table in shard 2) and capping each Metal buffer below maxChunk.
+func buildShardMmapSegments(gf *gguf.File, mmapAlloc backend.MmapAllocator) []mmapSegment {
+	pageSize := int64(os.Getpagesize())
+	const defaultMaxChunk = int64(4) << 30 // 4 GiB per Metal buffer
+	const maxGapBytes = int64(64) << 20    // Break segment across >64 MiB holes (skips 11.5 GB PLE table!)
+
+	maxChunk := defaultMaxChunk
+	if ml := int64(mmapAlloc.MaxBufferLength()); ml > 0 && ml < maxChunk {
+		maxChunk = (ml / pageSize) * pageSize
+	}
+
+	type span struct {
+		start int64
+		end   int64
+	}
+	perShard := make(map[int][]span)
+	for _, ti := range gf.Tensors {
+		if isLazyCPUTensor(ti.Name) {
+			continue
+		}
+		_, absOff := gf.TensorFileOffset(ti)
+		sz := int64(ti.ByteSize())
+		if sz <= 0 {
+			continue
+		}
+		perShard[ti.ShardIdx] = append(perShard[ti.ShardIdx], span{start: absOff, end: absOff + sz})
+	}
+
+	// First plan segments across all shards to compute total mapped bytes.
+	type plannedSeg struct {
+		shardIdx   int
+		file       *os.File
+		fileSize   int64
+		pageStart  int64
+		pageEnd    int64
+		actualEnd  int64
+	}
+	var planned []plannedSeg
+	var totalMapped int64
+
+	for shardIdx := 0; shardIdx < gf.NumShards(); shardIdx++ {
+		spans := perShard[shardIdx]
+		if len(spans) == 0 {
+			continue
+		}
+		sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
+
+		sh := gf.Shard(shardIdx)
+		if sh.File == nil {
+			continue
+		}
+		st, err := sh.File.Stat()
+		if err != nil || st.Size() <= 0 {
+			continue
+		}
+		fileSize := st.Size()
+
+		segStart := (spans[0].start / pageSize) * pageSize
+		segEnd := spans[0].end
+		flush := func() {
+			pEnd := ((segEnd + pageSize - 1) / pageSize) * pageSize
+			if pEnd > fileSize {
+				// Keep length page-aligned; mmap pads final partial page with zeros.
+				pEnd = ((fileSize + pageSize - 1) / pageSize) * pageSize
+			}
+			planned = append(planned, plannedSeg{
+				shardIdx:  shardIdx,
+				file:      sh.File,
+				fileSize:  fileSize,
+				pageStart: segStart,
+				pageEnd:   pEnd,
+				actualEnd: segEnd,
+			})
+			totalMapped += pEnd - segStart
+		}
+
+		for _, sp := range spans[1:] {
+			candEnd := sp.end
+			if candEnd < segEnd {
+				candEnd = segEnd
+			}
+			candPageEnd := ((candEnd + pageSize - 1) / pageSize) * pageSize
+			gap := sp.start - segEnd
+			if (gap > maxGapBytes) || (candPageEnd-segStart > maxChunk) {
+				flush()
+				segStart = (sp.start / pageSize) * pageSize
+				segEnd = sp.end
+			} else {
+				segEnd = candEnd
+			}
+		}
+		flush()
+	}
+
+	// Prefault eagerly for models <= 4 GiB (eliminates first-token GPU page faults
+	// in ~16-80ms); skip eager prefault for huge MoE models (>4 GiB) so startup
+	// stays instant and inactive experts aren't forced into RAM.
+	shouldPrefault := totalMapped <= (int64(4) << 30)
+
+	var segments []mmapSegment
+	for _, ps := range planned {
+		mapLen := int(ps.pageEnd - ps.pageStart)
+		if mapLen <= 0 {
+			continue
+		}
+		mapped, err := syscall.Mmap(int(ps.file.Fd()), ps.pageStart, mapLen, syscall.PROT_READ, syscall.MAP_SHARED)
+		if err != nil {
+			continue
+		}
+		if shouldPrefault {
+			validLen := int(ps.actualEnd - ps.pageStart)
+			if validLen > len(mapped) {
+				validLen = len(mapped)
+			}
+			prefaultMmapPages(mapped[:validLen], int(pageSize))
+		}
+		ptr, err := mmapAlloc.WrapMmap(mapped)
+		if err != nil {
+			_ = syscall.Munmap(mapped)
+			continue
+		}
+		segments = append(segments, mmapSegment{
+			shardIdx: ps.shardIdx,
+			fileOff:  ps.pageStart,
+			fileEnd:  ps.actualEnd,
+			basePtr:  ptr,
+		})
+	}
+	return segments
+}
+
+// lookupMmapSegment finds the mmapSegment containing [absOff, absOff+size) in shardIdx.
+func lookupMmapSegment(segments []mmapSegment, shardIdx int, absOff, size int64) (tensor.DevicePtr, bool) {
+	for _, seg := range segments {
+		if seg.shardIdx == shardIdx && absOff >= seg.fileOff && absOff+size <= seg.fileEnd {
+			return tensor.DevicePtrOffset(seg.basePtr, uintptr(absOff-seg.fileOff)), true
+		}
+	}
+	return tensor.DevicePtr{}, false
+}
+
+// loadPLETableMmap maps per_layer_token_embd.weight strictly on CPU (read-only,
+// no prefault, no GPU buffer) for on-demand O(1) n-gram row dequantization.
+func (m *ModelRuntime) loadPLETableMmap(gf *gguf.File) error {
+	info, ok := gf.GetTensor("per_layer_token_embd.weight")
+	if !ok {
+		return nil
+	}
+	fp, absOff := gf.TensorFileOffset(info)
+	if fp == nil {
+		return fmt.Errorf("per_layer_token_embd.weight: nil shard file")
+	}
+	byteSize := int64(info.ByteSize())
+	pageSize := int64(os.Getpagesize())
+	pageStart := (absOff / pageSize) * pageSize
+	delta := absOff - pageStart
+	mapLen := ((delta + byteSize + pageSize - 1) / pageSize) * pageSize
+
+	mapped, err := syscall.Mmap(int(fp.Fd()), pageStart, int(mapLen), syscall.PROT_READ, syscall.MAP_SHARED)
+	if err != nil {
+		return fmt.Errorf("mmap per_layer_token_embd.weight: %w", err)
+	}
+	dim := int(info.Dimensions[0])
+	numRows := int(info.Dimensions[1])
+	blocksPerRow := (dim + info.Type.BlockSize() - 1) / info.Type.BlockSize()
+	rowBytes := blocksPerRow * info.Type.BytesPerBlock()
+
+	m.pleTableMmap = mapped
+	m.pleTableRaw = mapped[delta : delta+byteSize]
+	m.pleTableType = info.Type
+	m.pleRowBytes = rowBytes
+	m.pleNumRows = numRows
+	if debugDecode {
+		fmt.Printf("Mapped per_layer_token_embd.weight on CPU (lazy mmap): [%d, %d] %s (%.2f GB, %d B/row)\n",
+			numRows, dim, info.Type, float64(byteSize)/(1024*1024*1024), rowBytes)
+	}
+	return nil
+}
+
 // LoadWeightsFromGGUF loads model weights from an already-opened GGUF file,
 // avoiding redundant header parsing. When the backend supports MmapAllocator
-// (e.g., Apple Silicon Metal unified memory), the file is mmap'd once and
-// wrapped as a zero-copy GPU buffer so native tensors require zero reads or copies.
+// (e.g., Apple Silicon Metal unified memory), active weight ranges across all
+// shards are mmap'd and wrapped as zero-copy GPU buffers while lazy CPU tables
+// (such as Qwen 4's 11.5 GB per_layer_token_embd) remain CPU-only on-demand mmap.
 func (m *ModelRuntime) LoadWeightsFromGGUF(gf *gguf.File) error {
 	loader := gguf.NewTensorLoaderFromFile(gf)
 	// Keep loader open for potential future use
@@ -123,35 +321,19 @@ func (m *ModelRuntime) LoadWeightsFromGGUF(gf *gguf.File) error {
 		loader.PrintTensorStats()
 	}
 
+	// Map per_layer_token_embd.weight strictly on CPU if present (never in GPU RAM)
+	if m.config.HasPLE() {
+		if err := m.loadPLETableMmap(gf); err != nil {
+			return err
+		}
+	}
+
 	_, hasQuantEmbed := m.backend.(backend.QuantizedEmbedding)
 
-	// Attempt zero-copy mmap into a single Metal buffer if supported by backend.
-	var mmapBase tensor.DevicePtr
-	var mmapFileSize uint64
+	// Attempt zero-copy mmap into page-aligned Metal buffers if supported by backend.
+	var mmapSegments []mmapSegment
 	if mmapAlloc, ok := m.backend.(backend.MmapAllocator); ok && os.Getenv("VEXEL_NO_MMAP") != "1" {
-		if f := gf.OSFile(); f != nil {
-			if st, err := f.Stat(); err == nil && st.Size() > 0 {
-				fileSize := int(st.Size())
-				pageSize := os.Getpagesize()
-				alignedLen := ((fileSize + pageSize - 1) / pageSize) * pageSize
-				if maxLen := mmapAlloc.MaxBufferLength(); maxLen == 0 || alignedLen <= maxLen {
-					mapped, err := syscall.Mmap(int(f.Fd()), 0, alignedLen, syscall.PROT_READ, syscall.MAP_SHARED)
-					if err == nil {
-						// Prefault pages in parallel on CPU (~16ms for 500MB) before wrapping
-						// in Metal newBufferWithBytesNoCopy so the first GPU command buffer
-						// does not stall on ~30K synchronous GPU page faults (~200ms).
-						prefaultMmapPages(mapped[:fileSize], pageSize)
-						ptr, err := mmapAlloc.WrapMmap(mapped)
-						if err == nil {
-							mmapBase = ptr
-							mmapFileSize = uint64(fileSize)
-						} else {
-							_ = syscall.Munmap(mapped)
-						}
-					}
-				}
-			}
-		}
+		mmapSegments = buildShardMmapSegments(gf, mmapAlloc)
 	}
 
 	// Helper to reverse GGUF ne[] dimensions to row-major shape.
@@ -221,23 +403,24 @@ func (m *ModelRuntime) LoadWeightsFromGGUF(gf *gguf.File) error {
 		qProfile, isNativeQuant := ggufQuantProfile(info.Type)
 		keepQuant := isNativeQuant && (m.isWeightMatrix(hfName) || hfName == "lm_head.weight" || (hfName == "model.embed_tokens.weight" && hasQuantEmbed))
 
-		// Fast path: zero-copy slice directly into the mmap'd GPU buffer!
-		canMmap := !mmapBase.IsNil() && (keepQuant || info.Type == gguf.TensorTypeF32)
+		// Fast path: zero-copy slice directly into the shard's mmap'd GPU buffer!
+		canMmap := len(mmapSegments) > 0 && (keepQuant || info.Type == gguf.TensorTypeF32)
 		if canMmap {
-			absOff := uint64(gf.DataOffset) + info.Offset
-			if absOff%16 == 0 && absOff+info.ByteSize() <= mmapFileSize {
-				dims := rowMajorDims(info)
-				devPtr := tensor.DevicePtrOffset(mmapBase, uintptr(absOff))
-				if keepQuant {
-					t = tensor.NewQuantTensor(tensor.NewShape(dims...), m.config.DType, devPtr, qProfile)
-					q4Count++
-				} else {
-					t = tensor.NewTensor(tensor.NewShape(dims...), m.config.DType, devPtr)
+			_, absOff := gf.TensorFileOffset(info)
+			if absOff%16 == 0 {
+				if devPtr, ok := lookupMmapSegment(mmapSegments, info.ShardIdx, absOff, int64(info.ByteSize())); ok {
+					dims := rowMajorDims(info)
+					if keepQuant {
+						t = tensor.NewQuantTensor(tensor.NewShape(dims...), m.config.DType, devPtr, qProfile)
+						q4Count++
+					} else {
+						t = tensor.NewTensor(tensor.NewShape(dims...), m.config.DType, devPtr)
+					}
+					m.mapTensor(hfName, t)
+					loadedCount++
+					mmapCount++
+					continue
 				}
-				m.mapTensor(hfName, t)
-				loadedCount++
-				mmapCount++
-				continue
 			}
 		}
 
@@ -346,21 +529,32 @@ func (m *ModelRuntime) LoadWeightsF32(path string) error {
 }
 
 // isWeightMatrix returns true for tensors that can use quantized matmul.
-// These are the projection matrices (Q/K/V/O, FFN, linear_attn projections), not embeddings, norms, or 1D params.
+// These are the projection matrices (Q/K/V/O, FFN, linear_attn, HC, MoE, PLE, indexer projections),
+// not embeddings, norms, or 1D params.
 func (m *ModelRuntime) isWeightMatrix(name string) bool {
-	// Embeddings and norms should be F32
+	// Embeddings and norms should not use quantized weight matrix path here
 	if name == "model.embed_tokens.weight" || name == "lm_head.weight" {
 		return false
 	}
 	if strings.HasSuffix(name, "_layernorm.weight") || strings.HasSuffix(name, ".norm.weight") ||
-		strings.HasSuffix(name, "_norm.weight") {
+		strings.HasSuffix(name, "_norm.weight") || strings.Contains(name, ".ple_norm_") {
 		return false
 	}
-	if strings.HasSuffix(name, "conv1d.weight") || strings.HasSuffix(name, ".A") || strings.HasSuffix(name, "dt_bias") {
+	if strings.HasSuffix(name, "conv1d.weight") || strings.HasSuffix(name, ".A") || strings.HasSuffix(name, "ssm_a") ||
+		strings.HasSuffix(name, "dt_bias") || strings.HasSuffix(name, "ssm_dt.bias") ||
+		strings.HasSuffix(name, "ffn_gate_inp_shexp.weight") {
 		return false
 	}
-	// Layer weight matrices
+	// Global HC head projections
+	if name == "output_hc_down.weight" || name == "output_hc_up.weight" {
+		return true
+	}
+	// Standard HF-named layer weight matrices
 	if strings.Contains(name, "self_attn.") || strings.Contains(name, "mlp.") || strings.Contains(name, "linear_attn.") {
+		return true
+	}
+	// Direct GGUF-named layer weight matrices (Qwen 4 / qwen4exp)
+	if strings.HasPrefix(name, "blk.") && strings.HasSuffix(name, ".weight") {
 		return true
 	}
 	return false
@@ -369,6 +563,11 @@ func (m *ModelRuntime) isWeightMatrix(name string) bool {
 // requiredTensorNames returns the list of tensor names needed for the model.
 // The optional loader is used to check for architecture-specific tensor variants (e.g., hybrid Attention/SSM).
 func (m *ModelRuntime) requiredTensorNames(loader *gguf.TensorLoader) []string {
+	// Qwen 4 (qwen4exp) uses Hyper-Connections, Sparse MoE, merged DeltaNet tensors, QSA indexer, and PLE
+	if m.config.Architecture == "qwen4exp" || m.config.HasHyperConnections() {
+		return m.requiredTensorNamesQwen4(loader)
+	}
+
 	names := []string{
 		"model.embed_tokens.weight",
 		"model.norm.weight",
@@ -480,6 +679,118 @@ func (m *ModelRuntime) requiredTensorNames(loader *gguf.TensorLoader) []string {
 				// Safetensors fallback - assume standard LLaMA layout
 				names = append(names, prefix+"post_attention_layernorm.weight")
 			}
+		}
+	}
+
+	return names
+}
+
+// requiredTensorNamesQwen4 returns the required GGUF tensor names for Qwen 4 (qwen4exp).
+// Note: per_layer_token_embd.weight is handled separately via CPU-only lazy mmap.
+func (m *ModelRuntime) requiredTensorNamesQwen4(loader *gguf.TensorLoader) []string {
+	has := func(name string) bool {
+		if loader == nil {
+			return false
+		}
+		_, ok := loader.GetTensorInfo(name)
+		return ok
+	}
+
+	names := []string{
+		"model.embed_tokens.weight",
+		"lm_head.weight",
+		"output_hc_norm.weight",
+		"output_hc_down.weight",
+		"output_hc_up.weight",
+	}
+
+	for i := 0; i < m.config.NumHiddenLayers; i++ {
+		gp := fmt.Sprintf("blk.%d.", i)
+
+		// Hyper-Connection attention & FFN mixers
+		names = append(names, gp+"hc_attn_norm.weight", gp+"hc_attn_up.weight")
+		if has(gp + "hc_attn_down_inject.weight") {
+			names = append(names, gp+"hc_attn_down_inject.weight")
+		} else {
+			names = append(names, gp+"hc_attn_down.weight", gp+"hc_attn_inject.weight")
+		}
+
+		names = append(names, gp+"hc_ffn_norm.weight", gp+"hc_ffn_up.weight")
+		if has(gp + "hc_ffn_down_inject.weight") {
+			names = append(names, gp+"hc_ffn_down_inject.weight")
+		} else {
+			names = append(names, gp+"hc_ffn_down.weight", gp+"hc_ffn_inject.weight")
+		}
+
+		// Token mixer: Gated DeltaNet vs Full Attention (QSA)
+		isLinear := m.config.IsLinearAttnLayer(i) || has(gp+"ssm_a")
+		if isLinear {
+			if has(gp + "attn_qkv_gate.weight") {
+				names = append(names, gp+"attn_qkv_gate.weight")
+			} else {
+				names = append(names, gp+"attn_qkv.weight", gp+"attn_gate.weight")
+			}
+			if has(gp + "ssm_beta_alpha.weight") {
+				names = append(names, gp+"ssm_beta_alpha.weight")
+			} else {
+				names = append(names, gp+"ssm_beta.weight", gp+"ssm_alpha.weight")
+			}
+			names = append(names,
+				gp+"ssm_conv1d.weight",
+				gp+"ssm_a",
+				gp+"ssm_dt.bias",
+				gp+"ssm_norm.weight",
+				gp+"ssm_out.weight",
+			)
+		} else {
+			names = append(names,
+				gp+"attn_q.weight",
+				gp+"attn_k.weight",
+				gp+"attn_v.weight",
+				gp+"attn_output.weight",
+				gp+"attn_q_norm.weight",
+				gp+"attn_k_norm.weight",
+			)
+			if has(gp + "indexer.q_proj.weight") {
+				names = append(names,
+					gp+"indexer.q_proj.weight",
+					gp+"indexer.k_proj.weight",
+					gp+"indexer.q_norm.weight",
+					gp+"indexer.k_norm.weight",
+				)
+			}
+		}
+
+		// PLE (Per-Layer N-gram Embedding) injection on designated layer(s)
+		if m.config.IsPLELayer(i) || has(gp+"ple_key.weight") {
+			names = append(names,
+				gp+"ple_key.weight",
+				gp+"ple_value.weight",
+				gp+"ple_norm_key.weight",
+				gp+"ple_norm_query.weight",
+				gp+"ple_norm_conv.weight",
+				gp+"ple_conv1d.weight",
+			)
+		}
+
+		// FFN: Sparse MoE + shared expert (or dense fallback)
+		if m.config.HasMoE() || has(gp+"ffn_gate_inp.weight") {
+			names = append(names,
+				gp+"ffn_gate_inp.weight",
+				gp+"ffn_gate_exps.weight",
+				gp+"ffn_up_exps.weight",
+				gp+"ffn_down_exps.weight",
+			)
+			if has(gp + "ffn_gate_shexp.weight") {
+				names = append(names,
+					gp+"ffn_gate_inp_shexp.weight",
+					gp+"ffn_gate_shexp.weight",
+					gp+"ffn_up_shexp.weight",
+					gp+"ffn_down_shexp.weight",
+				)
+			}
+		} else {
+			names = append(names, gp+"ffn_gate.weight", gp+"ffn_up.weight", gp+"ffn_down.weight")
 		}
 	}
 
@@ -715,6 +1026,15 @@ func (m *ModelRuntime) CopyWeightsToDevice() error {
 	} else if err := copyToDevice(&m.OutputHead); err != nil {
 		return fmt.Errorf("output_head: %w", err)
 	}
+	if err := copyToDevice(&m.OutputHCNorm); err != nil {
+		return fmt.Errorf("output_hc_norm: %w", err)
+	}
+	if err := copyToDevice(&m.OutputHCDown); err != nil {
+		return fmt.Errorf("output_hc_down: %w", err)
+	}
+	if err := copyToDevice(&m.OutputHCUp); err != nil {
+		return fmt.Errorf("output_hc_up: %w", err)
+	}
 
 	// Copy layer weights
 	for i, layer := range m.layers {
@@ -838,6 +1158,47 @@ func (m *ModelRuntime) CopyWeightsToDevice() error {
 		}
 		if err := copyToDevice(&layer.PostFFNNorm); err != nil {
 			return fmt.Errorf("layer %d post_ffn_norm: %w", i, err)
+		}
+
+		// Qwen 4 (qwen4exp) weights: merged DeltaNet, Hyper-Connections, MoE, PLE, QSA indexer
+		for _, pair := range []struct {
+			name string
+			t    *tensor.Tensor
+		}{
+			{"wqkv_gate", &layer.WqkvGate},
+			{"ssm_beta_alpha", &layer.SSMBetaAlpha},
+			{"hc_attn_norm", &layer.HCAttnNorm},
+			{"hc_attn_down_inject", &layer.HCAttnDownInject},
+			{"hc_attn_down", &layer.HCAttnDown},
+			{"hc_attn_inject", &layer.HCAttnInject},
+			{"hc_attn_up", &layer.HCAttnUp},
+			{"hc_ffn_norm", &layer.HCFFNNorm},
+			{"hc_ffn_down_inject", &layer.HCFFNDownInject},
+			{"hc_ffn_down", &layer.HCFFNDown},
+			{"hc_ffn_inject", &layer.HCFFNInject},
+			{"hc_ffn_up", &layer.HCFFNUp},
+			{"ffn_gate_inp", &layer.FFNGateInp},
+			{"ffn_gate_exps", &layer.FFNGateExps},
+			{"ffn_up_exps", &layer.FFNUpExps},
+			{"ffn_down_exps", &layer.FFNDownExps},
+			{"ffn_gate_inp_shexp", &layer.FFNGateInpShexp},
+			{"ffn_gate_shexp", &layer.FFNGateShexp},
+			{"ffn_up_shexp", &layer.FFNUpShexp},
+			{"ffn_down_shexp", &layer.FFNDownShexp},
+			{"ple_key", &layer.PLEKey},
+			{"ple_value", &layer.PLEValue},
+			{"ple_norm_key", &layer.PLENormKey},
+			{"ple_norm_query", &layer.PLENormQuery},
+			{"ple_norm_conv", &layer.PLENormConv},
+			{"ple_conv1d", &layer.PLEConv1d},
+			{"indexer_q_proj", &layer.IndexerQProj},
+			{"indexer_k_proj", &layer.IndexerKProj},
+			{"indexer_q_norm", &layer.IndexerQNorm},
+			{"indexer_k_norm", &layer.IndexerKNorm},
+		} {
+			if err := copyToDevice(pair.t); err != nil {
+				return fmt.Errorf("layer %d %s: %w", i, pair.name, err)
+			}
 		}
 	}
 
@@ -1048,6 +1409,18 @@ func (m *ModelRuntime) mapTensor(name string, t tensor.Tensor) {
 		m.OutputHead = t
 		return
 	}
+	if name == "output_hc_norm.weight" {
+		m.OutputHCNorm = t
+		return
+	}
+	if name == "output_hc_down.weight" {
+		m.OutputHCDown = t
+		return
+	}
+	if name == "output_hc_up.weight" {
+		m.OutputHCUp = t
+		return
+	}
 
 	// Layers: model.layers.{i}.X or blk.{i}.X
 	var idx int
@@ -1079,11 +1452,11 @@ func (m *ModelRuntime) mapTensor(name string, t tensor.Tensor) {
 
 	switch suffix {
 	// LLaMA-style separate Q/K/V projections
-	case "self_attn.q_proj.weight":
+	case "self_attn.q_proj.weight", "attn_q.weight":
 		layer.Wq = t
-	case "self_attn.k_proj.weight":
+	case "self_attn.k_proj.weight", "attn_k.weight":
 		layer.Wk = t
-	case "self_attn.v_proj.weight":
+	case "self_attn.v_proj.weight", "attn_v.weight":
 		layer.Wv = t
 
 	// Phi-style combined QKV projection (needs splitting)
@@ -1159,6 +1532,76 @@ func (m *ModelRuntime) mapTensor(name string, t tensor.Tensor) {
 		layer.PostAttnNorm = t
 	case "ffn_post_norm.weight":
 		layer.PostFFNNorm = t
+
+	// Qwen 4 (qwen4exp) merged DeltaNet weights
+	case "attn_qkv_gate.weight":
+		layer.WqkvGate = t
+	case "ssm_beta_alpha.weight":
+		layer.SSMBetaAlpha = t
+
+	// Qwen 4 (qwen4exp) Hyper-Connection weights
+	case "hc_attn_norm.weight":
+		layer.HCAttnNorm = t
+	case "hc_attn_down_inject.weight":
+		layer.HCAttnDownInject = t
+	case "hc_attn_down.weight":
+		layer.HCAttnDown = t
+	case "hc_attn_inject.weight":
+		layer.HCAttnInject = t
+	case "hc_attn_up.weight":
+		layer.HCAttnUp = t
+	case "hc_ffn_norm.weight":
+		layer.HCFFNNorm = t
+	case "hc_ffn_down_inject.weight":
+		layer.HCFFNDownInject = t
+	case "hc_ffn_down.weight":
+		layer.HCFFNDown = t
+	case "hc_ffn_inject.weight":
+		layer.HCFFNInject = t
+	case "hc_ffn_up.weight":
+		layer.HCFFNUp = t
+
+	// Qwen 4 (qwen4exp) Sparse MoE + shared expert weights
+	case "ffn_gate_inp.weight":
+		layer.FFNGateInp = t
+	case "ffn_gate_exps.weight":
+		layer.FFNGateExps = t
+	case "ffn_up_exps.weight":
+		layer.FFNUpExps = t
+	case "ffn_down_exps.weight":
+		layer.FFNDownExps = t
+	case "ffn_gate_inp_shexp.weight":
+		layer.FFNGateInpShexp = t
+	case "ffn_gate_shexp.weight":
+		layer.FFNGateShexp = t
+	case "ffn_up_shexp.weight":
+		layer.FFNUpShexp = t
+	case "ffn_down_shexp.weight":
+		layer.FFNDownShexp = t
+
+	// Qwen 4 (qwen4exp) PLE (Per-Layer N-gram Embedding) weights
+	case "ple_key.weight":
+		layer.PLEKey = t
+	case "ple_value.weight":
+		layer.PLEValue = t
+	case "ple_norm_key.weight":
+		layer.PLENormKey = t
+	case "ple_norm_query.weight":
+		layer.PLENormQuery = t
+	case "ple_norm_conv.weight":
+		layer.PLENormConv = t
+	case "ple_conv1d.weight":
+		layer.PLEConv1d = t
+
+	// Qwen 4 (qwen4exp) QSA Lightning Indexer weights
+	case "indexer.q_proj.weight":
+		layer.IndexerQProj = t
+	case "indexer.k_proj.weight":
+		layer.IndexerKProj = t
+	case "indexer.q_norm.weight":
+		layer.IndexerQNorm = t
+	case "indexer.k_norm.weight":
+		layer.IndexerKNorm = t
 	}
 }
 

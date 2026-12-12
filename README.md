@@ -11,8 +11,8 @@ Vexel is a high-performance inference engine for Large Language Models (LLMs) on
 - **Continuous Batching**: Event-driven scheduler for high-throughput concurrent inference.
 - **HTTP (SSE) & gRPC Serving**: Real-time token streaming over Server-Sent Events and gRPC.
 - **Go Client Library & Direct Runtime API**: High-level Go client (`vexel/client`) or direct in-process runtime embedding.
-- **GGUF Quantizations**: Supports `Q4_0`, `Q4_1`, `Q4_K_M`, `Q5_K`, `Q6_K`, `Q8_0`, `BF16`, and `F16`/`F32` weights.
-- **Multi-Architecture**: Supports LLaMA 2/3, Mistral, Gemma / Gemma 2, Phi-2/3, Qwen / Qwen 2, and Qwen 3.5 (hybrid Gated DeltaNet + full attention).
+- **GGUF Quantizations & Split Shards**: Supports multi-shard split GGUF files (`*-00001-of-0000N.gguf`) and `Q4_0`, `Q4_1`, `Q4_K_M`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_NL`, `BF16`, and `F16`/`F32` weights.
+- **Multi-Architecture**: Supports LLaMA 2/3, Mistral, Gemma / Gemma 2, Phi-2/3, Qwen / Qwen 2, Qwen 3.5 (hybrid Gated DeltaNet + full attention), and Qwen 4 MoE (`qwen4exp`: 35B-A3B with Gated Hyper-Connections, PLE n-gram tables, DeltaNet + GQA, and 256-expert Sparse MoE).
 
 ## Getting Started
 
@@ -258,6 +258,7 @@ Measured warm with greedy decoding (`--temperature 0`) using native Metal 4:
 | Qwen3.5-0.8B Q4_0 (structured edit, 120 tok) | Metal 4 + `--speculative` | 87.5 ms (800 tok/s) | 232–460 ms (**258–512 tok/s**) | 372–613 ms |
 | LLaMA 2 7B Q4_0 (64 tok, warm) | Metal 4 | 47.9–379 ms (104–338 tok/s)* | 1941.6 ms (32.4 tok/s, 77% BW) | 2242.5 ms (`load: 97.9 ms`) |
 | LLaMA 2 7B Q4_0 (prose, 64 tok) | Metal 4 + `--draft-model` TinyLlama-1.1B | 315.1 ms (41.3 tok/s) | 1433.2 ms (**44.0 tok/s**) | 2266.5 ms |
+| Qwen 4 35B-A3B Q4_K (3-shard 30.6 GB, 64 tok, warm) | Metal 4 | 1250.7 ms (19.2 tok/s @ 24 tok) | 3178.6 ms (**19.8–20.6 tok/s**) | 4591 ms (`load: 42–55 ms`) |
 
 *\*Warm `TestThroughputPrefill` on LLaMA 2 7B Q4_0: 104.3 tok/s @ 5 tok, 311.0 tok/s @ 32 tok, 337.7 tok/s @ 128 tok.*
 

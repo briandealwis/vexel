@@ -69,6 +69,10 @@ type Backend struct {
 	extraPipeOnce  sync.Once
 	extraPipeSpecs []pipeEntry
 
+	// Lazy compilation for Qwen 4 (qwen4exp) pipelines (HC, MoE Q4_K, PLE)
+	qwen4PipeOnce sync.Once
+	qwen4         qwen4Pipelines
+
 	// Buffer pool for temporary allocations
 	pool *bufferPool
 
@@ -558,6 +562,7 @@ func (b *Backend) Close() {
 		C.metal_release(b.argmaxResultBuf)
 		b.argmaxResultBuf = nil
 	}
+	b.releaseQwen4Pipelines()
 	if b.library != nil {
 		C.metal_release(b.library)
 		b.library = nil

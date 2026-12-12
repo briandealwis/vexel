@@ -41,14 +41,15 @@ func (l *TensorLoader) Architecture() string {
 
 // SupportedArchitectures lists architectures that Vexel fully supports.
 var SupportedArchitectures = map[string]bool{
-	"llama":   true, // LLaMA 2/3, TinyLlama, Mistral, Codestral
-	"mistral": true, // Some Mistral models use this
-	"qwen":    true, // Qwen 1.5
-	"qwen2":   true, // Qwen 2 is LLaMA-compatible
-	"qwen35":  true, // Qwen 3.5 (hybrid Attention/SSM)
-	"phi":     true, // Phi-2/3 (LayerNorm, GELU MLP, combined QKV)
-	"phi2":    true, // Some Phi-2 models use this identifier
-	"phi3":    true, // Phi-3 identifier
+	"llama":    true, // LLaMA 2/3, TinyLlama, Mistral, Codestral
+	"mistral":  true, // Some Mistral models use this
+	"qwen":     true, // Qwen 1.5
+	"qwen2":    true, // Qwen 2 is LLaMA-compatible
+	"qwen35":   true, // Qwen 3.5 (hybrid Attention/SSM)
+	"qwen4exp": true, // Qwen 4 (hybrid DeltaNet/QSA, MoE, Hyper-Connections, PLE)
+	"phi":      true, // Phi-2/3 (LayerNorm, GELU MLP, combined QKV)
+	"phi2":     true, // Some Phi-2 models use this identifier
+	"phi3":     true, // Phi-3 identifier
 }
 
 // ValidateArchitecture checks if the architecture is supported and returns a warning if not.

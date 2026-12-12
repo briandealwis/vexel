@@ -454,6 +454,9 @@ func (m *ModelRuntime) decodeWithGPUKV(tokens []int, pos int, greedy bool) (tens
 	if len(tokens) == 0 {
 		return tensor.Tensor{}, 0, nil
 	}
+	if m.config.HasHyperConnections() {
+		return m.decodeQwen4WithGPUKV(tokens, pos, greedy)
+	}
 
 	if m.gpuCache == nil {
 		return tensor.Tensor{}, 0, fmt.Errorf("GPU KV cache not initialized")
