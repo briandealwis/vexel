@@ -264,3 +264,126 @@ func TestQwen4PrefillVsSequentialAndGenerate(t *testing.T) {
 		t.Errorf("Prefill vs Sequential top-1 mismatch: %d vs %d", prefillTop1, seqTop1)
 	}
 }
+
+func TestQwen4SpeculativeVerifyRollbackParity(t *testing.T) {
+	if _, err := os.Stat(qwen4ModelPath); err != nil {
+		t.Skipf("Qwen 4 model not found at %s", qwen4ModelPath)
+	}
+
+	gf, err := gguf.Open(qwen4ModelPath)
+	if err != nil {
+		t.Fatalf("gguf.Open failed: %v", err)
+	}
+	defer gf.Close()
+
+	tok, err := tokenizer.FromGGUF(gf)
+	if err != nil {
+		t.Fatalf("tokenizer.FromGGUF failed: %v", err)
+	}
+
+	b, err := metal.NewBackend(0)
+	if err != nil {
+		t.Fatalf("metal.NewBackend failed: %v", err)
+	}
+	defer b.Close()
+
+	cfg := runtime.ModelConfigFromGGUF(gf.GetModelConfig())
+	memCtx := memory.NewInferenceContext(tensor.Metal)
+	memCtx.AddArenaWithBackend(memory.Scratch, cfg.VocabSize*4*2, b.Alloc)
+
+	model, err := runtime.NewModelRuntime(b, memCtx, nil, cfg)
+	if err != nil {
+		t.Fatalf("NewModelRuntime failed: %v", err)
+	}
+	if err := model.LoadWeightsFromGGUF(gf); err != nil {
+		t.Fatalf("LoadWeightsFromGGUF failed: %v", err)
+	}
+	if err := model.CopyWeightsToDevice(); err != nil {
+		t.Fatalf("CopyWeightsToDevice failed: %v", err)
+	}
+	cache := model.CreateGPUKVCache(512)
+	defer cache.Free()
+	b.PrewarmQwen4Pipelines()
+
+	promptTokens, err := tok.Encode("How's it going?")
+	if err != nil {
+		t.Fatalf("Encode failed: %v", err)
+	}
+	pLen := len(promptTokens)
+
+	// 1. Reference single-token greedy decode for 12 tokens after prefill.
+	ref := make([]int, 12)
+	ref[0], err = model.DecodeWithGPUKVGreedy(promptTokens, 0)
+	if err != nil {
+		t.Fatalf("ref prefill failed: %v", err)
+	}
+	for i := 1; i < len(ref); i++ {
+		ref[i], err = model.DecodeWithGPUKVGreedy([]int{ref[i-1]}, pLen+i-1)
+		if err != nil {
+			t.Fatalf("ref step %d failed: %v", i, err)
+		}
+	}
+	t.Logf("Reference greedy tokens: %v", ref)
+
+	// 2. Reset and verify partial rejection + zero accept + full accept + post-rollback decode.
+	cache.Reset()
+	first, err := model.DecodeWithGPUKVGreedy(promptTokens, 0)
+	if err != nil {
+		t.Fatalf("spec prefill failed: %v", err)
+	}
+	if first != ref[0] {
+		t.Fatalf("prefill token mismatch: got %d, want %d", first, ref[0])
+	}
+
+	// Step A: Partial rejection (2 valid drafts + 2 bogus drafts) -> rollback PLE + 30 DeltaNet + 10 KV
+	verifyA := []int{ref[0], ref[1], ref[2], 12345, 54321}
+	gotA, err := model.VerifySpeculativeGreedy(verifyA, pLen)
+	if err != nil {
+		t.Fatalf("VerifySpeculativeGreedy A failed: %v", err)
+	}
+	if len(gotA) != len(verifyA) {
+		t.Fatalf("VerifySpeculativeGreedy A len=%d, want %d", len(gotA), len(verifyA))
+	}
+	if gotA[0] != ref[1] || gotA[1] != ref[2] || gotA[2] != ref[3] {
+		t.Fatalf("Step A mismatch: got[:3]=%v, want %v", gotA[:3], ref[1:4])
+	}
+	model.CommitSpeculative(2, len(verifyA), pLen+3)
+
+	// Step B: Immediate rejection (0 accepted of 3 bogus drafts) -> rollback to slot 0
+	verifyB := []int{ref[3], 22222, 33333, 44444}
+	gotB, err := model.VerifySpeculativeGreedy(verifyB, pLen+3)
+	if err != nil {
+		t.Fatalf("VerifySpeculativeGreedy B failed: %v", err)
+	}
+	if gotB[0] != ref[4] {
+		t.Fatalf("Step B mismatch after Step A rollback: got[0]=%d, want %d", gotB[0], ref[4])
+	}
+	model.CommitSpeculative(0, len(verifyB), pLen+4)
+
+	// Step C: Full acceptance (all 3 drafts valid + bonus token, zero rollback copy)
+	verifyC := []int{ref[4], ref[5], ref[6], ref[7]}
+	gotC, err := model.VerifySpeculativeGreedy(verifyC, pLen+4)
+	if err != nil {
+		t.Fatalf("VerifySpeculativeGreedy C failed: %v", err)
+	}
+	for j := 0; j < 4; j++ {
+		if gotC[j] != ref[5+j] {
+			t.Fatalf("Step C[%d] mismatch after Step B rollback: got=%v, want=%v", j, gotC, ref[5:9])
+		}
+	}
+	model.CommitSpeculative(3, len(verifyC), pLen+8)
+
+	// Step D: Post-rollback single-token decode must stay 100% identical to reference
+	cur := ref[8]
+	for i := 9; i < len(ref); i++ {
+		nt, err := model.DecodeWithGPUKVGreedy([]int{cur}, pLen+i-1)
+		if err != nil {
+			t.Fatalf("Step D decode %d failed: %v", i, err)
+		}
+		if nt != ref[i] {
+			t.Fatalf("Step D token %d mismatch: got %d, want %d", i, nt, ref[i])
+		}
+		cur = nt
+	}
+	t.Logf("PASS: Qwen 4 speculative verify + PLE/DeltaNet/KV rollback matched 12/12 tokens identically!")
+}

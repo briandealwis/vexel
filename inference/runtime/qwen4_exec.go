@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"unsafe"
@@ -125,25 +126,51 @@ func (m *ModelRuntime) matMulQwen4Weight(x tensor.DevicePtr, w tensor.Tensor, ou
 // decodeQwen4WithGPUKV runs the full Qwen 4 (qwen4exp) forward pass with Gated Hyper-Connections,
 // PLE n-gram injection, hybrid Gated DeltaNet (sigmoid gate) + Full Attention, and Sparse MoE.
 func (m *ModelRuntime) decodeQwen4WithGPUKV(tokens []int, pos int, greedy bool) (tensor.Tensor, int, error) {
+	logits, tok, _, err := m.runQwen4WithGPUKV(tokens, pos, greedy, false, false)
+	return logits, tok, err
+}
+
+// verifyQwen4SpeculativeGreedy runs multi-token Qwen 4 speculative verification with per-step
+// PLE + DeltaNet checkpoint recording and GPU-side batched greedy argmax across all positions.
+func (m *ModelRuntime) verifyQwen4SpeculativeGreedy(tokens []int, pos int) ([]int, error) {
+	_, _, toks, err := m.runQwen4WithGPUKV(tokens, pos, true, true, true)
+	return toks, err
+}
+
+// verifyQwen4Speculative runs multi-token Qwen 4 speculative verification with per-step
+// PLE + DeltaNet checkpoint recording and returns logits [len(tokens), vocabSize] for all positions.
+func (m *ModelRuntime) verifyQwen4Speculative(tokens []int, pos int) (tensor.Tensor, error) {
+	logits, _, _, err := m.runQwen4WithGPUKV(tokens, pos, false, true, true)
+	return logits, err
+}
+
+func (m *ModelRuntime) runQwen4WithGPUKV(tokens []int, pos int, greedy, allPositions, recordCkpt bool) (tensor.Tensor, int, []int, error) {
 	seqLen := len(tokens)
 	if seqLen == 0 {
-		return tensor.Tensor{}, 0, nil
+		return tensor.Tensor{}, 0, nil, nil
 	}
 	if m.gpuCache == nil {
-		return tensor.Tensor{}, 0, fmt.Errorf("GPU KV cache not initialized")
+		return tensor.Tensor{}, 0, nil, fmt.Errorf("GPU KV cache not initialized")
 	}
 
 	q4Ops, ok := m.backend.(backend.Qwen4Ops)
 	if !ok {
-		return tensor.Tensor{}, 0, fmt.Errorf("backend does not implement Qwen4Ops")
+		return tensor.Tensor{}, 0, nil, fmt.Errorf("backend does not implement Qwen4Ops")
 	}
 	hybridOps, ok := m.backend.(backend.HybridAttnOps)
 	if !ok {
-		return tensor.Tensor{}, 0, fmt.Errorf("backend does not implement HybridAttnOps")
+		return tensor.Tensor{}, 0, nil, fmt.Errorf("backend does not implement HybridAttnOps")
 	}
 	deinter, ok := m.backend.(backend.GateUpDeinterleaver)
 	if !ok {
-		return tensor.Tensor{}, 0, fmt.Errorf("backend does not implement GateUpDeinterleaver")
+		return tensor.Tensor{}, 0, nil, fmt.Errorf("backend does not implement GateUpDeinterleaver")
+	}
+
+	useCkpt := recordCkpt && seqLen > 1
+	if useCkpt {
+		m.gpuCache.EnableSpeculativeCheckpoints(seqLen)
+		m.gpuCache.SetCheckpointActive(true)
+		defer m.gpuCache.SetCheckpointActive(false)
 	}
 
 	if pooler, ok := m.backend.(interface{ ResetPool() }); ok {
@@ -151,11 +178,11 @@ func (m *ModelRuntime) decodeQwen4WithGPUKV(tokens []int, pos int, greedy bool) 
 	}
 
 	if m.ctx == nil {
-		return tensor.Tensor{}, 0, fmt.Errorf("inference context not initialized")
+		return tensor.Tensor{}, 0, nil, fmt.Errorf("inference context not initialized")
 	}
 	arena := m.ctx.GetArena(memory.Scratch)
 	if arena == nil {
-		return tensor.Tensor{}, 0, fmt.Errorf("scratch arena not initialized")
+		return tensor.Tensor{}, 0, nil, fmt.Errorf("scratch arena not initialized")
 	}
 	m.ctx.ResetScratch()
 
@@ -187,12 +214,11 @@ func (m *ModelRuntime) decodeQwen4WithGPUKV(tokens []int, pos int, greedy bool) 
 	tokenBytes := int32ToBytes(tokens)
 	tokenPtr, err := arena.Alloc(len(tokenBytes))
 	if err != nil {
-		return tensor.Tensor{}, 0, err
+		return tensor.Tensor{}, 0, nil, err
 	}
 	m.backend.ToDevice(tokenPtr, tokenBytes)
 
 	embPtr := allocTemp(seqLen * hiddenSize * 4)
-	m.embedTokens(tokenPtr, seqLen, embPtr, vocabSize, hiddenSize)
 
 	// 2. Host-side PLE n-gram lookup (on-demand IQ4_NL CPU mmap -> small GPU upload)
 	var pleEmbPtr tensor.DevicePtr
@@ -200,7 +226,7 @@ func (m *ModelRuntime) decodeQwen4WithGPUKV(tokens []int, pos int, greedy bool) 
 		prevTokens := m.gpuCache.PLEPrevTokensAt(pos, cfg.PLENgramSize-1)
 		pleVals, err := m.lookupPLEEmbeddings(tokens, prevTokens)
 		if err != nil {
-			return tensor.Tensor{}, 0, fmt.Errorf("PLE lookup: %w", err)
+			return tensor.Tensor{}, 0, nil, fmt.Errorf("PLE lookup: %w", err)
 		}
 		pleEmbPtr = allocTemp(len(pleVals) * 4)
 		pleBytes := unsafe.Slice((*byte)(unsafe.Pointer(&pleVals[0])), len(pleVals)*4)
@@ -208,7 +234,7 @@ func (m *ModelRuntime) decodeQwen4WithGPUKV(tokens []int, pos int, greedy bool) 
 		m.gpuCache.RecordPLETokens(pos, tokens)
 	}
 
-	// 3. Begin single Metal 4 command buffer batch for the entire forward pass
+	// 3. Begin single Metal 4 command buffer batch for the entire forward pass (including embedding)
 	batcher, hasBatcher := m.backend.(backend.Batcher)
 	inBatch := false
 	if hasBatcher && !cachedGPUProfile {
@@ -225,6 +251,9 @@ func (m *ModelRuntime) decodeQwen4WithGPUKV(tokens []int, pos int, greedy bool) 
 			batcher.MemoryBarrier()
 		}
 	}
+
+	m.embedTokens(tokenPtr, seqLen, embPtr, vocabSize, hiddenSize)
+	barrier()
 
 	// Initialize multi-stream residual resHC [seqLen, hc, hiddenSize] as hc identical copies of emb
 	resHCPtr := allocTemp(seqLen * hcDim * 4)
@@ -289,22 +318,56 @@ func (m *ModelRuntime) decodeQwen4WithGPUKV(tokens []int, pos int, greedy bool) 
 	shUpBuf := allocTemp(seqLen * shExpFF * 4)
 	shOutBuf := allocTemp(seqLen * hiddenSize * 4)
 
-	// Helper: run build_hc_mix(res, wNorm, wDownInject, wDown, wInject, wUp, rows, withInject)
-	runHCMix := func(resPtr tensor.DevicePtr, wNorm, wDownInj, wDown, wInj, wUp tensor.Tensor, rows int, withInject bool) {
-		q4Ops.GroupedRMSNorm(resPtr, wNorm.DevicePtr(), xnBuf, rows, hc, hiddenSize, eps)
-		barrier()
+	type fusedHCBackend interface {
+		HCCombineGroupedRMSNorm(resHC, subOut, loInject, normW, xnOut tensor.DevicePtr,
+			hcCount, hiddenDim, lowRank int, invHC, eps float32)
+		HCUpSigmoidMeanQ8_0(loInject, wUp, xn, mixedOut tensor.DevicePtr,
+			hcCount, hiddenDim, lowRank int, invHC float32)
+		HCUpSigmoidMeanBF16(loInject, wUp, xn, mixedOut tensor.DevicePtr,
+			hcCount, hiddenDim, lowRank int, invHC float32)
+	}
+	fusedHC, hasFusedHC := m.backend.(fusedHCBackend)
+	invHC := 1.0 / float32(hc)
+
+	// Helper: run build_hc_mix(res, wNorm, wDownInject, wDown, wInject, wUp, rows, withInject, skipNorm, wantFusedCombine)
+	// Returns true when inject remains unscaled in loInjectBuf[hcLowRank:hcLowRank+hc] (for fused HCCombineGroupedRMSNorm).
+	runHCMix := func(resPtr tensor.DevicePtr, wNorm, wDownInj, wDown, wInj, wUp tensor.Tensor,
+		rows int, withInject, skipNorm, wantFusedCombine bool) bool {
+		if !skipNorm {
+			q4Ops.GroupedRMSNorm(resPtr, wNorm.DevicePtr(), xnBuf, rows, hc, hiddenSize, eps)
+			barrier()
+		}
+
+		// Single-token decode fast path: fuse HCScaleSplitSiLU + wUp(Q8_0/BF16) + HCSigmoidMean!
+		canFuseUp := rows == 1 && hasFusedHC && hcLowRank == 256 && wUp.IsQuantized() &&
+			(wUp.QuantProfile() == tensor.Q8_0 || wUp.QuantProfile() == tensor.BF16) &&
+			((withInject && !wDownInj.DevicePtr().IsNil() && wantFusedCombine) || !withInject)
+		if canFuseUp {
+			if withInject {
+				m.matMulQwen4Weight(xnBuf, wDownInj, loInjectBuf, 1, hcLowRank+hc, hcDim)
+			} else {
+				m.matMulQwen4Weight(xnBuf, wDown, loInjectBuf, 1, hcLowRank, hcDim)
+			}
+			barrier()
+			if wUp.QuantProfile() == tensor.Q8_0 {
+				fusedHC.HCUpSigmoidMeanQ8_0(loInjectBuf, wUp.DevicePtr(), xnBuf, mixedBuf, hc, hiddenSize, hcLowRank, invHC)
+			} else {
+				fusedHC.HCUpSigmoidMeanBF16(loInjectBuf, wUp.DevicePtr(), xnBuf, mixedBuf, hc, hiddenSize, hcLowRank, invHC)
+			}
+			barrier()
+			return withInject
+		}
 
 		if withInject && !wDownInj.DevicePtr().IsNil() {
 			m.matMulQwen4Weight(xnBuf, wDownInj, loInjectBuf, rows, hcLowRank+hc, hcDim)
 			barrier()
-			q4Ops.HCScaleSplitSiLU(loInjectBuf, loBuf, injectBuf, rows, hcLowRank, hc, 1.0/float32(hc))
+			q4Ops.HCScaleSplitSiLU(loInjectBuf, loBuf, injectBuf, rows, hcLowRank, hc, invHC)
 		} else {
 			m.matMulQwen4Weight(xnBuf, wDown, loInjectBuf, rows, hcLowRank, hcDim)
 			barrier()
-			q4Ops.HCScaleSplitSiLU(loInjectBuf, loBuf, tensor.DevicePtr{}, rows, hcLowRank, 0, 1.0/float32(hc))
+			q4Ops.HCScaleSplitSiLU(loInjectBuf, loBuf, tensor.DevicePtr{}, rows, hcLowRank, 0, invHC)
 			if withInject && !wInj.DevicePtr().IsNil() {
 				m.matMulQwen4Weight(xnBuf, wInj, injectBuf, rows, hc, hcDim)
-				// Note: unmerged wInj needs 1/hc scale if ever encountered
 			}
 		}
 		barrier()
@@ -314,6 +377,7 @@ func (m *ModelRuntime) decodeQwen4WithGPUKV(tokens []int, pos int, greedy bool) 
 
 		q4Ops.HCSigmoidMean(xnBuf, gateBuf, mixedBuf, rows, hc, hiddenSize)
 		barrier()
+		return false
 	}
 
 	type f16SSMBackend interface {
@@ -322,10 +386,43 @@ func (m *ModelRuntime) decodeQwen4WithGPUKV(tokens []int, pos int, greedy bool) 
 	}
 	f16SSM, hasF16SSM := m.backend.(f16SSMBackend)
 
+	type fusedGDNSigmoidDecodeBackend interface {
+		GatedDeltaNetNormSigmoidDecodeF16State(qkv, z, alpha, beta, dtBias, ssmA, ssmNorm, ssmStateF16, out tensor.DevicePtr,
+			numKHeads, numVHeads, headKDim, headVDim int, eps float32)
+	}
+	fusedGDNSigmoid, hasFusedGDNSigmoid := m.backend.(fusedGDNSigmoidDecodeBackend)
+
+	type qwen35AttnPrepF16Backend interface {
+		Qwen35AttnPrepF16(
+			qGateRaw, kRaw, vRaw, qNorm, kNorm, qF16Out, gateOut, kCacheF16, vCacheF16 tensor.DevicePtr,
+			numQHeads, numKVHeads, headDim, ropeDim, pos int, theta float32, maxSeqLen, seqPos int, eps float32)
+	}
+	attnPrepF16, hasAttnPrepF16 := m.backend.(qwen35AttnPrepF16Backend)
+
+	type sigmoidMulF16InBackend interface {
+		SigmoidMulF16In(xF16, gate, out tensor.DevicePtr, n int)
+	}
+	sigmoidMulF16In, hasSigmoidMulF16In := m.backend.(sigmoidMulF16InBackend)
+
+	type deltaNetCkptBackend interface {
+		CausalConv1dSiLUCkpt(x, weight, convState, out, convCkpt tensor.DevicePtr, seqLen, channels, kernelSize int)
+		GatedDeltaNetF16StateCkpt(qkv, alpha, beta, dtBias, ssmA, ssmStateF16, out, ssmCkptF16 tensor.DevicePtr,
+			seqLen, numKHeads, numVHeads, headKDim, headVDim int, eps float32)
+	}
+	deltaCkptOps, hasDeltaCkpt := m.backend.(deltaNetCkptBackend)
+
+	type pleCkptBackend interface {
+		DilatedCausalConv1dSiLUCkpt(x, weight, convState, out, convCkpt tensor.DevicePtr,
+			seqLen, channels, kernelSize, dilation int)
+	}
+	pleCkptOps, hasPLECkpt := m.backend.(pleCkptBackend)
+
 	// 4. Execute all 40 transformer blocks
+	xnReady := false
 	for il, layer := range m.layers {
 		// 4a. Optional PLE injection (layer 1)
 		if layer.IsPLE && !pleEmbPtr.IsNil() {
+			xnReady = false
 			pleKeyBuf := allocTemp(seqLen * hcDim * 4)
 			pleValBuf := allocTemp(seqLen * hiddenSize * 4)
 			pleKeyNormBuf := allocTemp(seqLen * hcDim * 4)
@@ -349,8 +446,18 @@ func (m *ModelRuntime) decodeQwen4WithGPUKV(tokens []int, pos int, greedy bool) 
 			barrier()
 
 			pleConvState := m.gpuCache.GetPLEConvState(il)
-			q4Ops.DilatedCausalConv1dSiLU(pleConvInBuf, layer.PLEConv1d.DevicePtr(), pleConvState, pleConvOutBuf,
-				seqLen, hcDim, cfg.PLEConvKernel, cfg.PLENgramSize)
+			if useCkpt && hasPLECkpt {
+				if pleCkpt := m.gpuCache.PLEConvCheckpoint(il); !pleCkpt.IsNil() {
+					pleCkptOps.DilatedCausalConv1dSiLUCkpt(pleConvInBuf, layer.PLEConv1d.DevicePtr(), pleConvState, pleConvOutBuf, pleCkpt,
+						seqLen, hcDim, cfg.PLEConvKernel, cfg.PLENgramSize)
+				} else {
+					q4Ops.DilatedCausalConv1dSiLU(pleConvInBuf, layer.PLEConv1d.DevicePtr(), pleConvState, pleConvOutBuf,
+						seqLen, hcDim, cfg.PLEConvKernel, cfg.PLENgramSize)
+				}
+			} else {
+				q4Ops.DilatedCausalConv1dSiLU(pleConvInBuf, layer.PLEConv1d.DevicePtr(), pleConvState, pleConvOutBuf,
+					seqLen, hcDim, cfg.PLEConvKernel, cfg.PLENgramSize)
+			}
 			barrier()
 
 			// resHC = resHC + gated + convOut
@@ -360,56 +467,97 @@ func (m *ModelRuntime) decodeQwen4WithGPUKV(tokens []int, pos int, greedy bool) 
 			barrier()
 		}
 
-		// 4b. Hyper-Connection attention mix -> mixedBuf [seqLen, hiddenSize], injectBuf [seqLen, hc]
-		runHCMix(resHCPtr, layer.HCAttnNorm, layer.HCAttnDownInject, layer.HCAttnDown, layer.HCAttnInject, layer.HCAttnUp, seqLen, true)
+		// 4b. Hyper-Connection attention mix -> mixedBuf [seqLen, hiddenSize], inject in loInjectBuf or injectBuf
+		canFuseAttnCombine := seqLen == 1 && hasFusedHC && hiddenSize <= 4096
+		attnInjInLo := runHCMix(resHCPtr, layer.HCAttnNorm, layer.HCAttnDownInject, layer.HCAttnDown, layer.HCAttnInject, layer.HCAttnUp,
+			seqLen, true, xnReady, canFuseAttnCombine)
+		xnReady = false
 
 		// 4c. Token mixer: Gated DeltaNet vs Full Attention
 		if layer.IsLinearAttn {
-			// QKV + Z projection
-			if !layer.WqkvGate.DevicePtr().IsNil() {
-				m.matMulQwen4Weight(mixedBuf, layer.WqkvGate, qkvzBuf, seqLen, qkvDim+valDim, hiddenSize)
+			var qkvIn, zIn, betaIn, alphaIn tensor.DevicePtr
+			if seqLen == 1 && !layer.WqkvGate.DevicePtr().IsNil() && !layer.SSMBetaAlpha.DevicePtr().IsNil() {
+				// Decode fast path: launch merged QKVZ and BetaAlpha concurrently, then zero-copy slice views!
+				m.matMulQwen4Weight(mixedBuf, layer.WqkvGate, qkvzBuf, 1, qkvDim+valDim, hiddenSize)
+				m.matMulQwen4Weight(mixedBuf, layer.SSMBetaAlpha, baBuf, 1, 2*numVHeads, hiddenSize)
 				barrier()
-				deinter.Deinterleave2Way(qkvzBuf, qkvBuf, zBuf, seqLen, qkvDim, valDim)
+				qkvIn = qkvzBuf
+				zIn = tensor.DevicePtrOffset(qkvzBuf, uintptr(qkvDim*4))
+				betaIn = baBuf
+				alphaIn = tensor.DevicePtrOffset(baBuf, uintptr(numVHeads*4))
 			} else {
-				m.matMulQwen4Weight(mixedBuf, layer.Wqkv, qkvBuf, seqLen, qkvDim, hiddenSize)
-				m.matMulQwen4Weight(mixedBuf, layer.Wgate, zBuf, seqLen, valDim, hiddenSize)
-			}
+				// QKV + Z projection
+				if !layer.WqkvGate.DevicePtr().IsNil() {
+					m.matMulQwen4Weight(mixedBuf, layer.WqkvGate, qkvzBuf, seqLen, qkvDim+valDim, hiddenSize)
+					barrier()
+					deinter.Deinterleave2Way(qkvzBuf, qkvBuf, zBuf, seqLen, qkvDim, valDim)
+				} else {
+					m.matMulQwen4Weight(mixedBuf, layer.Wqkv, qkvBuf, seqLen, qkvDim, hiddenSize)
+					m.matMulQwen4Weight(mixedBuf, layer.Wgate, zBuf, seqLen, valDim, hiddenSize)
+				}
 
-			// Beta + Alpha projection (NOTE: merged ssm_beta_alpha puts beta FIRST, alpha SECOND!)
-			if !layer.SSMBetaAlpha.DevicePtr().IsNil() {
-				m.matMulQwen4Weight(mixedBuf, layer.SSMBetaAlpha, baBuf, seqLen, 2*numVHeads, hiddenSize)
+				// Beta + Alpha projection (NOTE: merged ssm_beta_alpha puts beta FIRST, alpha SECOND!)
+				if !layer.SSMBetaAlpha.DevicePtr().IsNil() {
+					m.matMulQwen4Weight(mixedBuf, layer.SSMBetaAlpha, baBuf, seqLen, 2*numVHeads, hiddenSize)
+					barrier()
+					deinter.Deinterleave2Way(baBuf, betaBuf, alphaBuf, seqLen, numVHeads, numVHeads)
+				} else {
+					m.matMulQwen4Weight(mixedBuf, layer.SSMBeta, betaBuf, seqLen, numVHeads, hiddenSize)
+					m.matMulQwen4Weight(mixedBuf, layer.SSMAlpha, alphaBuf, seqLen, numVHeads, hiddenSize)
+				}
 				barrier()
-				deinter.Deinterleave2Way(baBuf, betaBuf, alphaBuf, seqLen, numVHeads, numVHeads)
-			} else {
-				m.matMulQwen4Weight(mixedBuf, layer.SSMBeta, betaBuf, seqLen, numVHeads, hiddenSize)
-				m.matMulQwen4Weight(mixedBuf, layer.SSMAlpha, alphaBuf, seqLen, numVHeads, hiddenSize)
+				qkvIn, zIn, betaIn, alphaIn = qkvBuf, zBuf, betaBuf, alphaBuf
 			}
-			barrier()
 
 			convState, ssmState := m.gpuCache.GetSSMState(il)
-			hybridOps.CausalConv1dSiLU(qkvBuf, layer.SSMConv1d.DevicePtr(), convState, qkvConvBuf, seqLen, qkvDim, cfg.SSMConvKernel)
-			barrier()
-
-			if m.gpuCache.UseFP16SSMState() && hasF16SSM {
-				f16SSM.GatedDeltaNetF16State(qkvConvBuf, alphaBuf, betaBuf,
-					layer.SSMDtBias.DevicePtr(), layer.SSMA.DevicePtr(), ssmState, ssmYBuf,
-					seqLen, cfg.SSMGroupCount, numVHeads, cfg.SSMStateSize, headVDim, eps)
+			var convCkpt, ssmCkpt tensor.DevicePtr
+			if useCkpt {
+				convCkpt, ssmCkpt = m.gpuCache.DeltaNetCheckpoints(il)
+			}
+			if useCkpt && hasDeltaCkpt && !convCkpt.IsNil() {
+				deltaCkptOps.CausalConv1dSiLUCkpt(qkvIn, layer.SSMConv1d.DevicePtr(), convState, qkvConvBuf, convCkpt,
+					seqLen, qkvDim, cfg.SSMConvKernel)
 			} else {
-				hybridOps.GatedDeltaNet(qkvConvBuf, alphaBuf, betaBuf,
-					layer.SSMDtBias.DevicePtr(), layer.SSMA.DevicePtr(), ssmState, ssmYBuf,
-					seqLen, cfg.SSMGroupCount, numVHeads, cfg.SSMStateSize, headVDim, eps)
+				hybridOps.CausalConv1dSiLU(qkvIn, layer.SSMConv1d.DevicePtr(), convState, qkvConvBuf,
+					seqLen, qkvDim, cfg.SSMConvKernel)
 			}
 			barrier()
 
-			// Per-head RMSNorm + Qwen 4 sigmoid output gate (z)
-			m.backend.RMSNorm(ssmYBuf, layer.SSMNorm.DevicePtr(), ssmYBuf, seqLen*numVHeads, headVDim, eps)
-			barrier()
-			if cfg.DeltaNetSigmoidGate {
-				hybridOps.SigmoidMul(ssmYBuf, zBuf, ssmYBuf, seqLen*valDim)
+			if seqLen == 1 && m.gpuCache.UseFP16SSMState() && cfg.DeltaNetSigmoidGate &&
+				hasFusedGDNSigmoid && cfg.SSMStateSize == 128 && headVDim == 128 {
+				// Single-dispatch fused GatedDeltaNet(FP16 state) + per-head RMSNorm * Sigmoid(z)
+				fusedGDNSigmoid.GatedDeltaNetNormSigmoidDecodeF16State(qkvConvBuf, zIn, alphaIn, betaIn,
+					layer.SSMDtBias.DevicePtr(), layer.SSMA.DevicePtr(), layer.SSMNorm.DevicePtr(),
+					ssmState, ssmYBuf, cfg.SSMGroupCount, numVHeads, cfg.SSMStateSize, headVDim, eps)
+				barrier()
 			} else {
-				m.backend.SiLUMul(zBuf, ssmYBuf, ssmYBuf, seqLen*valDim)
+				if m.gpuCache.UseFP16SSMState() && hasF16SSM {
+					if useCkpt && hasDeltaCkpt && !ssmCkpt.IsNil() {
+						deltaCkptOps.GatedDeltaNetF16StateCkpt(qkvConvBuf, alphaIn, betaIn,
+							layer.SSMDtBias.DevicePtr(), layer.SSMA.DevicePtr(), ssmState, ssmYBuf, ssmCkpt,
+							seqLen, cfg.SSMGroupCount, numVHeads, cfg.SSMStateSize, headVDim, eps)
+					} else {
+						f16SSM.GatedDeltaNetF16State(qkvConvBuf, alphaIn, betaIn,
+							layer.SSMDtBias.DevicePtr(), layer.SSMA.DevicePtr(), ssmState, ssmYBuf,
+							seqLen, cfg.SSMGroupCount, numVHeads, cfg.SSMStateSize, headVDim, eps)
+					}
+				} else {
+					hybridOps.GatedDeltaNet(qkvConvBuf, alphaIn, betaIn,
+						layer.SSMDtBias.DevicePtr(), layer.SSMA.DevicePtr(), ssmState, ssmYBuf,
+						seqLen, cfg.SSMGroupCount, numVHeads, cfg.SSMStateSize, headVDim, eps)
+				}
+				barrier()
+
+				// Per-head RMSNorm + Qwen 4 sigmoid output gate (z)
+				m.backend.RMSNorm(ssmYBuf, layer.SSMNorm.DevicePtr(), ssmYBuf, seqLen*numVHeads, headVDim, eps)
+				barrier()
+				if cfg.DeltaNetSigmoidGate {
+					hybridOps.SigmoidMul(ssmYBuf, zIn, ssmYBuf, seqLen*valDim)
+				} else {
+					m.backend.SiLUMul(zIn, ssmYBuf, ssmYBuf, seqLen*valDim)
+				}
+				barrier()
 			}
-			barrier()
 
 			// Output projection ssm_out -> subOutBuf [seqLen, hiddenSize]
 			m.matMulQwen4Weight(ssmYBuf, layer.Wo, subOutBuf, seqLen, hiddenSize, valDim)
@@ -425,70 +573,113 @@ func (m *ModelRuntime) decodeQwen4WithGPUKV(tokens []int, pos int, greedy bool) 
 			m.matMulQwen4Weight(mixedBuf, layer.Wv, vBuf, seqLen, kvDim, hiddenSize)
 			barrier()
 
-			hybridOps.SplitQGate(qGateRawBuf, qBuf, qGateBuf, seqLen, cfg.NumAttentionHeads, headDim)
-			barrier()
-
-			m.backend.RMSNorm(qBuf, layer.QNorm.DevicePtr(), qBuf, seqLen*cfg.NumAttentionHeads, headDim, eps)
-			m.backend.RMSNorm(kBuf, layer.KNorm.DevicePtr(), kBuf, seqLen*cfg.NumKeyValueHeads, headDim, eps)
-			barrier()
-
-			m.backend.RoPE(qBuf, kBuf, headDim, cfg.NumAttentionHeads, cfg.NumKeyValueHeads,
-				seqLen, pos, cfg.RoPEDim, float32(cfg.RoPETheta), cfg.RoPENeox)
-			barrier()
-
-			fullK, fullV, fullSeqLen := m.gpuCache.AppendKV(il, kBuf, vBuf, tensor.Float32, seqLen)
-			barrier()
-
 			scale := float32(1.0 / math.Sqrt(float64(headDim)))
 			kvHeadStride := m.gpuCache.KVHeadStride()
 
-			if seqLen == 1 {
-				if hasFP16 && m.gpuCache.UseFP16() {
-					fp16Ops.ConvertF32ToF16(qBuf, qF16Buf, qDim)
-					barrier()
-					fp16Ops.SDPAF16(qF16Buf, fullK, fullV, sdpaF16Buf, fullSeqLen, cfg.NumAttentionHeads, cfg.NumKeyValueHeads, headDim, scale, kvHeadStride)
-					barrier()
-					fp16Ops.ConvertF16ToF32(sdpaF16Buf, sdpaOutBuf, qDim)
-				} else {
-					m.backend.SDPA(qBuf, fullK, fullV, sdpaOutBuf, fullSeqLen, cfg.NumAttentionHeads, cfg.NumKeyValueHeads, headDim, scale, kvHeadStride)
+			if seqLen == 1 && hasFP16 && m.gpuCache.UseFP16() && cfg.RoPENeox && headDim <= 256 && hasAttnPrepF16 {
+				// Fused decode fast path: SplitQGate + QNorm + KNorm + NeoX RoPE + F32->F16 + ScatterKV in 1 dispatch!
+				dstK, dstV, cacheSeqPos, fullSeqLen, maxSL := m.gpuCache.ReserveKV(il, 1)
+				effRopeDim := cfg.RoPEDim
+				if effRopeDim == 0 {
+					effRopeDim = headDim
 				}
-			} else if pos == 0 {
-				m.backend.SDPAPrefill(qBuf, kBuf, vBuf, sdpaOutBuf, seqLen, cfg.NumAttentionHeads, cfg.NumKeyValueHeads, headDim, scale)
-			} else {
-				// Multi-token continuation (startPos > 0): attend causally across cached KV [0..pos+t]
-				if hasFP16 && m.gpuCache.UseFP16() {
-					fp16Ops.ConvertF32ToF16(qBuf, qF16Buf, seqLen*qDim)
-					barrier()
-					for t := 0; t < seqLen; t++ {
-						qOff := tensor.DevicePtrOffset(qF16Buf, uintptr(t*qDim*2))
-						oOff := tensor.DevicePtrOffset(sdpaF16Buf, uintptr(t*qDim*2))
-						fp16Ops.SDPAF16(qOff, fullK, fullV, oOff, pos+t+1, cfg.NumAttentionHeads, cfg.NumKeyValueHeads, headDim, scale, kvHeadStride)
-					}
-					barrier()
-					fp16Ops.ConvertF16ToF32(sdpaF16Buf, sdpaOutBuf, seqLen*qDim)
-				} else {
-					for t := 0; t < seqLen; t++ {
-						qOff := tensor.DevicePtrOffset(qBuf, uintptr(t*qDim*4))
-						oOff := tensor.DevicePtrOffset(sdpaOutBuf, uintptr(t*qDim*4))
-						m.backend.SDPA(qOff, fullK, fullV, oOff, pos+t+1, cfg.NumAttentionHeads, cfg.NumKeyValueHeads, headDim, scale, kvHeadStride)
-					}
-				}
-			}
-			barrier()
+				attnPrepF16.Qwen35AttnPrepF16(
+					qGateRawBuf, kBuf, vBuf,
+					layer.QNorm.DevicePtr(), layer.KNorm.DevicePtr(),
+					qF16Buf, qGateBuf, dstK, dstV,
+					cfg.NumAttentionHeads, cfg.NumKeyValueHeads, headDim, effRopeDim,
+					pos, float32(cfg.RoPETheta), maxSL, cacheSeqPos, eps)
+				barrier()
 
-			hybridOps.SigmoidMul(sdpaOutBuf, qGateBuf, sdpaOutBuf, seqLen*qDim)
-			barrier()
+				fp16Ops.SDPAF16(qF16Buf, dstK, dstV, sdpaF16Buf, fullSeqLen, cfg.NumAttentionHeads, cfg.NumKeyValueHeads, headDim, scale, kvHeadStride)
+				barrier()
+
+				if hasSigmoidMulF16In {
+					sigmoidMulF16In.SigmoidMulF16In(sdpaF16Buf, qGateBuf, sdpaOutBuf, qDim)
+				} else {
+					fp16Ops.ConvertF16ToF32(sdpaF16Buf, sdpaOutBuf, qDim)
+					barrier()
+					hybridOps.SigmoidMul(sdpaOutBuf, qGateBuf, sdpaOutBuf, qDim)
+				}
+				barrier()
+			} else {
+				hybridOps.SplitQGate(qGateRawBuf, qBuf, qGateBuf, seqLen, cfg.NumAttentionHeads, headDim)
+				barrier()
+
+				m.backend.RMSNorm(qBuf, layer.QNorm.DevicePtr(), qBuf, seqLen*cfg.NumAttentionHeads, headDim, eps)
+				m.backend.RMSNorm(kBuf, layer.KNorm.DevicePtr(), kBuf, seqLen*cfg.NumKeyValueHeads, headDim, eps)
+				barrier()
+
+				m.backend.RoPE(qBuf, kBuf, headDim, cfg.NumAttentionHeads, cfg.NumKeyValueHeads,
+					seqLen, pos, cfg.RoPEDim, float32(cfg.RoPETheta), cfg.RoPENeox)
+				barrier()
+
+				fullK, fullV, fullSeqLen := m.gpuCache.AppendKV(il, kBuf, vBuf, tensor.Float32, seqLen)
+				barrier()
+
+				if seqLen == 1 {
+					if hasFP16 && m.gpuCache.UseFP16() {
+						fp16Ops.ConvertF32ToF16(qBuf, qF16Buf, qDim)
+						barrier()
+						fp16Ops.SDPAF16(qF16Buf, fullK, fullV, sdpaF16Buf, fullSeqLen, cfg.NumAttentionHeads, cfg.NumKeyValueHeads, headDim, scale, kvHeadStride)
+						barrier()
+						fp16Ops.ConvertF16ToF32(sdpaF16Buf, sdpaOutBuf, qDim)
+					} else {
+						m.backend.SDPA(qBuf, fullK, fullV, sdpaOutBuf, fullSeqLen, cfg.NumAttentionHeads, cfg.NumKeyValueHeads, headDim, scale, kvHeadStride)
+					}
+				} else if pos == 0 {
+					m.backend.SDPAPrefill(qBuf, kBuf, vBuf, sdpaOutBuf, seqLen, cfg.NumAttentionHeads, cfg.NumKeyValueHeads, headDim, scale)
+				} else {
+					// Multi-token continuation (startPos > 0): attend causally across cached KV [0..pos+t]
+					if hasFP16 && m.gpuCache.UseFP16() {
+						fp16Ops.ConvertF32ToF16(qBuf, qF16Buf, seqLen*qDim)
+						barrier()
+						for t := 0; t < seqLen; t++ {
+							qOff := tensor.DevicePtrOffset(qF16Buf, uintptr(t*qDim*2))
+							oOff := tensor.DevicePtrOffset(sdpaF16Buf, uintptr(t*qDim*2))
+							fp16Ops.SDPAF16(qOff, fullK, fullV, oOff, pos+t+1, cfg.NumAttentionHeads, cfg.NumKeyValueHeads, headDim, scale, kvHeadStride)
+							if pos+t+1 > 64 && t+1 < seqLen {
+								// SDPAF16 uses shared NWG partials/counters buffers when kvLen > 64.
+								barrier()
+							}
+						}
+						barrier()
+						fp16Ops.ConvertF16ToF32(sdpaF16Buf, sdpaOutBuf, seqLen*qDim)
+					} else {
+						for t := 0; t < seqLen; t++ {
+							qOff := tensor.DevicePtrOffset(qBuf, uintptr(t*qDim*4))
+							oOff := tensor.DevicePtrOffset(sdpaOutBuf, uintptr(t*qDim*4))
+							m.backend.SDPA(qOff, fullK, fullV, oOff, pos+t+1, cfg.NumAttentionHeads, cfg.NumKeyValueHeads, headDim, scale, kvHeadStride)
+						}
+					}
+				}
+				barrier()
+
+				hybridOps.SigmoidMul(sdpaOutBuf, qGateBuf, sdpaOutBuf, seqLen*qDim)
+				barrier()
+			}
 
 			m.matMulQwen4Weight(sdpaOutBuf, layer.Wo, subOutBuf, seqLen, hiddenSize, qDim)
 			barrier()
 		}
 
-		// 4d. Hyper-Connection attention combine: resHC += 2*sigmoid(inject) * subOut
-		q4Ops.HCCombine(resHCPtr, subOutBuf, injectBuf, resHCPtr, seqLen, hc, hiddenSize)
-		barrier()
+		// 4d. Hyper-Connection attention combine (+ fused FFN GroupedRMSNorm on decode!)
+		nextIsPLE := il+1 < len(m.layers) && m.layers[il+1].IsPLE && !pleEmbPtr.IsNil()
+		canFuseFFNCombine := seqLen == 1 && hasFusedHC && hiddenSize <= 4096 && !nextIsPLE
+		if attnInjInLo {
+			fusedHC.HCCombineGroupedRMSNorm(resHCPtr, subOutBuf, loInjectBuf, layer.HCFFNNorm.DevicePtr(), xnBuf,
+				hc, hiddenSize, hcLowRank, invHC, eps)
+			barrier()
+			xnReady = true
+		} else {
+			q4Ops.HCCombine(resHCPtr, subOutBuf, injectBuf, resHCPtr, seqLen, hc, hiddenSize)
+			barrier()
+		}
 
-		// 4e. Hyper-Connection FFN mix -> mixedBuf [seqLen, hiddenSize], injectBuf [seqLen, hc]
-		runHCMix(resHCPtr, layer.HCFFNNorm, layer.HCFFNDownInject, layer.HCFFNDown, layer.HCFFNInject, layer.HCFFNUp, seqLen, true)
+		// 4e. Hyper-Connection FFN mix -> mixedBuf [seqLen, hiddenSize]
+		ffnInjInLo := runHCMix(resHCPtr, layer.HCFFNNorm, layer.HCFFNDownInject, layer.HCFFNDown, layer.HCFFNInject, layer.HCFFNUp,
+			seqLen, true, xnReady, canFuseFFNCombine)
+		xnReady = false
 
 		// 4f. Sparse MoE + Shared Expert -> subOutBuf [seqLen, hiddenSize]
 		m.matMulQwen4Weight(mixedBuf, layer.FFNGateInp, routerLogitsBuf, seqLen, numExperts, hiddenSize)
@@ -507,50 +698,91 @@ func (m *ModelRuntime) decodeQwen4WithGPUKV(tokens []int, pos int, greedy bool) 
 		}
 		barrier()
 
-		q4Ops.MoEExpertDownWeightedAccum_Q4K(expHidBuf, layer.FFNDownExps.DevicePtr(),
-			expIdxBuf, expWBuf, moeOutBuf, seqLen, topK, expFF, hiddenSize)
 		if hasShared {
+			// Finish tiny SiLUMul first so MoEExpertDownWeightedAccum_Q4K and FFNDownShexp run CONCURRENTLY!
 			m.backend.SiLUMul(shGateBuf, shUpBuf, shGateBuf, seqLen*shExpFF)
 			barrier()
+			q4Ops.MoEExpertDownWeightedAccum_Q4K(expHidBuf, layer.FFNDownExps.DevicePtr(),
+				expIdxBuf, expWBuf, moeOutBuf, seqLen, topK, expFF, hiddenSize)
 			m.matMulQwen4Weight(shGateBuf, layer.FFNDownShexp, shOutBuf, seqLen, hiddenSize, shExpFF)
 			barrier()
 			q4Ops.SigmoidDotScaleAdd(mixedBuf, layer.FFNGateInpShexp.DevicePtr(), shOutBuf, moeOutBuf, subOutBuf, seqLen, hiddenSize)
 		} else {
+			q4Ops.MoEExpertDownWeightedAccum_Q4K(expHidBuf, layer.FFNDownExps.DevicePtr(),
+				expIdxBuf, expWBuf, moeOutBuf, seqLen, topK, expFF, hiddenSize)
 			subOutBuf = moeOutBuf
 		}
 		barrier()
 
-		// 4g. Hyper-Connection FFN combine: resHC += 2*sigmoid(inject) * subOut
-		q4Ops.HCCombine(resHCPtr, subOutBuf, injectBuf, resHCPtr, seqLen, hc, hiddenSize)
-		barrier()
+		// 4g. Hyper-Connection FFN combine (+ fused next-layer or head GroupedRMSNorm on decode!)
+		if ffnInjInLo {
+			var nextNorm tensor.DevicePtr
+			if il+1 < len(m.layers) {
+				nextNorm = m.layers[il+1].HCAttnNorm.DevicePtr()
+			} else {
+				nextNorm = m.OutputHCNorm.DevicePtr()
+			}
+			fusedHC.HCCombineGroupedRMSNorm(resHCPtr, subOutBuf, loInjectBuf, nextNorm, xnBuf,
+				hc, hiddenSize, hcLowRank, invHC, eps)
+			barrier()
+			xnReady = true
+		} else {
+			q4Ops.HCCombine(resHCPtr, subOutBuf, injectBuf, resHCPtr, seqLen, hc, hiddenSize)
+			barrier()
+		}
 	}
 
-	// 5. Extract last token's multi-stream residual [1, hcDim]
-	lastResHC := resHCPtr
-	if seqLen > 1 {
-		lastResHC = tensor.DevicePtrOffset(resHCPtr, uintptr((seqLen-1)*hcDim*4))
+	// 5. Select multi-stream residual for final head (all positions for speculative verify, last token otherwise)
+	headRows := 1
+	headResHC := resHCPtr
+	if allPositions {
+		headRows = seqLen
+	} else if seqLen > 1 {
+		headResHC = tensor.DevicePtrOffset(resHCPtr, uintptr((seqLen-1)*hcDim*4))
 	}
 
-	// 6. Final Hyper-Connection head mixer (replaces output_norm; no inject) -> mixedBuf [1, hiddenSize]
-	runHCMix(lastResHC, m.OutputHCNorm, tensor.Tensor{}, m.OutputHCDown, tensor.Tensor{}, m.OutputHCUp, 1, false)
+	// 6. Final Hyper-Connection head mixer (replaces output_norm; no inject) -> mixedBuf [headRows, hiddenSize]
+	runHCMix(headResHC, m.OutputHCNorm, tensor.Tensor{}, m.OutputHCDown, tensor.Tensor{}, m.OutputHCUp, headRows, false, xnReady, false)
 
-	// 7. Compute Logits [1, vocabSize] using output.weight (Q8_0)
-	logitsPtr, err := arena.Alloc(vocabSize * 4)
-	if err != nil {
-		return tensor.Tensor{}, 0, err
+	// 7. Compute Logits [headRows, vocabSize] using output.weight (Q8_0)
+	var logitsPtr tensor.DevicePtr
+	if allPositions {
+		// Qwen 4's inference arena is sized for [1, vocabSize]; allocate multi-row logits from backend pool.
+		if greedy {
+			logitsPtr = allocTemp(headRows * vocabSize * 4)
+		} else {
+			logitsPtr = m.backend.Alloc(headRows * vocabSize * 4)
+		}
+	} else {
+		logitsPtr, err = arena.Alloc(vocabSize * 4)
+		if err != nil {
+			return tensor.Tensor{}, 0, nil, err
+		}
 	}
-	logits := tensor.NewTensor(tensor.NewShape(1, vocabSize), m.config.DType, logitsPtr)
-	m.outputHeadMatMul(mixedBuf, logitsPtr, 1, vocabSize, hiddenSize)
+	logits := tensor.NewTensor(tensor.NewShape(headRows, vocabSize), m.config.DType, logitsPtr)
+	m.outputHeadMatMul(mixedBuf, logitsPtr, headRows, vocabSize, hiddenSize)
 
 	// 8. Optional fused GPU Argmax inside the same command buffer
 	type batchedArgmax interface {
 		ArgmaxBatched(input tensor.DevicePtr, n int)
 		ReadArgmaxResult() int
 	}
+	type batchedRowsArgmax interface {
+		ArgmaxRowsBatched(input tensor.DevicePtr, rows, n int)
+		ReadArgmaxRowsResult(rows int) []int
+	}
 	var greedyToken int
+	var greedyTokens []int
 	usedBatchedArgmax := false
+	usedBatchedRows := false
 	if greedy {
-		if ba, ok := m.backend.(batchedArgmax); ok {
+		if allPositions {
+			if ba, ok := m.backend.(batchedRowsArgmax); ok {
+				barrier()
+				ba.ArgmaxRowsBatched(logitsPtr, headRows, vocabSize)
+				usedBatchedRows = true
+			}
+		} else if ba, ok := m.backend.(batchedArgmax); ok {
 			barrier()
 			ba.ArgmaxBatched(logitsPtr, vocabSize)
 			usedBatchedArgmax = true
@@ -564,7 +796,32 @@ func (m *ModelRuntime) decodeQwen4WithGPUKV(tokens []int, pos int, greedy bool) 
 	m.backend.Sync()
 
 	if greedy {
-		if usedBatchedArgmax {
+		if allPositions {
+			if usedBatchedRows {
+				greedyTokens = m.backend.(batchedRowsArgmax).ReadArgmaxRowsResult(headRows)
+			} else {
+				greedyTokens = make([]int, headRows)
+				rowBytes := vocabSize * 4
+				buf := make([]byte, rowBytes)
+				for r := 0; r < headRows; r++ {
+					rowPtr := tensor.DevicePtrOffset(logitsPtr, uintptr(r*rowBytes))
+					m.backend.ToHost(buf, rowPtr)
+					bestIdx := 0
+					bestVal := float32(-math.MaxFloat32)
+					for j := 0; j < vocabSize; j++ {
+						v := math.Float32frombits(binary.LittleEndian.Uint32(buf[j*4:]))
+						if v > bestVal {
+							bestVal = v
+							bestIdx = j
+						}
+					}
+					greedyTokens[r] = bestIdx
+				}
+			}
+			if len(greedyTokens) > 0 {
+				greedyToken = greedyTokens[len(greedyTokens)-1]
+			}
+		} else if usedBatchedArgmax {
 			greedyToken = m.backend.(batchedArgmax).ReadArgmaxResult()
 		} else if am, ok := m.backend.(backend.ArgmaxOps); ok {
 			greedyToken = am.Argmax(logitsPtr, vocabSize)
@@ -582,5 +839,5 @@ func (m *ModelRuntime) decodeQwen4WithGPUKV(tokens []int, pos int, greedy bool) 
 		}
 	}
 
-	return logits, greedyToken, nil
+	return logits, greedyToken, greedyTokens, nil
 }

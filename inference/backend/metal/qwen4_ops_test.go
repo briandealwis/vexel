@@ -4,9 +4,11 @@ package metal_test
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math"
 	"math/rand"
 	"testing"
+	"time"
 	"unsafe"
 
 	"vexel/inference/backend/cpu"
@@ -300,5 +302,161 @@ func TestQwen4OpsParity(t *testing.T) {
 				t.Fatalf("DilatedCausalConv1dSiLU state seqLen=%d maxDiff=%g", seqLen, d)
 			}
 		})
+	}
+}
+
+func TestQwen4KernelBandwidths(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping benchmark in short mode")
+	}
+	mb, err := metal.NewBackend(0)
+	if err != nil {
+		t.Fatalf("metal.NewBackend: %v", err)
+	}
+	defer mb.Close()
+
+	bench := func(name string, weightBytes int64, callsPerTok int, fn func()) {
+		// Warmup
+		mb.BeginBatch()
+		fn()
+		mb.EndBatch()
+		mb.Sync()
+
+		iters := 20
+		t0 := time.Now()
+		mb.BeginBatch()
+		for i := 0; i < iters; i++ {
+			fn()
+			mb.MemoryBarrier()
+		}
+		mb.EndBatch()
+		mb.Sync()
+		dt := time.Since(t0) / time.Duration(iters)
+		bw := float64(weightBytes) / dt.Seconds() / 1e9
+		perTokMs := float64(dt.Microseconds()*int64(callsPerTok)) / 1000.0
+		t.Logf("%-40s %7.1f us/call | %6.1f GB/s | x%2d = %5.2f ms/tok", name, float64(dt.Nanoseconds())/1000.0, bw, callsPerTok, perTokMs)
+	}
+
+	// Q8_0 MatVec (M=1) at exact Qwen 4 shapes
+	q8Shapes := []struct {
+		name  string
+		n, k  int
+		calls int
+	}{
+		{"Q8_0 attn_qkv_gate (12288x2048)", 12288, 2048, 30},
+		{"Q8_0 ssm_out/attn_o (2048x4096)", 2048, 4096, 40},
+		{"Q8_0 attn_q (8192x2048)", 8192, 2048, 10},
+		{"Q8_0 lm_head (248320x2048)", 248320, 2048, 1},
+		{"Q8_0 hc_attn_down_inj (260x8192)", 260, 8192, 40},
+		{"Q8_0 hc_attn_up (8192x256)", 8192, 256, 40},
+		{"Q8_0 shexp_gate/up (512x2048)", 512, 2048, 80},
+		{"Q8_0 shexp_down (2048x512)", 2048, 512, 40},
+	}
+	for _, s := range q8Shapes {
+		wBytes := int64(s.n) * int64(s.k/32) * 34
+		x := mb.Alloc(s.k * 4)
+		w := mb.Alloc(int(wBytes))
+		out := mb.Alloc(s.n * 4)
+		bench(s.name, wBytes, s.calls, func() {
+			mb.MatMulQ8_0(x, w, out, 1, s.n, s.k)
+		})
+		mb.Free(x); mb.Free(w); mb.Free(out)
+	}
+
+	// BF16 MatVec (M=1) at exact Qwen 4 shapes
+	bfShapes := []struct {
+		name  string
+		n, k  int
+		calls int
+	}{
+		{"BF16 hc_ffn_down_inj (260x8192)", 260, 8192, 41},
+		{"BF16 hc_ffn_up (8192x256)", 8192, 256, 41},
+		{"BF16 ssm_beta_alpha (64x2048)", 64, 2048, 30},
+	}
+	for _, s := range bfShapes {
+		wBytes := int64(s.n) * int64(s.k) * 2
+		x := mb.Alloc(s.k * 4)
+		w := mb.Alloc(int(wBytes))
+		out := mb.Alloc(s.n * 4)
+		bench(s.name, wBytes, s.calls, func() {
+			mb.MatMulBF16(x, w, out, 1, s.n, s.k)
+		})
+		mb.Free(x); mb.Free(w); mb.Free(out)
+	}
+
+	// MoE Q4_K active-8 experts (E=256, K=8, nIn=2048, nFF=512)
+	{
+		nExp, topK, nIn, nFF := 16, 8, 2048, 512
+		x := mb.Alloc(nIn * 4)
+		gate := mb.Alloc(nExp * nFF * (nIn / 256) * 144)
+		up := mb.Alloc(nExp * nFF * (nIn / 256) * 144)
+		down := mb.Alloc(nExp * nIn * (nFF / 256) * 144)
+		idxBytes := make([]byte, topK*4)
+		for k := 0; k < topK; k++ {
+			binary.LittleEndian.PutUint32(idxBytes[k*4:], uint32(k*2))
+		}
+		idx := mb.Alloc(len(idxBytes))
+		mb.ToDevice(idx, idxBytes)
+		ewVals := []float32{0.2, 0.15, 0.15, 0.1, 0.1, 0.1, 0.1, 0.1}
+		ew := mb.Alloc(len(ewVals) * 4)
+		mb.ToDevice(ew, unsafe.Slice((*byte)(unsafe.Pointer(&ewVals[0])), len(ewVals)*4))
+		hid := mb.Alloc(topK * nFF * 4)
+		out := mb.Alloc(nIn * 4)
+		guBytes := int64(2) * int64(topK) * int64(nFF) * int64(nIn/256) * 144
+		dnBytes := int64(topK) * int64(nIn) * int64(nFF/256) * 144
+		bench("Q4_K MoE GateUpSiLU (8x512x2048)", guBytes, 40, func() {
+			mb.MoEExpertGateUpSiLU_Q4K(x, gate, up, idx, hid, 1, topK, nIn, nFF)
+		})
+		bench("Q4_K MoE DownAccum (8x2048x512)", dnBytes, 40, func() {
+			mb.MoEExpertDownWeightedAccum_Q4K(hid, down, idx, ew, out, 1, topK, nFF, nIn)
+		})
+		mb.Free(x); mb.Free(gate); mb.Free(up); mb.Free(down)
+		mb.Free(idx); mb.Free(ew); mb.Free(hid); mb.Free(out)
+	}
+
+	// F32 MoE router (256x2048) M=1 and M=5
+	for _, m := range []int{1, 5} {
+		wBytes := int64(256) * 2048 * 4
+		x := mb.Alloc(m * 2048 * 4)
+		w := mb.Alloc(int(wBytes))
+		out := mb.Alloc(m * 256 * 4)
+		bench(fmt.Sprintf("F32 moe_router M=%d (256x2048)", m), wBytes, 40, func() {
+			mb.MatMulTransposed(x, w, out, m, 256, 2048)
+		})
+		mb.Free(x); mb.Free(w); mb.Free(out)
+	}
+
+	// Q8_0 lm_head M=5 (248320x2048)
+	{
+		m := 5
+		wBytes := int64(248320) * int64(2048/32) * 34
+		x := mb.Alloc(m * 2048 * 4)
+		w := mb.Alloc(int(wBytes))
+		out := mb.Alloc(m * 248320 * 4)
+		bench("Q8_0 lm_head M=5 (248320x2048)", wBytes, 1, func() {
+			mb.MatMulQ8_0(x, w, out, m, 248320, 2048)
+		})
+		mb.Free(x); mb.Free(w); mb.Free(out)
+	}
+
+	// Q8_0 and BF16 Prefill (M=24)
+	for _, m := range []int{5, 24} {
+		wBytes := int64(12288) * int64(2048/32) * 34
+		x := mb.Alloc(m * 2048 * 4)
+		w := mb.Alloc(int(wBytes))
+		out := mb.Alloc(m * 12288 * 4)
+		bench(fmt.Sprintf("Q8_0 prefill M=%d (12288x2048)", m), wBytes, 30, func() {
+			mb.MatMulQ8_0(x, w, out, m, 12288, 2048)
+		})
+		mb.Free(x); mb.Free(w); mb.Free(out)
+
+		bfBytes := int64(8192) * 256 * 2
+		bx := mb.Alloc(m * 256 * 4)
+		bw := mb.Alloc(int(bfBytes))
+		bout := mb.Alloc(m * 8192 * 4)
+		bench(fmt.Sprintf("BF16 prefill M=%d (8192x256)", m), bfBytes, 41, func() {
+			mb.MatMulBF16(bx, bw, bout, m, 8192, 256)
+		})
+		mb.Free(bx); mb.Free(bw); mb.Free(bout)
 	}
 }

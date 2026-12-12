@@ -90,7 +90,13 @@ Generate flags:
 ./vexel --stats --speculative --model models/qwen-3.5/Qwen3.5-0.8B-Q4_0.gguf generate \
   --prompt "How's it going?" --max-tokens 100 --temperature 0
 
-# External draft model speculation
+# External draft model speculation (Qwen 3.5-0.8B and Qwen 4 35B-A3B share an identical 248,320-token vocabulary)
+./vexel --stats \
+  --model models/Qwen4-35B-GGUF/Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf \
+  --draft-model models/qwen-3.5/Qwen3.5-0.8B-Q4_0.gguf \
+  generate --prompt "Write a Go function to compute the Fibonacci sequence iteratively:" --max-tokens 64
+
+# External draft model speculation (LLaMA family)
 ./vexel --stats \
   --model models/llama-2-7b-chat.Q4_0.gguf \
   --draft-model models/tinyllama-1.1b-chat-v1.0.Q4_0.gguf \
@@ -258,19 +264,23 @@ Measured warm with greedy decoding (`--temperature 0`) using native Metal 4:
 | Qwen3.5-0.8B Q4_0 (structured edit, 120 tok) | Metal 4 + `--speculative` | 87.5 ms (800 tok/s) | 232–460 ms (**258–512 tok/s**) | 372–613 ms |
 | LLaMA 2 7B Q4_0 (64 tok, warm) | Metal 4 | 47.9–379 ms (104–338 tok/s)* | 1941.6 ms (32.4 tok/s, 77% BW) | 2242.5 ms (`load: 97.9 ms`) |
 | LLaMA 2 7B Q4_0 (prose, 64 tok) | Metal 4 + `--draft-model` TinyLlama-1.1B | 315.1 ms (41.3 tok/s) | 1433.2 ms (**44.0 tok/s**) | 2266.5 ms |
-| Qwen 4 35B-A3B Q4_K (3-shard 30.6 GB, 64 tok, warm) | Metal 4 | 1250.7 ms (19.2 tok/s @ 24 tok) | 3178.6 ms (**19.8–20.6 tok/s**) | 4591 ms (`load: 42–55 ms`) |
+| Qwen 4 35B-A3B Q4_K (3-shard 30.6 GB, 64 tok, warm) | Metal 4 | 642.6 ms (18.7–27.8 tok/s @ 12–20 tok) | 2091 ms (**28.5–30.7 tok/s**) | 2780 ms (`load: 44–48 ms`) |
+| Qwen 4 35B-A3B Q4_K (JSON edit, 96 tok) | Metal 4 | 1221.9 ms (**91.7 tok/s** @ 112 tok) | 3093 ms (**30.7 tok/s**) | 4364 ms |
+| Qwen 4 35B-A3B Q4_K (JSON edit, 96 tok) | Metal 4 + `--speculative` | 1396.0 ms (80.2 tok/s @ 112 tok) | 1868 ms (**50.9 tok/s**, 84% acc; 65.7 tok/s on Metal 3) | 3310 ms |
+| Qwen 4 35B-A3B Q4_K (JSON edit, 96 tok) | Metal 4 + `--draft-model` Qwen3.5-0.8B | 843.8 ms (**132.7 tok/s** @ 112 tok) | 2235 ms (**42.5 tok/s**, 90% acc) | 3845 ms |
 
 *\*Warm `TestThroughputPrefill` on LLaMA 2 7B Q4_0: 104.3 tok/s @ 5 tok, 311.0 tok/s @ 32 tok, 337.7 tok/s @ 128 tok.*
 
 **Head-to-head vs pre-optimization baselines (same M3 Pro):**
+- **Qwen 4 35B-A3B Q4_K (`a9e2314` → optimized Metal 4):** Pure decode `19.8–20.6 → 28.5–30.7 tok/s` (**1.45–1.55×**, ~75% of 150 GB/s UMA roofline on 3.31 GB active weights/tok), prefill `19.2 → 91.7–132.7 tok/s` (**4.8–6.9×** @ 112 tok), 64-tok CLI wall time `4.59 s → 2.78 s` (**1.65×**), and **`42.5–50.9 tok/s`** (**2.1–2.5×** on Metal 4; up to **65.7 tok/s / 3.3×** on Metal 3) with lossless speculative decoding (`--draft-model Qwen3.5-0.8B` or `--speculative`).
 - **LLaMA 2 7B Q4_0 (`53db876` → Metal 4):** Model load `~1,030 ms → 97.9 ms` (**10.5× faster**), prefill 5 tok `46.5 → 104.3 tok/s` (**2.24×**), prefill 32 tok `216.5 → 311.0 tok/s` (**1.44×**), decode `32.0 → 32.5 tok/s` with p99 latency `35.97 → 31.73 ms` (`-12%`), CLI 64-token wall time `3.12 s → 2.31 s` (**1.35×**).
 - **Qwen 3.5-0.8B Q4_0 (`8c4ff30` → Metal 4):** 20-token wall time `~1.73 s → 0.19 s` (**~9.1× faster**), prefill `123 → 261 tok/s` (**2.12×**), decode `129 → 184.8 tok/s` (**1.43×**; **247.7 tok/s / 1.94×** on 100 tok with `--speculative`).
 
 **Key optimizations:**
-- **Zero-copy mmap startup (~44 ms on 0.8B, ~98 ms on 7B):** Buffered single-pass GGUF parsing, `newBufferWithBytesNoCopy` with parallel page prefaulting, overlapped Metal + tokenizer initialization, and lazy compilation of non-core compute pipelines.
+- **Zero-copy mmap startup (~44 ms on 0.8B / 35B-A3B, ~98 ms on 7B):** Buffered single-pass GGUF parsing, `newBufferWithBytesNoCopy` with parallel page prefaulting, overlapped Metal + tokenizer initialization, and compact lazy/prewarmed compute pipeline batches.
 - **Native Metal 4 execution engine:** Double-buffered `MTL4CommandAllocator` / `MTL4CommandBuffer` slots, `MTL4ArgumentTable` GPU virtual address binding, unified compute+blit `MTL4ComputeCommandEncoder` (eliminating encoder switches and fences), untracked buffers via `MTLResidencySet`, and `MTLSharedEvent` synchronization.
-- **Hardware 8×8 MMA & fused kernels:** `simdgroup_matrix` small-`M` (`2 <= M <= 8`) kernels for `Q4_0` and `Q6_K` (~97 GB/s effective weight bandwidth on 248K-vocab `Q6_K` `lm_head`, flat from `M=2` to `M=8`), fused RMSNorm+QKV+gate and FP16-state Gated DeltaNet kernels, and GPU-side argmax.
-- **Lossless speculative decoding:** Zero-extra-model n-gram / prompt-lookup drafting (`--speculative`) and draft-model drafting (`--draft-model`), with O(1) GPU state checkpoint/rollback for hybrid DeltaNet layers and 100% byte-exact greedy output.
+- **Hardware 8×8 MMA & fused kernels:** `simdgroup_matrix` MMA prefill (`Q4_0`, `Q8_0`, `BF16`), vectorized small-`M` (`2 <= M <= 8`) kernels (`Q4_0`, `Q6_K`, `Q8_0`, `BF16`, `F32`), vectorized `Q4_K` sparse MoE expert kernels, fused Hyper-Connection (`HCCombine+GroupedRMSNorm`, `HCUp+SigmoidMean`), fused RMSNorm+QKV+gate, FP16-state Gated DeltaNet decode, and GPU-side argmax.
+- **Lossless speculative decoding:** Zero-extra-model n-gram / prompt-lookup drafting (`--speculative`) and external draft-model drafting (`--draft-model`) on an isolated child Metal backend/residency set, with O(1) GPU state checkpoint/rollback for hybrid DeltaNet and Qwen 4 PLE layers.
 
 ### Competitive Benchmarks (Apple M3 Max, 128 GB, 400 GB/s UMA — LLaMA 2 7B)
 

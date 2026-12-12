@@ -251,8 +251,8 @@ func (m *ModelRuntime) DecodeStep(inputs BatchRuntimeInputs) (tensor.Tensor, err
 		debugTensor("After Embedding", m.backend, statePtr, batchSize*hiddenSize)
 	}
 
-	// 4. Allocate Scratch for Layers
-	scratchBytes := m.config.ScratchBytes(batchSize)
+	// 4. Allocate Scratch for Layers (excludes logits, which are allocated separately)
+	scratchBytes := m.config.BlockScratchBytes(batchSize)
 	scratchPtr, err := allocPtr(int(scratchBytes))
 	if err != nil {
 		return tensor.Tensor{}, err
@@ -390,8 +390,8 @@ func (m *ModelRuntime) DecodeWithPagedKV(tokens []int, seqID int64, pos int) (te
 	m.embedTokens(tokenPtr, batchSize, statePtr, vocabSize, hiddenSize)
 	m.backend.Sync() // Wait for embedding before layers read state
 
-	// 4. Allocate Scratch for Layers
-	scratchBytes := m.config.ScratchBytes(batchSize)
+	// 4. Allocate Scratch for Layers (excludes logits, which are allocated separately)
+	scratchBytes := m.config.BlockScratchBytes(batchSize)
 	// Add extra space for full KV sequences from cache
 	maxKVLen := pos + batchSize
 	kvHeadDim := m.config.NumKeyValueHeads * m.config.EffectiveHeadDim()
@@ -513,25 +513,17 @@ func (m *ModelRuntime) decodeWithGPUKV(tokens []int, pos int, greedy bool) (tens
 	}
 	state := tensor.NewTensor(tensor.NewShape(batchSize, hiddenSize), m.config.DType, statePtr)
 
-	// 3. Embedding Lookup
-	m.embedTokens(tokenPtr, batchSize, statePtr, vocabSize, hiddenSize)
-	if debugDecode {
-		m.backend.Sync()
-		debugTensor("[GPU] After Embedding", m.backend, statePtr, batchSize*hiddenSize)
-	}
-
-	// 4. Allocate Scratch for Layers
-	scratchBytes := m.config.ScratchBytes(batchSize)
+	// 3. Allocate Scratch for Layers (excludes logits, which are allocated separately)
+	scratchBytes := m.config.BlockScratchBytes(batchSize)
 	scratchPtr, err := allocPtr(int(scratchBytes))
 	if err != nil {
 		return tensor.Tensor{}, 0, err
 	}
 	scratch := tensor.NewTensor(tensor.NewShape(int(scratchBytes/4)), m.config.DType, scratchPtr)
 
-	// 5. Layer Loop using ExecuteWithGPUKV
-	// Cross-layer batching: wrap all layers in a single command buffer.
+	// 4. Cross-layer batching: wrap embedding + all layers + output head in a single CB.
 	// Per-layer BeginBatch/EndBatch calls become nested (refcounted) no-ops,
-	// and the entire forward pass uses one CB with memory barriers between layers.
+	// and the entire forward pass uses one CB with memory barriers between stages.
 	batcher, hasBatcher := m.backend.(backend.Batcher)
 	inBatch := false
 	if hasBatcher && !cachedGPUProfile {
@@ -542,6 +534,16 @@ func (m *ModelRuntime) decodeWithGPUKV(tokens []int, pos int, greedy bool) (tens
 				batcher.EndBatch()
 			}
 		}()
+	}
+
+	// 5. Embedding Lookup (inside the single forward-pass command buffer)
+	m.embedTokens(tokenPtr, batchSize, statePtr, vocabSize, hiddenSize)
+	if inBatch {
+		batcher.MemoryBarrier()
+	}
+	if debugDecode {
+		m.backend.Sync()
+		debugTensor("[GPU] After Embedding", m.backend, statePtr, batchSize*hiddenSize)
 	}
 
 	// Timing: mark end of setup, start of layer loop
@@ -585,8 +587,14 @@ func (m *ModelRuntime) decodeWithGPUKV(tokens []int, pos int, greedy bool) (tens
 		// Prefill: extract last token's hidden state
 		lastStatePtr = m.backend.Alloc(hiddenSize * 4)
 		if copier, ok := m.backend.(backend.BufferCopier); ok {
+			if inBatch {
+				batcher.MemoryBarrier()
+			}
 			srcOffset := (batchSize - 1) * hiddenSize * 4
 			copier.CopyBuffer(statePtr, srcOffset, lastStatePtr, 0, hiddenSize*4)
+			if inBatch {
+				batcher.MemoryBarrier()
+			}
 		} else if statePtr.Location() == tensor.CPU {
 			lastStatePtr = tensor.DevicePtrOffset(statePtr, uintptr((batchSize-1)*hiddenSize*4))
 		} else {
@@ -762,8 +770,14 @@ func (m *ModelRuntime) DecodeEarlyExit(tokens []int, pos int, maxLayers int) (te
 	} else {
 		lastStatePtr = m.backend.Alloc(hiddenSize * 4)
 		if copier, ok := m.backend.(backend.BufferCopier); ok {
+			if inBatch {
+				batcher.MemoryBarrier()
+			}
 			srcOffset := (batchSize - 1) * hiddenSize * 4
 			copier.CopyBuffer(statePtr, srcOffset, lastStatePtr, 0, hiddenSize*4)
+			if inBatch {
+				batcher.MemoryBarrier()
+			}
 		} else if statePtr.Location() == tensor.CPU {
 			lastStatePtr = tensor.DevicePtrOffset(statePtr, uintptr((batchSize-1)*hiddenSize*4))
 		} else {
@@ -986,8 +1000,8 @@ func (m *ModelRuntime) DecodeWithGPUKVAndHidden(tokens []int, pos int) (logits t
 	// 3. Embedding Lookup
 	m.embedTokens(tokenPtr, batchSize, statePtr, vocabSize, hiddenSize)
 
-	// 4. Allocate Scratch for Layers
-	scratchBytes := m.config.ScratchBytes(batchSize)
+	// 4. Allocate Scratch for Layers (excludes logits, which are allocated separately)
+	scratchBytes := m.config.BlockScratchBytes(batchSize)
 	scratchPtr, err := allocPtr(int(scratchBytes))
 	if err != nil {
 		return tensor.Tensor{}, nil, err
@@ -1022,8 +1036,14 @@ func (m *ModelRuntime) DecodeWithGPUKVAndHidden(tokens []int, pos int) (logits t
 	} else {
 		lastStatePtr = m.backend.Alloc(hiddenSize * 4)
 		if copier, ok := m.backend.(backend.BufferCopier); ok {
+			if inBatch {
+				batcher.MemoryBarrier()
+			}
 			srcOffset := (batchSize - 1) * hiddenSize * 4
 			copier.CopyBuffer(statePtr, srcOffset, lastStatePtr, 0, hiddenSize*4)
+			if inBatch {
+				batcher.MemoryBarrier()
+			}
 		} else {
 			return tensor.Tensor{}, nil, fmt.Errorf("backend doesn't support BufferCopier interface")
 		}
@@ -1072,6 +1092,9 @@ func (m *ModelRuntime) DecodeWithGPUKVAndHidden(tokens []int, pos int) (logits t
 // - etc.
 // - logits[K] is for sampling a new token after all drafts are accepted
 func (m *ModelRuntime) VerifySpeculative(tokens []int, pos int) (tensor.Tensor, error) {
+	if m.config.HasHyperConnections() {
+		return m.verifyQwen4Speculative(tokens, pos)
+	}
 	seqLen := len(tokens)
 	if seqLen == 0 {
 		return tensor.Tensor{}, nil
@@ -1123,7 +1146,7 @@ func (m *ModelRuntime) VerifySpeculative(tokens []int, pos int) (tensor.Tensor, 
 	m.embedTokens(tokenPtr, seqLen, statePtr, vocabSize, hiddenSize)
 
 	// 4. Allocate scratch tensor
-	scratchPtr, err := allocPtr(int(m.config.ScratchBytes(seqLen)))
+	scratchPtr, err := allocPtr(int(m.config.BlockScratchBytes(seqLen)))
 	if err != nil {
 		return tensor.Tensor{}, err
 	}
@@ -1181,6 +1204,9 @@ func (m *ModelRuntime) VerifySpeculative(tokens []int, pos int) (tensor.Tensor, 
 // greedy argmax tokens for all len(tokens) positions on GPU inside a single command buffer.
 // Caller must invoke CommitSpeculative(acceptedIdx, len(tokens), pos+acceptedIdx+1) afterward.
 func (m *ModelRuntime) VerifySpeculativeGreedy(tokens []int, pos int) ([]int, error) {
+	if m.config.HasHyperConnections() {
+		return m.verifyQwen4SpeculativeGreedy(tokens, pos)
+	}
 	seqLen := len(tokens)
 	if seqLen == 0 {
 		return nil, nil
@@ -1222,7 +1248,7 @@ func (m *ModelRuntime) VerifySpeculativeGreedy(tokens []int, pos int) ([]int, er
 	state := tensor.NewTensor(tensor.NewShape(seqLen, hiddenSize), m.config.DType, statePtr)
 	m.embedTokens(tokenPtr, seqLen, statePtr, vocabSize, hiddenSize)
 
-	scratchPtr, err := arena.Alloc(int(m.config.ScratchBytes(seqLen)))
+	scratchPtr, err := arena.Alloc(int(m.config.BlockScratchBytes(seqLen)))
 	if err != nil {
 		return nil, err
 	}
@@ -1368,7 +1394,7 @@ func (m *ModelRuntime) VerifySpeculativeWithHidden(tokens []int, pos int) (tenso
 	m.embedTokens(tokenPtr, seqLen, statePtr, vocabSize, hiddenSize)
 
 	// 4. Allocate scratch tensor
-	scratchPtr, err := allocPtr(int(m.config.ScratchBytes(seqLen)))
+	scratchPtr, err := allocPtr(int(m.config.BlockScratchBytes(seqLen)))
 	if err != nil {
 		return tensor.Tensor{}, nil, err
 	}

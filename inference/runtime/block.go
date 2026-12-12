@@ -1975,6 +1975,10 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 					qtPtr := tensor.DevicePtrOffset(qF16Ptr, uintptr(t)*qTokBytes)
 					outtPtr := tensor.DevicePtrOffset(attnOutF16Ptr, uintptr(t)*qTokBytes)
 					b.fp16Ops.SDPAF16(qtPtr, fullKPtr, fullVPtr, outtPtr, startPos+t+1, numHeads, numKVHeads, headDim, scale, gpuCache.KVHeadStride())
+					if startPos+t+1 > 64 && t+1 < seqLen {
+						// SDPAF16 uses shared NWG partials/counters buffers when kvLen > 64.
+						barrier()
+					}
 				}
 				barrier()
 				b.fp16Ops.ConvertF16ToF32(attnOutF16Ptr, attnOutPtr, qSize)

@@ -64,10 +64,16 @@ type Backend struct {
 	library      unsafe.Pointer
 	residencySet unsafe.Pointer
 	deviceID     int
+	sharedDevice bool // true for child backends that share device/library/pipelines with a parent
 
-	// Lazy compilation for non-core pipelines (Q4_K, BF16, GELU, training, legacy variants)
+	// Lazy compilation for non-core pipelines (Q4_K, GELU, training, legacy variants)
 	extraPipeOnce  sync.Once
 	extraPipeSpecs []pipeEntry
+
+	// Compact lazy batch for BF16 / F32 matmul / Deinterleave2Way (used by Qwen 4 without
+	// compiling 90+ legacy pipelines on first prefill).
+	bf16F32PipeOnce  sync.Once
+	bf16F32PipeSpecs []pipeEntry
 
 	// Lazy compilation for Qwen 4 (qwen4exp) pipelines (HC, MoE Q4_K, PLE)
 	qwen4PipeOnce sync.Once
@@ -90,6 +96,7 @@ type Backend struct {
 
 	// Cached pipeline states
 	matmulPipeline              unsafe.Pointer // For matmul_transposed_f32 (C = A @ B^T)
+	matmulSmallMPipeline        unsafe.Pointer // For matmul_transposed_smallm_f32 (M=2..8, K%4==0)
 	matmulNonTransposedPipeline unsafe.Pointer // For matmul_f32 (C = A @ B)
 	matvecPipeline              unsafe.Pointer
 	matvecQ4Pipeline            unsafe.Pointer
@@ -197,11 +204,19 @@ type Backend struct {
 
 	// Q8_0 Matmul pipelines (for weight matrices)
 	matvecQ8_0NR2Pipeline       unsafe.Pointer
+	matvecQ8_0V2NR1Pipeline     unsafe.Pointer
+	matvecQ8_0V2Pipeline        unsafe.Pointer
+	matvecQ8_0V2NR4Pipeline     unsafe.Pointer
+	matmulQ8_0SimdgroupPipeline unsafe.Pointer
 	matmulQ8_0BatchedPipeline   unsafe.Pointer
 
 	// BF16 Matmul pipelines (for weight matrices in BFloat16 format)
-	matvecBF16NR2Pipeline     unsafe.Pointer
-	matmulBF16BatchedPipeline unsafe.Pointer
+	matvecBF16NR2Pipeline       unsafe.Pointer
+	matvecBF16V2Pipeline        unsafe.Pointer
+	matvecBF16V2NR1Pipeline     unsafe.Pointer
+	matmulBF16SmallMPipeline    unsafe.Pointer
+	matmulBF16SimdgroupPipeline unsafe.Pointer
+	matmulBF16BatchedPipeline   unsafe.Pointer
 
 	// Training pipelines (for Medusa heads)
 	reluInplacePipeline         unsafe.Pointer
@@ -313,11 +328,62 @@ func NewBackend(deviceID int) (*Backend, error) {
 		return nil, fmt.Errorf("failed to compile Metal shaders")
 	}
 
+	coreEntries, bf16F32Entries, extraEntries := b.pipelineEntries()
+	b.bf16F32PipeSpecs = bf16F32Entries
+	b.extraPipeSpecs = extraEntries
+	b.compilePipelineBatch(coreEntries)
+	if testing.Testing() {
+		b.ensureBF16F32Pipelines()
+		b.ensureExtraPipelines()
+	}
+
+	return b, nil
+}
+
+// NewChildBackend creates a lightweight sibling Metal backend that shares the parent's
+// MTLDevice, compiled MTLLibrary, and already-compiled compute pipelines, while owning
+// its own command queue, MTLResidencySet, buffer pool, and scratch allocator.
+// This decouples a small draft model's residency set (~0.5 GB) from a large target model's
+// residency set (~20+ GB) with zero shader recompilation overhead.
+// Caller must Close() the child before closing the parent.
+func (b *Backend) NewChildBackend() (*Backend, error) {
+	child := &Backend{
+		deviceID:     b.deviceID,
+		device:       b.device,
+		library:      b.library,
+		sharedDevice: true,
+		pool:         newBufferPool(),
+		liveBuffers:  make(map[unsafe.Pointer]struct{}),
+		profiler:     NewDispatchProfiler(),
+	}
+	child.queue = C.metal_create_command_queue(b.device)
+	if child.queue == nil {
+		return nil, fmt.Errorf("failed to create child command queue")
+	}
+	child.residencySet = C.metal_create_residency_set(b.device, child.queue)
+
+	parentCore, parentBF, parentExtra := b.pipelineEntries()
+	childCore, childBF, childExtra := child.pipelineEntries()
+	for i := range childCore {
+		*childCore[i].dst = *parentCore[i].dst
+	}
+	for i := range childBF {
+		*childBF[i].dst = *parentBF[i].dst
+	}
+	for i := range childExtra {
+		*childExtra[i].dst = *parentExtra[i].dst
+	}
+	child.bf16F32PipeSpecs = childBF
+	child.extraPipeSpecs = childExtra
+	return child, nil
+}
+
+func (b *Backend) pipelineEntries() (coreEntries, bf16F32Entries, extraEntries []pipeEntry) {
 	// Core pipelines compiled eagerly in parallel (~36 pipelines covering Qwen 3.5,
 	// LLaMA-2/3 Q4_0/Q4_1/Q5_K/Q6_K/Q8_0 decode & prefill, FP16 KV cache, argmax).
 	// Remaining ~100 pipelines (Q4_K, BF16, GELU, training, legacy benchmark variants)
 	// are compiled lazily on first use in production (and eagerly under `go test`).
-	coreEntries := []pipeEntry{
+	coreEntries = []pipeEntry{
 		{&b.matvecQ4V2Pipeline, "matvec_q4_0_v2_f32", 2, 64, 0x2},
 		{&b.matvecQ4V2AddPipeline, "matvec_q4_0_v2_add_f32", 2, 64, 0x2},
 		{&b.matvecQ4V2Add2Pipeline, "matvec_q4_0_v2_add2_f32", 2, 64, 0x2},
@@ -340,7 +406,11 @@ func NewBackend(deviceID int) (*Backend, error) {
 		{&b.matvecQ6KNR2Pipeline, "matvec_q6k_nr2_f32", 2, 256, 0x2},
 		{&b.matmulQ6KSmallMPipeline, "matmul_q6k_smallm_f32", 2, 64, 0x2},
 		{&b.matvecQ8_0NR2Pipeline, "matvec_q8_0_nr2_f32", 2, 256, 0x2},
+		{&b.matvecQ8_0V2NR1Pipeline, "matvec_q8_0_v2_nr1_f32", 2, 64, 0x2},
+		{&b.matvecQ8_0V2Pipeline, "matvec_q8_0_v2_f32", 2, 64, 0x2},
+		{&b.matvecQ8_0V2NR4Pipeline, "matvec_q8_0_v2_nr4_f32", 2, 64, 0x2},
 		{&b.matmulQ8_0SmallMPipeline, "matmul_q8_0_smallm_f32", 2, 64, 0x2},
+		{&b.matmulQ8_0SimdgroupPipeline, "matmul_q8_0_simdgroup_f32", 1, 128, 0x2},
 		{&b.matmulQ8_0BatchedPipeline, "matmul_q8_0_batched_f32", 0, 0, 0x2},
 		{&b.rmsnormPipeline, "rmsnorm_f32", 0, 0, 0},
 		{&b.ropeGQAPipeline, "rope_gqa_f32", 0, 0, 0},
@@ -365,12 +435,27 @@ func NewBackend(deviceID int) (*Backend, error) {
 		{&b.deltaNetFusedRMSNormQKVGatePipeline, "matvec_deltanet_fused_rmsnorm_qkv_gate_f32", 2, 128, 0xE},
 		{&b.argmaxStage1Pipeline, "argmax_f32_stage1", 2, 256, 0},
 		{&b.argmaxStage2Pipeline, "argmax_f32_stage2", 2, 256, 0},
+		{&b.memcpyComputePipeline, "memcpy_compute", 0, 0, 0},
 	}
 
-	extraEntries := []pipeEntry{
+	bf16F32Entries = []pipeEntry{
 		{&b.matmulPipeline, "matmul_transposed_f32", 0, 0, 0},
-		{&b.matmulNonTransposedPipeline, "matmul_f32", 0, 0, 0},
+		{&b.matmulSmallMPipeline, "matmul_transposed_smallm_f32", 2, 64, 0x2},
 		{&b.matvecPipeline, "matvec_transposed_f32", 1, 256, 0x2},
+		{&b.deinterleave2WayPipeline, "deinterleave_2way_f32", 0, 0, 0},
+		{&b.scatterKVF32ToF16Pipeline, "scatter_kv_f32_to_f16", 0, 0, 0},
+		{&b.causalConv1dSiLUCkptPipeline, "causal_conv1d_silu_ckpt_f32", 0, 0, 0x2},
+		{&b.gatedDeltaNetF16StateCkptPipeline, "gated_delta_net_f16state_ckpt_f32", 2, 128, 0x18},
+		{&b.matvecBF16NR2Pipeline, "matvec_bf16_nr2_f32", 1, 256, 0x2},
+		{&b.matvecBF16V2Pipeline, "matvec_bf16_v2_f32", 2, 64, 0x2},
+		{&b.matvecBF16V2NR1Pipeline, "matvec_bf16_v2_nr1_f32", 2, 64, 0x2},
+		{&b.matmulBF16SmallMPipeline, "matmul_bf16_smallm_f32", 2, 64, 0x2},
+		{&b.matmulBF16SimdgroupPipeline, "matmul_bf16_simdgroup_f32", 1, 128, 0x2},
+		{&b.matmulBF16BatchedPipeline, "matmul_bf16_batched_f32", 0, 0, 0x2},
+	}
+
+	extraEntries = []pipeEntry{
+		{&b.matmulNonTransposedPipeline, "matmul_f32", 0, 0, 0},
 		{&b.matvecQ4Pipeline, "matvec_q4_0_transposed_f32", 1, 256, 0x2},
 		{&b.matvecQ4MultiOutputPipeline, "matvec_q4_0_multi_output_f32", 1, 256, 0x2},
 		{&b.matvecQ4NR2Pipeline, "matvec_q4_0_nr2_f32", 1, 256, 0x2},
@@ -423,8 +508,6 @@ func NewBackend(deviceID int) (*Backend, error) {
 		{&b.matvecQ4KF16InPipeline, "matvec_q4k_f16in_f32", 1, 256, 0x2},
 		{&b.matvecQ4KF16InAddPipeline, "matvec_q4k_f16in_add_f32", 1, 256, 0x2},
 		{&b.matvecQ4KAddPipeline, "matvec_q4k_add_f32", 1, 256, 0x2},
-		{&b.matvecBF16NR2Pipeline, "matvec_bf16_nr2_f32", 1, 256, 0x2},
-		{&b.matmulBF16BatchedPipeline, "matmul_bf16_batched_f32", 0, 0, 0x2},
 		{&b.addF16Pipeline, "add_f16", 0, 0, 0},
 		{&b.mulF16Pipeline, "mul_f16", 0, 0, 0},
 		{&b.siluF16Pipeline, "silu_f16", 0, 0, 0},
@@ -441,7 +524,6 @@ func NewBackend(deviceID int) (*Backend, error) {
 		{&b.sdpaDecodeF16HD64SimdPipeline, "sdpa_decode_f16_hd64_simd", 0, 0, 0},
 		{&b.scatterKVF16FusedPipeline, "scatter_kv_f16_fused", 0, 0, 0},
 		{&b.scatterKVF32Pipeline, "scatter_kv_f32", 0, 0, 0},
-		{&b.scatterKVF32ToF16Pipeline, "scatter_kv_f32_to_f16", 0, 0, 0},
 		{&b.ropeScatterKVF16Pipeline, "rope_scatter_kv_f16", 0, 0, 0},
 		{&b.quantizeF32ToQ8_0Pipeline, "quantize_f32_to_q8_0", 0, 0, 0},
 		{&b.dequantizeQ8_0ToF32Pipeline, "dequantize_q8_0_to_f32", 0, 0, 0},
@@ -451,28 +533,25 @@ func NewBackend(deviceID int) (*Backend, error) {
 		{&b.batchedOuterProductPipeline, "batched_outer_product_f32", 0, 0, 0},
 		{&b.sgdUpdatePipeline, "sgd_update_f32", 0, 0, 0},
 		{&b.zeroPipeline, "zero_f32", 0, 0, 0},
-		{&b.memcpyComputePipeline, "memcpy_compute", 0, 0, 0},
 		{&b.deinterleaveQKVPipeline, "deinterleave_qkv_f32", 0, 0, 0},
-		{&b.deinterleave2WayPipeline, "deinterleave_2way_f32", 0, 0, 0},
 		{&b.reshapePagedKVPipeline, "reshape_paged_kv_f32", 0, 0, 0},
 		{&b.gatedDeltaNetPipeline, "gated_delta_net_f32", 0, 0, 0},
 		{&b.sdpaPagedDecodePipeline, "sdpa_paged_decode_f32", 0, 0, 0},
 		{&b.gatedDeltaNetNormSiLUDecodePipeline, "gated_delta_net_norm_silu_decode_f32", 2, 256, 0x70},
 		{&b.deltaNetQKVConvGatePipeline, "matvec_deltanet_qkv_conv_gate_f32", 2, 64, 0xE},
-		{&b.causalConv1dSiLUCkptPipeline, "causal_conv1d_silu_ckpt_f32", 0, 0, 0x2},
-		{&b.gatedDeltaNetF16StateCkptPipeline, "gated_delta_net_f16state_ckpt_f32", 2, 128, 0x18},
 	}
-
-	b.extraPipeSpecs = extraEntries
-	b.compilePipelineBatch(coreEntries)
-	if testing.Testing() {
-		b.ensureExtraPipelines()
-	}
-
-	return b, nil
+	return coreEntries, bf16F32Entries, extraEntries
 }
 
 func (b *Backend) compilePipelineBatch(entries []pipeEntry) {
+	// Only compile pipelines not already inherited (e.g. from parent in NewChildBackend).
+	var pending []pipeEntry
+	for _, e := range entries {
+		if *e.dst == nil {
+			pending = append(pending, e)
+		}
+	}
+	entries = pending
 	n := len(entries)
 	if n == 0 {
 		return
@@ -498,6 +577,12 @@ func (b *Backend) compilePipelineBatch(entries []pipeEntry) {
 	}
 	C.free(unsafe.Pointer(cSpecs))
 	C.free(unsafe.Pointer(cOuts))
+}
+
+func (b *Backend) ensureBF16F32Pipelines() {
+	b.bf16F32PipeOnce.Do(func() {
+		b.compilePipelineBatch(b.bf16F32PipeSpecs)
+	})
 }
 
 func (b *Backend) ensureExtraPipelines() {
@@ -563,17 +648,19 @@ func (b *Backend) Close() {
 		b.argmaxResultBuf = nil
 	}
 	b.releaseQwen4Pipelines()
-	if b.library != nil {
-		C.metal_release(b.library)
-		b.library = nil
-	}
 	if b.queue != nil {
 		C.metal_destroy_command_queue(b.queue)
 		b.queue = nil
 	}
-	if b.device != nil {
-		C.metal_release(b.device)
-		b.device = nil
+	if !b.sharedDevice {
+		if b.library != nil {
+			C.metal_release(b.library)
+			b.library = nil
+		}
+		if b.device != nil {
+			C.metal_release(b.device)
+			b.device = nil
+		}
 	}
 }
 
@@ -825,6 +912,15 @@ func (b *Backend) MemoryBarrier() {
 
 // CopyBuffer copies data from one GPU buffer to another (GPU-to-GPU).
 func (b *Backend) CopyBuffer(src tensor.DevicePtr, srcOffset int, dst tensor.DevicePtr, dstOffset int, size int) {
+	// On Metal 4, MTL4ComputeCommandEncoder copyFromBuffer: with MTLStageBlit barriers
+	// stalls ~130-170ms on large residency sets (e.g., 35B models). Pure compute copy
+	// stays in MTLStageDispatch and executes disjoint copies concurrently in <0.2ms.
+	if b.IsMetal4() && size > 0 && (size|srcOffset|dstOffset)&3 == 0 && b.memcpyComputePipeline != nil {
+		C.metal_copy_buffer_compute(b.queue, b.memcpyComputePipeline,
+			unsafe.Pointer(src.Addr()), C.size_t(srcOffset),
+			unsafe.Pointer(dst.Addr()), C.size_t(dstOffset), C.size_t(size))
+		return
+	}
 	C.metal_copy_buffer(b.queue, unsafe.Pointer(src.Addr()), C.size_t(srcOffset),
 		unsafe.Pointer(dst.Addr()), C.size_t(dstOffset), C.size_t(size))
 }
@@ -866,7 +962,7 @@ func (b *Backend) DeinterleaveQKV(src, dstQ, dstK, dstV tensor.DevicePtr, seqLen
 // src: [M, dim1+dim2] row-major (fused gate_up output)
 // dstA: [M, dim1], dstB: [M, dim2]
 func (b *Backend) Deinterleave2Way(src, dstA, dstB tensor.DevicePtr, seqLen, dim1, dim2 int) {
-	b.ensureExtraPipelines()
+	b.ensureBF16F32Pipelines()
 	if b.deinterleave2WayPipeline == nil {
 		panic("Deinterleave2Way called but pipeline unavailable")
 	}
@@ -929,11 +1025,13 @@ func (b *Backend) MatMul(a, bMat, out tensor.DevicePtr, m, n, k int) {
 
 // MatMulTransposed performs C = A @ B^T where A is [M,K], B is [N,K], C is [M,N].
 func (b *Backend) MatMulTransposed(a, bMat, out tensor.DevicePtr, m, n, k int) {
-	b.ensureExtraPipelines()
+	b.ensureBF16F32Pipelines()
 	b.profiler.RecordDispatch("MatMulTransposed")
 	if m == 1 && b.matvecPipeline != nil {
 		// Use optimized matrix-vector kernel for single-row case
 		C.metal_matvec_transposed_f32(b.queue, b.matvecPipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k))
+	} else if m >= 2 && m <= 8 && k%4 == 0 && b.matmulSmallMPipeline != nil {
+		C.metal_matmul_transposed_smallm_f32(b.queue, b.matmulSmallMPipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(m), C.int(n), C.int(k))
 	} else {
 		// Use transposed matmul kernel
 		C.metal_matmul_transposed_f32(b.queue, b.matmulPipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(m), C.int(n), C.int(k))
@@ -1432,6 +1530,32 @@ func (b *Backend) MatMulQ5_K(a, bMat, out tensor.DevicePtr, m, n, k int) {
 func (b *Backend) MatMulQ8_0(a, bMat, out tensor.DevicePtr, m, n, k int) {
 	b.profiler.RecordDispatch("MatMulQ8_0")
 	if m == 1 {
+		if k%32 == 0 {
+			if n <= 512 && b.matvecQ8_0V2NR1Pipeline != nil {
+				C.metal_matvec_q8_0_v2_nr1_f32(b.queue, b.matvecQ8_0V2NR1Pipeline,
+					unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()),
+					unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()),
+					unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
+					C.int(n), C.int(k))
+				return
+			}
+			if b.matvecQ8_0V2NR4Pipeline != nil {
+				C.metal_matvec_q8_0_v2_nr4_f32(b.queue, b.matvecQ8_0V2NR4Pipeline,
+					unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()),
+					unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()),
+					unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
+					C.int(n), C.int(k))
+				return
+			}
+			if b.matvecQ8_0V2Pipeline != nil {
+				C.metal_matvec_q8_0_v2_f32(b.queue, b.matvecQ8_0V2Pipeline,
+					unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()),
+					unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()),
+					unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
+					C.int(n), C.int(k))
+				return
+			}
+		}
 		if b.matvecQ8_0NR2Pipeline == nil {
 			panic("MatMulQ8_0 called but no matvecQ8_0NR2Pipeline available")
 		}
@@ -1442,6 +1566,12 @@ func (b *Backend) MatMulQ8_0(a, bMat, out tensor.DevicePtr, m, n, k int) {
 			C.int(n), C.int(k))
 	} else if m >= 2 && m <= 8 && k%32 == 0 && b.matmulQ8_0SmallMPipeline != nil {
 		C.metal_matmul_q8_0_smallm_f32(b.queue, b.matmulQ8_0SmallMPipeline,
+			unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()),
+			unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()),
+			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
+			C.int(m), C.int(n), C.int(k))
+	} else if m > 8 && k%32 == 0 && b.matmulQ8_0SimdgroupPipeline != nil {
+		C.metal_matmul_q8_0_simdgroup_f32(b.queue, b.matmulQ8_0SimdgroupPipeline,
 			unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()),
 			unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()),
 			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
@@ -1462,9 +1592,27 @@ func (b *Backend) MatMulQ8_0(a, bMat, out tensor.DevicePtr, m, n, k int) {
 // B contains raw BF16 data (2 bytes per element). Kernel converts BF16→F32 on the fly.
 // Track 4: Quantization Expansion, Phase 2 Task 3.
 func (b *Backend) MatMulBF16(a, bMat, out tensor.DevicePtr, m, n, k int) {
-	b.ensureExtraPipelines()
+	b.ensureBF16F32Pipelines()
 	b.profiler.RecordDispatch("MatMulBF16")
 	if m == 1 {
+		if k%4 == 0 {
+			if n <= 128 && b.matvecBF16V2NR1Pipeline != nil {
+				C.metal_matvec_bf16_v2_nr1_f32(b.queue, b.matvecBF16V2NR1Pipeline,
+					unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()),
+					unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()),
+					unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
+					C.int(n), C.int(k))
+				return
+			}
+			if b.matvecBF16V2Pipeline != nil {
+				C.metal_matvec_bf16_v2_f32(b.queue, b.matvecBF16V2Pipeline,
+					unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()),
+					unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()),
+					unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
+					C.int(n), C.int(k))
+				return
+			}
+		}
 		if b.matvecBF16NR2Pipeline == nil {
 			panic("MatMulBF16 called but no matvecBF16NR2Pipeline available")
 		}
@@ -1473,6 +1621,18 @@ func (b *Backend) MatMulBF16(a, bMat, out tensor.DevicePtr, m, n, k int) {
 			unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()),
 			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
 			C.int(n), C.int(k))
+	} else if m >= 2 && m <= 8 && k%4 == 0 && b.matmulBF16SmallMPipeline != nil {
+		C.metal_matmul_bf16_smallm_f32(b.queue, b.matmulBF16SmallMPipeline,
+			unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()),
+			unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()),
+			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
+			C.int(m), C.int(n), C.int(k))
+	} else if m > 8 && k%32 == 0 && b.matmulBF16SimdgroupPipeline != nil {
+		C.metal_matmul_bf16_simdgroup_f32(b.queue, b.matmulBF16SimdgroupPipeline,
+			unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()),
+			unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()),
+			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
+			C.int(m), C.int(n), C.int(k))
 	} else {
 		if b.matmulBF16BatchedPipeline == nil {
 			panic("MatMulBF16 batched called but no matmulBF16BatchedPipeline available")
@@ -2406,7 +2566,7 @@ func (b *Backend) RoPEScatterKVF16(q, srcK, dstK, srcV, dstV tensor.DevicePtr,
 }
 
 func (b *Backend) ScatterKVF32ToF16(src, dst tensor.DevicePtr, newTokens, numKVHeads, headDim, maxSeqLen, seqPos int) {
-	b.ensureExtraPipelines()
+	b.ensureBF16F32Pipelines()
 	b.profiler.RecordDispatch("ScatterKV")
 	if b.scatterKVF32ToF16Pipeline == nil {
 		panic("ScatterKVF32ToF16 called but pipeline unavailable")
@@ -2723,7 +2883,7 @@ func (b *Backend) CausalConv1dSiLUCkpt(
 	x, weight, convState, out, convCkpt tensor.DevicePtr,
 	seqLen, channels, kernelSize int,
 ) {
-	b.ensureExtraPipelines()
+	b.ensureBF16F32Pipelines()
 	b.profiler.RecordDispatch("CausalConv1dSiLUCkpt")
 	C.metal_causal_conv1d_silu_ckpt_f32(
 		b.queue, b.causalConv1dSiLUCkptPipeline,
@@ -2741,7 +2901,7 @@ func (b *Backend) GatedDeltaNetF16StateCkpt(
 	qkv, alpha, beta, dtBias, ssmA, ssmStateF16, out, ssmCkptF16 tensor.DevicePtr,
 	seqLen, numKHeads, numVHeads, headKDim, headVDim int, eps float32,
 ) {
-	b.ensureExtraPipelines()
+	b.ensureBF16F32Pipelines()
 	b.profiler.RecordDispatch("GatedDeltaNetF16StateCkpt")
 	C.metal_gated_delta_net_f16state_ckpt_f32(
 		b.queue, b.gatedDeltaNetF16StateCkptPipeline,

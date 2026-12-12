@@ -65,6 +65,13 @@ type SpeculativeDecoder struct {
 	sampler     *sampler.Sampler
 	config      SpeculativeConfig
 	metrics     SpeculativeMetrics
+
+	// When all K draft tokens are accepted, the draft model has only processed
+	// [input, d0, ..., d_{K-2}] (stopping before d_{K-1}). We remember d_{K-1}
+	// and fold [d_{K-1}, nextInput] into the first step of the next draft call.
+	hasPendingDraft   bool
+	pendingDraftToken int
+	pendingDraftPos   int
 }
 
 // NewSpeculativeDecoder creates a new speculative decoder.
@@ -76,6 +83,35 @@ func NewSpeculativeDecoder(target, draft *runtime.ModelRuntime, s *sampler.Sampl
 		sampler:     s,
 		config:      config,
 	}
+}
+
+// ResetDraftPending clears any unconsumed final draft token (call on sequence reset/prefill).
+func (sd *SpeculativeDecoder) ResetDraftPending() {
+	sd.hasPendingDraft = false
+	sd.pendingDraftToken = 0
+	sd.pendingDraftPos = 0
+}
+
+// CommitDraftState synchronizes the draft model's KV cache and any hybrid DeltaNet/PLE
+// recurrent states after target verification accepted numAccepted of draftTokens.
+func (sd *SpeculativeDecoder) CommitDraftState(pos, numAccepted int, draftTokens []int) {
+	k := len(draftTokens)
+	if k == 0 {
+		return
+	}
+	newLen := pos + 1 + numAccepted
+	if numAccepted < k {
+		// Draft ran k steps (slots 0..k-1, live state = slot k-1).
+		// Slot numAccepted holds the exact recurrent state after [0..pos+numAccepted].
+		sd.draftModel.CommitSpeculative(numAccepted, k, newLen)
+		sd.hasPendingDraft = false
+		return
+	}
+	// All k draft tokens were accepted: draft live state is at pos+k (missing draftTokens[k-1]).
+	// Fold draftTokens[k-1] into the next step's first draft call as an M=2 forward pass.
+	sd.hasPendingDraft = true
+	sd.pendingDraftToken = draftTokens[k-1]
+	sd.pendingDraftPos = pos + k
 }
 
 // Metrics returns the current speculative decoding metrics.
@@ -108,19 +144,34 @@ func (sd *SpeculativeDecoder) GenerateDraftTokensFrom(inputToken int, startPos i
 	currentToken := inputToken
 	currentPos := startPos
 	isGreedy := sd.sampler.IsGreedy()
+	numDraft := sd.config.NumDraftTokens
+	hasRecurrent := cache.HasRecurrentState()
+	if hasRecurrent && numDraft > 1 {
+		cache.EnableSpeculativeCheckpoints(numDraft)
+	}
 
-	for i := 0; i < sd.config.NumDraftTokens; i++ {
+	for i := 0; i < numDraft; i++ {
+		var stepTokens []int
+		stepPos := currentPos
+		if i == 0 && sd.hasPendingDraft && sd.pendingDraftPos == startPos-1 {
+			stepTokens = []int{sd.pendingDraftToken, currentToken}
+			stepPos = sd.pendingDraftPos
+			sd.hasPendingDraft = false
+		} else {
+			stepTokens = []int{currentToken}
+		}
+
 		var tokenID int
 		var tokenProb float32
 		if isGreedy {
 			var err error
-			tokenID, err = sd.draftModel.DecodeWithGPUKVGreedy([]int{currentToken}, currentPos)
+			tokenID, err = sd.draftModel.DecodeWithGPUKVGreedy(stepTokens, stepPos)
 			if err != nil {
 				return draftTokens, draftProbs, err
 			}
 			tokenProb = 1.0
 		} else {
-			logits, err := sd.draftModel.DecodeWithGPUKV([]int{currentToken}, currentPos)
+			logits, err := sd.draftModel.DecodeWithGPUKV(stepTokens, stepPos)
 			if err != nil {
 				return draftTokens, draftProbs, err
 			}
@@ -130,6 +181,10 @@ func (sd *SpeculativeDecoder) GenerateDraftTokensFrom(inputToken int, startPos i
 			}
 			tokenID = sd.sampler.Sample(logitsData)
 			tokenProb = getTokenProbability(logitsData, tokenID, sd.sampler)
+		}
+
+		if hasRecurrent && i < numDraft-1 {
+			cache.SaveRecurrentCheckpoint(i)
 		}
 
 		draftTokens = append(draftTokens, tokenID)

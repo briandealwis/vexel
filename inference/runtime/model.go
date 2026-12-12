@@ -252,13 +252,22 @@ func (m *ModelRuntime) CreateGPUKVCache(maxSeqLen int) *GPUKVCache {
 		useFP16 = false
 	}
 
-	cache := NewGPUKVCacheWithPrecision(
+	precision := KVPrecisionFP32
+	if useFP16 {
+		precision = KVPrecisionFP16
+	}
+	var hasKV func(int) bool
+	if m.config.HasLinearAttn() {
+		hasKV = func(i int) bool { return !m.config.IsLinearAttnLayer(i) }
+	}
+	cache := newGPUKVCacheWithLayerFilter(
 		m.backend,
 		m.config.NumHiddenLayers,
 		m.config.NumKeyValueHeads,
 		headDim,
 		maxSeqLen,
-		useFP16,
+		precision,
+		hasKV,
 	)
 	if m.config.HasLinearAttn() {
 		cache.InitSSMState(m.config)

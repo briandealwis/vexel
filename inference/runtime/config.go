@@ -371,8 +371,9 @@ func (c ModelConfig) KVBytes(activeSequences int, contextLen int, profile tensor
 	return elementsPerToken * totalTokens * bytesPerElem
 }
 
-// ScratchBytes calculates the peak scratch memory required for a given batch size.
-func (c ModelConfig) ScratchBytes(maxBatchSize int) int64 {
+// BlockScratchBytes calculates the peak per-layer scratch memory needed by BlockRuntime.Execute
+// (and ExecuteWithGPUKV) for a given batch size, excluding output logits.
+func (c ModelConfig) BlockScratchBytes(maxBatchSize int) int64 {
 	// Guard against uninitialized config
 	if c.NumAttentionHeads == 0 {
 		return 0
@@ -425,17 +426,46 @@ func (c ModelConfig) ScratchBytes(maxBatchSize int) int64 {
 		blockScratch += int64(maxBatchSize) * (int64(c.ExpertCount) + 2*int64(c.ExpertUsedCount) + expHidden + 2*shexpHidden + 3*int64(c.HiddenSize))
 	}
 
-	// Logits calculation needs separate buffer (in DecodeStep)
-	logits := int64(maxBatchSize) * int64(c.VocabSize)
+	return blockScratch * 4 // Float32
+}
 
-	// Take max (usually block scratch is larger for small batch sizes)
-	peak := blockScratch
-	if logits > peak {
-		peak = logits
+// ScratchBytes calculates the peak scratch memory required for a given batch size.
+func (c ModelConfig) ScratchBytes(maxBatchSize int) int64 {
+	if c.NumAttentionHeads == 0 {
+		return 0
+	}
+	blockBytes := c.BlockScratchBytes(maxBatchSize)
+	// Logits calculation needs separate buffer (in DecodeStep)
+	logitsBytes := int64(maxBatchSize) * int64(c.VocabSize) * 4
+	if logitsBytes > blockBytes {
+		return logitsBytes
+	}
+	return blockBytes
+}
+
+// GPUKVArenaBytes calculates the exact arena capacity needed by DecodeWithGPUKV and
+// VerifySpeculative (up to 8 tokens) without reserving [maxBatchSize, VocabSize] logits
+// (which wastes ~2 GB on 248K-vocab models like Qwen 3.5-0.8B).
+func (c ModelConfig) GPUKVArenaBytes(maxBatchSize int) int64 {
+	tokenBytes := int64(maxBatchSize) * 4
+	logitsRows := int64(8) // covers VerifySpeculative(M<=8) and single-row DecodeWithGPUKV
+	if int64(maxBatchSize) < logitsRows {
+		logitsRows = int64(maxBatchSize)
+	}
+	if logitsRows < 1 {
+		logitsRows = 1
+	}
+	logitsBytes := logitsRows * int64(c.VocabSize) * 4
+
+	if c.HasHyperConnections() {
+		total := tokenBytes + int64(c.VocabSize)*4 + 64*1024
+		return total + total/10
 	}
 
-	bytesPerElem := int64(4) // Float32
-	return peak * bytesPerElem
+	stateBytes := int64(maxBatchSize) * int64(c.HiddenSize) * 4
+	scratchBytes := c.BlockScratchBytes(maxBatchSize)
+	total := tokenBytes + stateBytes + scratchBytes + logitsBytes
+	return total + total/10
 }
 
 // TotalArenaBytes calculates the total scratch arena capacity needed for a forward pass

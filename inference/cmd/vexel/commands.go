@@ -101,7 +101,7 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose in
 	}
 
 	memCtx := memory.NewInferenceContext(tensor.Metal)
-	totalScratch := modelCfg.TotalArenaBytes(maxBatchSize)
+	totalScratch := modelCfg.GPUKVArenaBytes(maxBatchSize)
 	memCtx.AddArenaWithBackend(memory.Scratch, int(totalScratch), gpuBackend.Alloc)
 
 	model, err := runtime.NewModelRuntime(gpuBackend, memCtx, nil, modelCfg)
@@ -127,11 +127,15 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose in
 		return nil, nil, nil, fmt.Errorf("copy weights: %w", err)
 	}
 	model.CreateGPUKVCache(maxContextLen)
+	if modelCfg.HasHyperConnections() {
+		gpuBackend.PrewarmQwen4Pipelines()
+	}
 
 	// Initialize GPU scratch allocator for decode & short-prompt prefill bump allocation.
-	// Sizing for seqLen=32 (~4 MB) avoids ~250 per-layer MTLBuffer allocations on first prefill.
-	decodeScratchBytes := modelCfg.ScratchBytes(32) + 32*256
-	if os.Getenv("VEXEL_NO_SCRATCH") != "1" {
+	// Hyper-connection models (Qwen 4) use pooled per-pass allocations directly and never
+	// call ScratchAlloc, so skip wiring a large unused buffer for them.
+	if os.Getenv("VEXEL_NO_SCRATCH") != "1" && !modelCfg.HasHyperConnections() {
+		decodeScratchBytes := modelCfg.BlockScratchBytes(32) + 32*256
 		if err := gpuBackend.InitScratch(int(decodeScratchBytes)); err != nil {
 			log.Printf("[WARNING] GPU scratch allocator init failed, falling back to pool alloc: %v", err)
 		}
@@ -153,12 +157,18 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose in
 	return model, tok, gpuBackend, nil
 }
 
-// loadDraftModel loads a separate draft model for speculative decoding.
-// It shares the same GPU backend as the target model for efficient memory use.
-func loadDraftModel(draftPath string, gpuBackend *metal.Backend, maxTokens int, verbose int) (*runtime.ModelRuntime, error) {
+// loadDraftModel loads a separate draft model for speculative decoding on a child
+// Metal backend sharing the parent's compiled shaders/pipelines while isolating its
+// small (~0.5 GB) MTLResidencySet and command queue from a large target model (~20+ GB).
+func loadDraftModel(draftPath string, gpuBackend *metal.Backend, maxTokens int, verbose int) (*runtime.ModelRuntime, *metal.Backend, error) {
+	draftBackend, err := gpuBackend.NewChildBackend()
+	if err != nil {
+		return nil, nil, fmt.Errorf("draft metal backend: %w", err)
+	}
 	gf, err := gguf.Open(draftPath)
 	if err != nil {
-		return nil, fmt.Errorf("open draft GGUF: %w", err)
+		draftBackend.Close()
+		return nil, nil, fmt.Errorf("open draft GGUF: %w", err)
 	}
 	draftCfg := runtime.ModelConfigFromGGUF(gf.GetModelConfig())
 
@@ -169,13 +179,14 @@ func loadDraftModel(draftPath string, gpuBackend *metal.Backend, maxTokens int, 
 	}
 
 	memCtx := memory.NewInferenceContext(tensor.Metal)
-	totalScratch := draftCfg.TotalArenaBytes(maxBatchSize)
-	memCtx.AddArenaWithBackend(memory.Scratch, int(totalScratch), gpuBackend.Alloc)
+	totalScratch := draftCfg.GPUKVArenaBytes(maxBatchSize)
+	memCtx.AddArenaWithBackend(memory.Scratch, int(totalScratch), draftBackend.Alloc)
 
-	draft, err := runtime.NewModelRuntime(gpuBackend, memCtx, nil, draftCfg)
+	draft, err := runtime.NewModelRuntime(draftBackend, memCtx, nil, draftCfg)
 	if err != nil {
 		gf.Close()
-		return nil, fmt.Errorf("create draft runtime: %w", err)
+		draftBackend.Close()
+		return nil, nil, fmt.Errorf("create draft runtime: %w", err)
 	}
 
 	if verbose > 0 {
@@ -183,14 +194,22 @@ func loadDraftModel(draftPath string, gpuBackend *metal.Backend, maxTokens int, 
 	}
 	if err := draft.LoadWeightsFromGGUF(gf); err != nil {
 		gf.Close()
-		return nil, fmt.Errorf("load draft weights: %w", err)
+		draftBackend.Close()
+		return nil, nil, fmt.Errorf("load draft weights: %w", err)
 	}
 	if err := draft.CopyWeightsToDevice(); err != nil {
-		return nil, fmt.Errorf("copy draft weights: %w", err)
+		draftBackend.Close()
+		return nil, nil, fmt.Errorf("copy draft weights: %w", err)
 	}
 	draft.CreateGPUKVCache(2048)
+	if os.Getenv("VEXEL_NO_SCRATCH") != "1" && !draftCfg.HasHyperConnections() {
+		draftScratchBytes := draftCfg.BlockScratchBytes(32) + 32*256
+		if err := draftBackend.InitScratch(int(draftScratchBytes)); err != nil {
+			log.Printf("[WARNING] Draft GPU scratch allocator init failed: %v", err)
+		}
+	}
 
-	return draft, nil
+	return draft, draftBackend, nil
 }
 
 // runServe starts the HTTP inference server.
@@ -221,10 +240,11 @@ func runServe(globals GlobalFlags, args []string) error {
 
 	// Use speculative scheduling if a draft model is provided
 	if globals.DraftModel != "" {
-		draft, err := loadDraftModel(globals.DraftModel, gpuBackend, sf.MaxTokens, globals.Verbose)
+		draft, draftBackend, err := loadDraftModel(globals.DraftModel, gpuBackend, sf.MaxTokens, globals.Verbose)
 		if err != nil {
 			return fmt.Errorf("load draft model: %w", err)
 		}
+		defer draftBackend.Close()
 		specConfig := scheduler.DefaultSpeculativeConfig()
 		ss, err := scheduler.NewSpeculativeScheduler(model, draft, tok, schedConfig, specConfig)
 		if err != nil {
@@ -310,10 +330,11 @@ func runGenerate(globals GlobalFlags, args []string) error {
 	var specMetricsFn func() scheduler.SpeculativeMetrics
 
 	if globals.DraftModel != "" {
-		draft, err := loadDraftModel(globals.DraftModel, gpuBackend, gf.MaxTokens, globals.Verbose)
+		draft, draftBackend, err := loadDraftModel(globals.DraftModel, gpuBackend, gf.MaxTokens, globals.Verbose)
 		if err != nil {
 			return fmt.Errorf("load draft model: %w", err)
 		}
+		defer draftBackend.Close()
 		specConfig := scheduler.DefaultSpeculativeConfig()
 		ss, err := scheduler.NewSpeculativeScheduler(model, draft, tok, schedConfig, specConfig)
 		if err != nil {
@@ -378,9 +399,14 @@ func runGenerate(globals GlobalFlags, args []string) error {
 			float64(totalDuration.Microseconds())/1000.0)
 		if specMetricsFn != nil {
 			sm := specMetricsFn()
-			fmt.Fprintf(os.Stderr, "[stats] speculative: acceptance=%.1f%% speedup=%.2fx steps=%d drafted=%d accepted=%d\n",
-				sm.AcceptanceRate()*100, sm.Speedup(), sm.VerificationSteps, sm.DraftTokensGenerated, sm.DraftTokensAccepted)
+			fmt.Fprintf(os.Stderr, "[stats] speculative: acceptance=%.1f%% speedup=%.2fx steps=%d drafted=%d accepted=%d (draft=%.1fms verify=%.1fms)\n",
+				sm.AcceptanceRate()*100, sm.Speedup(), sm.VerificationSteps, sm.DraftTokensGenerated, sm.DraftTokensAccepted,
+				float64(sm.DraftTime.Microseconds())/1000.0, float64(sm.VerifyTime.Microseconds())/1000.0)
 		}
+	}
+
+	if os.Getenv("VEXEL_DECODE_TIMING") == "1" {
+		runtime.PrintDecodeTiming()
 	}
 
 	cancel()

@@ -76,6 +76,7 @@ void metal_reset_gpu_profile(void);
 void metal_matmul_f32(void* queue, void* pipeline, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int M, int N, int K);
 
 void metal_matmul_transposed_f32(void* queue, void* pipeline, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int M, int N, int K);
+void metal_matmul_transposed_smallm_f32(void* queue, void* pipeline, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int M, int N, int K);
 
 void metal_matvec_transposed_f32(void* queue, void* pipeline, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K);
 
@@ -924,6 +925,38 @@ void metal_dilated_causal_conv1d_silu_f32(
     void* weight, uint64_t weightOff,
     void* convState, uint64_t convStateOff,
     void* out, uint64_t outOff,
+    int seqLen, int channels, int kernelSize, int dilation);
+
+void metal_matvec_q8_0_v2_nr1_f32(void* queue, void* pipeline, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K);
+void metal_matvec_q8_0_v2_f32(void* queue, void* pipeline, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K);
+void metal_matvec_q8_0_v2_nr4_f32(void* queue, void* pipeline, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K);
+void metal_matmul_q8_0_simdgroup_f32(void* queue, void* pipeline, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int M, int N, int K);
+void metal_matvec_bf16_v2_f32(void* queue, void* pipeline, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K);
+void metal_matvec_bf16_v2_nr1_f32(void* queue, void* pipeline, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K);
+void metal_matmul_bf16_smallm_f32(void* queue, void* pipeline, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int M, int N, int K);
+void metal_matmul_bf16_simdgroup_f32(void* queue, void* pipeline, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int M, int N, int K);
+void metal_hc_combine_grouped_rmsnorm_f32(
+    void* queue, void* pipeline,
+    void* resHC, uint64_t resHCOff,
+    void* subOut, uint64_t subOutOff,
+    void* loInject, uint64_t loInjectOff,
+    void* normW, uint64_t normWOff,
+    void* xnOut, uint64_t xnOutOff,
+    int hcCount, int hiddenDim, int lowRank, float invHC, float eps);
+void metal_hc_up_sigmoid_mean_f32(
+    void* queue, void* pipeline,
+    void* loInject, uint64_t loInjectOff,
+    void* wUp, uint64_t wUpOff,
+    void* xn, uint64_t xnOff,
+    void* mixedOut, uint64_t mixedOutOff,
+    int hcCount, int hiddenDim, int lowRank, float invHC);
+void metal_dilated_causal_conv1d_silu_ckpt_f32(
+    void* queue, void* pipeline,
+    void* x, uint64_t xOff,
+    void* weight, uint64_t weightOff,
+    void* convState, uint64_t convStateOff,
+    void* out, uint64_t outOff,
+    void* convCkpt, uint64_t convCkptOff,
     int seqLen, int channels, int kernelSize, int dilation);
 
 #ifdef __cplusplus

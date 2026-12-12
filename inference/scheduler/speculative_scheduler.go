@@ -166,10 +166,8 @@ func (ss *SpeculativeScheduler) runSpeculativeDecodeStep(ctx context.Context, ba
 	newLen := pos + 1 + numAccepted
 	ss.runtime.CommitSpeculative(numAccepted, 1+len(draftTokens), newLen)
 
-	// Step 6: Truncate draft model KV cache to match (contains 0..pos+numAccepted).
-	if cache := ss.draftRuntime.GPUKVCache(); cache != nil {
-		cache.Truncate(newLen)
-	}
+	// Step 6: Commit draft model KV cache + any hybrid recurrent checkpoints to match target.
+	ss.decoder.CommitDraftState(pos, numAccepted, draftTokens)
 
 	decodeTime := time.Since(startTime)
 
@@ -240,7 +238,8 @@ func (ss *SpeculativeScheduler) prefillDraftModel(seq *Sequence) error {
 		return nil
 	}
 
-	// Reset draft model cache
+	// Reset draft model cache and any pending draft token
+	ss.decoder.ResetDraftPending()
 	if cache := ss.draftRuntime.GPUKVCache(); cache != nil {
 		cache.Reset()
 	}
