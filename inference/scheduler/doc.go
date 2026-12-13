@@ -45,6 +45,7 @@
 // The scheduler tracks performance metrics accessible via [Scheduler.Metrics]:
 //
 //	m := sched.Metrics()
+//	fmt.Printf("TTFT: %v\n", m.AverageTTFT())
 //	fmt.Printf("Decode: %.1f tok/s\n", m.TokensPerSecond())
 //	fmt.Printf("Prefill: %.1f tok/s\n", m.PrefillTokensPerSecond())
 //

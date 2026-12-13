@@ -266,12 +266,14 @@ func (ns *NGramSpeculativeScheduler) runNGramDecodeStep(ctx context.Context, bat
 		emitted++
 
 		if tokenID == eosToken {
+			ns.recordFirstToken(seq)
 			seq.SetState(StateFinished)
 			seq.Close()
 			break
 		}
 
 		if ns.config.MaxTokens > 0 && len(seq.GeneratedTokens()) >= ns.config.MaxTokens {
+			ns.recordFirstToken(seq)
 			seq.SetState(StateFinished)
 			seq.Close()
 			break
@@ -283,6 +285,7 @@ func (ns *NGramSpeculativeScheduler) runNGramDecodeStep(ctx context.Context, bat
 		} else {
 			text = fmt.Sprintf(" %d", tokenID)
 		}
+		ns.recordFirstToken(seq)
 		seq.PushToken(tokenID, text)
 	}
 

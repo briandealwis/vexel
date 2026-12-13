@@ -199,6 +199,7 @@ func (ss *SpeculativeScheduler) runSpeculativeDecodeStep(ctx context.Context, ba
 
 		// Check for EOS
 		if tokenID == eosToken {
+			ss.recordFirstToken(seq)
 			seq.SetState(StateFinished)
 			seq.Close()
 			break
@@ -206,6 +207,7 @@ func (ss *SpeculativeScheduler) runSpeculativeDecodeStep(ctx context.Context, ba
 
 		// Check max tokens
 		if ss.config.MaxTokens > 0 && len(seq.GeneratedTokens()) >= ss.config.MaxTokens {
+			ss.recordFirstToken(seq)
 			seq.SetState(StateFinished)
 			seq.Close()
 			break
@@ -218,6 +220,7 @@ func (ss *SpeculativeScheduler) runSpeculativeDecodeStep(ctx context.Context, ba
 		} else {
 			text = fmt.Sprintf(" %d", tokenID)
 		}
+		ss.recordFirstToken(seq)
 		seq.PushToken(tokenID, text)
 	}
 

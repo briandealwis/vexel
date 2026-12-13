@@ -68,34 +68,49 @@ func RunChatLoopWithConfig(r io.Reader, w io.Writer, sched SchedulerInterface, c
 			metricsBefore := sched.Metrics()
 
 			// Submit
+			genStart := time.Now()
 			seqID := scheduler.SequenceID(time.Now().UnixNano())
 			seq := scheduler.NewSequence(seqID, prompt)
 			sched.AddSequence(seq)
 
 			// Stream response
+			var observedTTFT time.Duration
 			tokenCount := 0
 			for token := range seq.TokenChan() {
+				if tokenCount == 0 {
+					observedTTFT = time.Since(genStart)
+				}
 				fmt.Fprint(w, token.Text)
 				tokenCount++
 			}
 			fmt.Fprintln(w)
 
-			// Get metrics after and compute tok/s for this generation
+			// Get metrics after and compute tok/s and TTFT for this generation
 			metricsAfter := sched.Metrics()
 			newDecodeTokens := metricsAfter.DecodeTokens - metricsBefore.DecodeTokens
 			newDecodeTime := metricsAfter.DecodeTime - metricsBefore.DecodeTime
 			newPrefillTokens := metricsAfter.PrefillTokens - metricsBefore.PrefillTokens
 			newPrefillTime := metricsAfter.PrefillTime - metricsBefore.PrefillTime
+			ttft := seq.TTFT()
+			if ttft == 0 {
+				ttft = observedTTFT
+			}
+			if ttft == 0 {
+				ttft = metricsAfter.TotalTTFT - metricsBefore.TotalTTFT
+			}
 
 			// Print performance stats
-			if newDecodeTime > 0 && newDecodeTokens > 0 {
-				decodeTokS := float64(newDecodeTokens) / newDecodeTime.Seconds()
+			if (newDecodeTime > 0 && newDecodeTokens > 0) || (newPrefillTime > 0 && newPrefillTokens > 0) || ttft > 0 {
+				decodeTokS := float64(0)
+				if newDecodeTime > 0 {
+					decodeTokS = float64(newDecodeTokens) / newDecodeTime.Seconds()
+				}
 				prefillTokS := float64(0)
 				if newPrefillTime > 0 {
 					prefillTokS = float64(newPrefillTokens) / newPrefillTime.Seconds()
 				}
-				fmt.Fprintf(w, "[%d tokens | prefill: %.1f tok/s | decode: %.1f tok/s]\n",
-					tokenCount, prefillTokS, decodeTokS)
+				fmt.Fprintf(w, "[%d tokens | ttft: %.1f ms | prefill: %.1f tok/s | decode: %.1f tok/s]\n",
+					tokenCount, float64(ttft.Microseconds())/1000.0, prefillTokS, decodeTokS)
 			}
 		} else {
 			fmt.Fprintln(w, "Error: Scheduler not available")

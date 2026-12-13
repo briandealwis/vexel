@@ -1,6 +1,11 @@
 package scheduler
 
-import "fmt"
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+)
 
 // SequenceID uniquely identifies a sequence.
 type SequenceID int64
@@ -61,6 +66,12 @@ type Sequence struct {
 
 	// tokenChan creates a stream of generated tokens back to the caller.
 	tokenChan chan GeneratedToken
+
+	// Timing fields for Time-to-First-Token (TTFT) tracking.
+	mu             sync.RWMutex
+	submitTime     time.Time
+	firstTokenTime time.Time
+	hasFirstToken  atomic.Bool
 }
 
 // NewSequence creates a new sequence in the Pending state.
@@ -185,4 +196,69 @@ func (s *Sequence) KVSeqID() int64 {
 // SetKVSeqID sets the sequence ID in the PagedKVCache.
 func (s *Sequence) SetKVSeqID(id int64) {
 	s.kvSeqID = id
+}
+
+// MarkSubmitted records when the sequence was submitted for inference.
+// Only the first call sets the submission timestamp.
+func (s *Sequence) MarkSubmitted(t time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.submitTime.IsZero() {
+		s.submitTime = t
+	}
+}
+
+// SubmitTime returns when the sequence was submitted for inference.
+func (s *Sequence) SubmitTime() time.Time {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.submitTime
+}
+
+// HasFirstToken reports whether the first output token timestamp has been recorded.
+func (s *Sequence) HasFirstToken() bool {
+	return s.hasFirstToken.Load()
+}
+
+// RecordFirstToken records when the first output token was produced.
+// It is idempotent: only the first call records the timestamp and returns (ttft, true)
+// if a submission time was set. Subsequent calls return (0, false).
+func (s *Sequence) RecordFirstToken(t time.Time) (time.Duration, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hasFirstToken.Load() {
+		return 0, false
+	}
+	s.firstTokenTime = t
+	s.hasFirstToken.Store(true)
+	if s.submitTime.IsZero() {
+		return 0, false
+	}
+	ttft := t.Sub(s.submitTime)
+	if ttft < 0 {
+		ttft = 0
+	}
+	return ttft, true
+}
+
+// FirstTokenTime returns when the first output token was produced (zero if not yet produced).
+func (s *Sequence) FirstTokenTime() time.Time {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.firstTokenTime
+}
+
+// TTFT returns the elapsed time from submission until the first output token was produced.
+// Returns 0 if the sequence has not been submitted or has not yet produced a token.
+func (s *Sequence) TTFT() time.Duration {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.submitTime.IsZero() || s.firstTokenTime.IsZero() {
+		return 0
+	}
+	ttft := s.firstTokenTime.Sub(s.submitTime)
+	if ttft < 0 {
+		ttft = 0
+	}
+	return ttft
 }

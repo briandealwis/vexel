@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+	"time"
+
+	"vexel/inference/scheduler"
 )
 
 func TestParseSubcommand(t *testing.T) {
@@ -128,6 +131,101 @@ func TestStatsFlag(t *testing.T) {
 	}
 	if !gf.Stats {
 		t.Error("expected generate Stats=true")
+	}
+
+	// Subcommand chat --stats flag
+	cf, err := parseChatFlags([]string{"--stats"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !cf.Stats {
+		t.Error("expected chat Stats=true")
+	}
+}
+
+func TestFormatStatsLine(t *testing.T) {
+	t.Run("typical_metrics", func(t *testing.T) {
+		m := scheduler.SchedulerMetrics{
+			PrefillTokens: 32,
+			PrefillTime:   18500 * time.Microsecond,
+			DecodeTokens:  64,
+			DecodeTime:    400 * time.Millisecond,
+			TotalTTFT:     19200 * time.Microsecond,
+			TTFTCount:     1,
+			LastTTFT:      19200 * time.Microsecond,
+		}
+		got := formatStatsLine(125400*time.Microsecond, 19200*time.Microsecond, 545*time.Millisecond, m)
+		want := "[stats] load: 125.4 ms | prefill: 32 tok (18.5 ms, 1729.7 tok/s) | ttft: 19.2 ms | decode: 64 tok (400.0 ms, 160.0 tok/s) | total: 545.0 ms"
+		if got != want {
+			t.Errorf("formatStatsLine:\n got: %s\nwant: %s", got, want)
+		}
+	})
+
+	t.Run("zero_metrics", func(t *testing.T) {
+		got := formatStatsLine(0, 0, 0, scheduler.SchedulerMetrics{})
+		want := "[stats] load: 0.0 ms | prefill: 0 tok (0.0 ms, 0.0 tok/s) | ttft: 0.0 ms | decode: 0 tok (0.0 ms, 0.0 tok/s) | total: 0.0 ms"
+		if got != want {
+			t.Errorf("formatStatsLine(zero):\n got: %s\nwant: %s", got, want)
+		}
+	})
+}
+
+func TestFormatSpecStatsLine(t *testing.T) {
+	sm := scheduler.SpeculativeMetrics{
+		DraftTokensGenerated: 20,
+		DraftTokensAccepted:  15,
+		VerificationSteps:    5,
+		DraftTime:            12500 * time.Microsecond,
+		VerifyTime:           84300 * time.Microsecond,
+	}
+	got := formatSpecStatsLine(sm)
+	want := "[stats] speculative: acceptance=75.0% speedup=4.00x steps=5 drafted=20 accepted=15 (draft=12.5ms verify=84.3ms)"
+	if got != want {
+		t.Errorf("formatSpecStatsLine:\n got: %s\nwant: %s", got, want)
+	}
+}
+
+func TestResolveTTFT(t *testing.T) {
+	tests := []struct {
+		name     string
+		seq      time.Duration
+		observed time.Duration
+		metrics  time.Duration
+		want     time.Duration
+	}{
+		{
+			name:     "prefers_sequence_ttft",
+			seq:      12 * time.Millisecond,
+			observed: 13 * time.Millisecond,
+			metrics:  11 * time.Millisecond,
+			want:     12 * time.Millisecond,
+		},
+		{
+			name:     "falls_back_to_observed_ttft",
+			seq:      0,
+			observed: 15 * time.Millisecond,
+			metrics:  11 * time.Millisecond,
+			want:     15 * time.Millisecond,
+		},
+		{
+			name:     "falls_back_to_metrics_ttft_on_immediate_eos",
+			seq:      0,
+			observed: 0,
+			metrics:  9 * time.Millisecond,
+			want:     9 * time.Millisecond,
+		},
+		{
+			name: "all_zero",
+			want: 0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := resolveTTFT(tc.seq, tc.observed, tc.metrics); got != tc.want {
+				t.Errorf("resolveTTFT(%v, %v, %v) = %v, want %v", tc.seq, tc.observed, tc.metrics, got, tc.want)
+			}
+		})
 	}
 }
 

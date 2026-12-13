@@ -372,12 +372,17 @@ func runGenerate(globals GlobalFlags, args []string) error {
 		}
 	}()
 
+	genStart := time.Now()
 	seqID := scheduler.SequenceID(1)
 	seq := scheduler.NewSequence(seqID, gf.Prompt)
 	baseSched.AddSequence(seq)
 
+	var observedTTFT time.Duration
 	tokenCount := 0
 	for token := range seq.TokenChan() {
+		if tokenCount == 0 {
+			observedTTFT = time.Since(genStart)
+		}
 		if gf.ShowTokens {
 			fmt.Printf("%d: %q\n", token.ID, token.Text)
 		} else {
@@ -392,16 +397,10 @@ func runGenerate(globals GlobalFlags, args []string) error {
 	if globals.Stats || gf.Stats || globals.Verbose > 0 {
 		m := baseSched.Metrics()
 		totalDuration := time.Since(totalStart)
-		fmt.Fprintf(os.Stderr, "[stats] load: %.1f ms | prefill: %d tok (%.1f ms, %.1f tok/s) | decode: %d tok (%.1f ms, %.1f tok/s) | total: %.1f ms\n",
-			float64(loadDuration.Microseconds())/1000.0,
-			m.PrefillTokens, float64(m.PrefillTime.Microseconds())/1000.0, m.PrefillTokensPerSecond(),
-			m.DecodeTokens, float64(m.DecodeTime.Microseconds())/1000.0, m.TokensPerSecond(),
-			float64(totalDuration.Microseconds())/1000.0)
+		ttft := resolveTTFT(seq.TTFT(), observedTTFT, m.LastTTFT)
+		fmt.Fprintln(os.Stderr, formatStatsLine(loadDuration, ttft, totalDuration, m))
 		if specMetricsFn != nil {
-			sm := specMetricsFn()
-			fmt.Fprintf(os.Stderr, "[stats] speculative: acceptance=%.1f%% speedup=%.2fx steps=%d drafted=%d accepted=%d (draft=%.1fms verify=%.1fms)\n",
-				sm.AcceptanceRate()*100, sm.Speedup(), sm.VerificationSteps, sm.DraftTokensGenerated, sm.DraftTokensAccepted,
-				float64(sm.DraftTime.Microseconds())/1000.0, float64(sm.VerifyTime.Microseconds())/1000.0)
+			fmt.Fprintln(os.Stderr, formatSpecStatsLine(specMetricsFn()))
 		}
 	}
 

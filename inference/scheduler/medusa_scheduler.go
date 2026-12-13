@@ -288,6 +288,7 @@ func (ms *MedusaScheduler) runDecodeStepWithTraining(ctx context.Context, batch 
 		logitsData := ms.getLogitsOnCPU(logits, vocabSize)
 
 		if logitsData == nil {
+			ms.recordFirstToken(seq)
 			seq.PushToken(0, "?")
 			continue
 		}
@@ -314,6 +315,7 @@ func (ms *MedusaScheduler) runDecodeStepWithTraining(ctx context.Context, batch 
 			eosToken = ms.tokenizer.EOS()
 		}
 		if tokenID == eosToken {
+			ms.recordFirstToken(seq)
 			seq.SetState(StateFinished)
 			seq.Close()
 			continue
@@ -321,6 +323,7 @@ func (ms *MedusaScheduler) runDecodeStepWithTraining(ctx context.Context, batch 
 
 		// Check max tokens
 		if ms.config.MaxTokens > 0 && len(seq.GeneratedTokens()) >= ms.config.MaxTokens {
+			ms.recordFirstToken(seq)
 			seq.SetState(StateFinished)
 			seq.Close()
 			continue
@@ -333,6 +336,7 @@ func (ms *MedusaScheduler) runDecodeStepWithTraining(ctx context.Context, batch 
 		} else {
 			text = fmt.Sprintf(" %d", tokenID)
 		}
+		ms.recordFirstToken(seq)
 		seq.PushToken(tokenID, text)
 	}
 
@@ -578,6 +582,7 @@ func (ms *MedusaScheduler) runMedusaDecodeStep(ctx context.Context, batch []*Seq
 
 		// Check for EOS
 		if tokenID == eosToken {
+			ms.recordFirstToken(seq)
 			seq.SetState(StateFinished)
 			seq.Close()
 			ms.lastHidden = nil
@@ -586,6 +591,7 @@ func (ms *MedusaScheduler) runMedusaDecodeStep(ctx context.Context, batch []*Seq
 
 		// Check max tokens
 		if ms.config.MaxTokens > 0 && len(seq.GeneratedTokens()) >= ms.config.MaxTokens {
+			ms.recordFirstToken(seq)
 			seq.SetState(StateFinished)
 			seq.Close()
 			ms.lastHidden = nil
@@ -599,6 +605,7 @@ func (ms *MedusaScheduler) runMedusaDecodeStep(ctx context.Context, batch []*Seq
 		} else {
 			text = fmt.Sprintf(" %d", tokenID)
 		}
+		ms.recordFirstToken(seq)
 		seq.PushToken(tokenID, text)
 	}
 
@@ -768,6 +775,7 @@ func (ms *MedusaScheduler) runTreeMedusaDecodeStep(ctx context.Context, batch []
 		seq.AddGeneratedToken(tokenID)
 
 		if tokenID == eosToken {
+			ms.recordFirstToken(seq)
 			seq.SetState(StateFinished)
 			seq.Close()
 			ms.lastHidden = nil
@@ -775,6 +783,7 @@ func (ms *MedusaScheduler) runTreeMedusaDecodeStep(ctx context.Context, batch []
 		}
 
 		if ms.config.MaxTokens > 0 && len(seq.GeneratedTokens()) >= ms.config.MaxTokens {
+			ms.recordFirstToken(seq)
 			seq.SetState(StateFinished)
 			seq.Close()
 			ms.lastHidden = nil
@@ -787,6 +796,7 @@ func (ms *MedusaScheduler) runTreeMedusaDecodeStep(ctx context.Context, batch []
 		} else {
 			text = fmt.Sprintf(" %d", tokenID)
 		}
+		ms.recordFirstToken(seq)
 		seq.PushToken(tokenID, text)
 	}
 

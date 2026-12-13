@@ -15,7 +15,7 @@ type GlobalFlags struct {
 	DraftModel  string // Optional: path to draft model for speculative decoding
 	Speculative bool   // Enable lossless n-gram / prompt-lookup speculative decoding
 	Verbose     int    // Verbosity level: 0=quiet, 1=stats/loading, >2=dump tokenizer vocab
-	Stats       bool   // Print performance statistics (load/prefill/decode timing and tok/s)
+	Stats       bool   // Print performance statistics (load/prefill/ttft/decode timing and tok/s)
 }
 
 // validSubcommands lists the recognized subcommand names.
@@ -163,7 +163,7 @@ func parseGenerateFlags(args []string) (GenerateFlags, error) {
 	fs.IntVar(&gf.MaxTokens, "max-tokens", 64, "Maximum tokens to generate")
 	fs.Float64Var(&gf.Temperature, "temperature", 0.0, "Sampling temperature (0=greedy)")
 	fs.BoolVar(&gf.ShowTokens, "show-tokens", false, "Dump token IDs and corresponding text")
-	fs.BoolVar(&gf.Stats, "stats", false, "Print load, prefill, and decode performance statistics")
+	fs.BoolVar(&gf.Stats, "stats", false, "Print load, prefill, TTFT, and decode performance statistics")
 	fs.BoolVar(&gf.Speculative, "speculative", false, "Enable lossless n-gram / prompt-lookup speculative decoding")
 	if err := fs.Parse(args); err != nil {
 		return GenerateFlags{}, err
@@ -175,6 +175,7 @@ func parseGenerateFlags(args []string) (GenerateFlags, error) {
 type ChatFlags struct {
 	SystemPrompt   string
 	NoChatTemplate bool
+	Stats          bool
 }
 
 // parseChatFlags parses chat-specific flags.
@@ -183,6 +184,7 @@ func parseChatFlags(args []string) (ChatFlags, error) {
 	cf := ChatFlags{}
 	fs.StringVar(&cf.SystemPrompt, "system-prompt", "You are a helpful assistant.", "System prompt for chat mode")
 	fs.BoolVar(&cf.NoChatTemplate, "no-chat-template", false, "Disable chat template formatting")
+	fs.BoolVar(&cf.Stats, "stats", false, "Print per-turn performance statistics (TTFT, prefill, decode)")
 	if err := fs.Parse(args); err != nil {
 		return ChatFlags{}, err
 	}
@@ -238,7 +240,7 @@ Subcommands:
 
 Subcommand flags:
   generate --show-tokens   Dump token IDs and corresponding text
-  generate --stats         Print load, prefill, and decode tok/s statistics
+  generate --stats         Print load, prefill, TTFT, and decode performance statistics
   generate --speculative   Enable lossless n-gram / prompt-lookup speculative decoding
 
 Global flags:
@@ -246,7 +248,7 @@ Global flags:
   --tokenizer    Path to tokenizer.json (defaults to model's GGUF or folder)
   --draft-model  Path to draft model for speculative decoding (optional)
   --speculative  Enable lossless n-gram / prompt-lookup speculative decoding
-  --stats        Print performance statistics (load/prefill/decode tok/s)
+  --stats        Print performance statistics (load/prefill/ttft/decode tok/s)
   --verbose [N]  Enable verbose logging (optional level N; >2 dumps tokenizer vocab)
 
 Examples:

@@ -34,6 +34,9 @@ type SchedulerMetrics struct {
 	DecodeTokens       int           // Tokens generated during decode
 	PrefillTime        time.Duration // Total time spent in prefill
 	DecodeTime         time.Duration // Total time spent in decode
+	TotalTTFT          time.Duration // Sum of time-to-first-token across sequences
+	TTFTCount          int           // Number of sequences with recorded TTFT
+	LastTTFT           time.Duration // Most recent sequence's time-to-first-token
 }
 
 // TokensPerSecond returns the decode tok/s rate.
@@ -50,6 +53,14 @@ func (m SchedulerMetrics) PrefillTokensPerSecond() float64 {
 		return 0
 	}
 	return float64(m.PrefillTokens) / m.PrefillTime.Seconds()
+}
+
+// AverageTTFT returns the mean time-to-first-token across recorded sequences.
+func (m SchedulerMetrics) AverageTTFT() time.Duration {
+	if m.TTFTCount == 0 {
+		return 0
+	}
+	return m.TotalTTFT / time.Duration(m.TTFTCount)
 }
 
 // Scheduler manages the execution of sequences.
@@ -103,6 +114,22 @@ func (s *Scheduler) wakeUp() {
 	case s.signal <- struct{}{}:
 	default:
 		// Signal already pending
+	}
+}
+
+// recordFirstToken records the time-to-first-token for seq if not already recorded.
+// Must be called before pushing the token to seq.TokenChan() or closing seq so that
+// consumers observe the recorded TTFT immediately upon receiving the first token.
+func (s *Scheduler) recordFirstToken(seq *Sequence) {
+	if seq.HasFirstToken() {
+		return
+	}
+	if ttft, ok := seq.RecordFirstToken(time.Now()); ok {
+		s.mu.Lock()
+		s.metrics.TotalTTFT += ttft
+		s.metrics.TTFTCount++
+		s.metrics.LastTTFT = ttft
+		s.mu.Unlock()
 	}
 }
 
@@ -304,9 +331,11 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 						eosToken = s.tokenizer.EOS()
 					}
 					if tokenID == eosToken {
+						s.recordFirstToken(seq)
 						seq.SetState(StateFinished)
 						seq.Close()
 					} else if s.config.MaxTokens > 0 && len(seq.GeneratedTokens()) >= s.config.MaxTokens {
+						s.recordFirstToken(seq)
 						seq.SetState(StateFinished)
 						seq.Close()
 					} else {
@@ -316,6 +345,7 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 						} else {
 							text = fmt.Sprintf(" %d", tokenID)
 						}
+						s.recordFirstToken(seq)
 						seq.PushToken(tokenID, text)
 					}
 				}
@@ -354,9 +384,11 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 						eosToken = s.tokenizer.EOS()
 					}
 					if tokenID == eosToken {
+						s.recordFirstToken(seq)
 						seq.SetState(StateFinished)
 						seq.Close()
 					} else if s.config.MaxTokens > 0 && len(seq.GeneratedTokens()) >= s.config.MaxTokens {
+						s.recordFirstToken(seq)
 						seq.SetState(StateFinished)
 						seq.Close()
 					} else {
@@ -366,6 +398,7 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 						} else {
 							text = fmt.Sprintf(" %d", tokenID)
 						}
+						s.recordFirstToken(seq)
 						seq.PushToken(tokenID, text)
 					}
 				}
@@ -419,9 +452,11 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 				eosToken = s.tokenizer.EOS()
 			}
 			if tokenID == eosToken {
+				s.recordFirstToken(seq)
 				seq.SetState(StateFinished)
 				seq.Close()
 			} else if s.config.MaxTokens > 0 && len(seq.GeneratedTokens()) >= s.config.MaxTokens {
+				s.recordFirstToken(seq)
 				seq.SetState(StateFinished)
 				seq.Close()
 			} else {
@@ -431,6 +466,7 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 				} else {
 					text = fmt.Sprintf(" %d", tokenID)
 				}
+				s.recordFirstToken(seq)
 				seq.PushToken(tokenID, text)
 			}
 		} else {
@@ -449,6 +485,7 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 				end := start + vocabSize
 
 				if logitsData == nil || end > len(logitsData) {
+					s.recordFirstToken(seq)
 					seq.PushToken(0, "?")
 					continue
 				}
@@ -465,6 +502,7 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 					eosToken = s.tokenizer.EOS()
 				}
 				if tokenID == eosToken {
+					s.recordFirstToken(seq)
 					seq.SetState(StateFinished)
 					seq.Close()
 					continue
@@ -472,6 +510,7 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 
 				// Check max tokens
 				if s.config.MaxTokens > 0 && len(seq.GeneratedTokens()) >= s.config.MaxTokens {
+					s.recordFirstToken(seq)
 					seq.SetState(StateFinished)
 					seq.Close()
 					continue
@@ -485,6 +524,7 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 					text = fmt.Sprintf(" %d", tokenID)
 				}
 
+				s.recordFirstToken(seq)
 				seq.PushToken(tokenID, text)
 			}
 		}
@@ -553,6 +593,7 @@ func (s *Scheduler) runBatchedPrefill(seq *Sequence) error {
 		eosToken = s.tokenizer.EOS()
 	}
 	if tokenID == eosToken {
+		s.recordFirstToken(seq)
 		seq.SetState(StateFinished)
 		seq.Close()
 		return nil
@@ -568,6 +609,7 @@ func (s *Scheduler) runBatchedPrefill(seq *Sequence) error {
 	if debugDecode {
 		fmt.Printf("[SAMPLE-PREFILL] token %d -> %q\n", tokenID, text)
 	}
+	s.recordFirstToken(seq)
 	seq.PushToken(tokenID, text)
 
 	// Transition to decode state
@@ -640,6 +682,7 @@ func (s *Scheduler) runGPUPrefill(seq *Sequence) error {
 		eosToken = s.tokenizer.EOS()
 	}
 	if tokenID == eosToken {
+		s.recordFirstToken(seq)
 		seq.SetState(StateFinished)
 		seq.Close()
 		return nil
@@ -652,6 +695,7 @@ func (s *Scheduler) runGPUPrefill(seq *Sequence) error {
 	} else {
 		text = fmt.Sprintf(" %d", tokenID)
 	}
+	s.recordFirstToken(seq)
 	seq.PushToken(tokenID, text)
 
 	// Transition to decode state
@@ -662,6 +706,10 @@ func (s *Scheduler) runGPUPrefill(seq *Sequence) error {
 // AddSequence registers a new sequence with the scheduler.
 // If a tokenizer is available, encodes the prompt into tokens.
 func (s *Scheduler) AddSequence(seq *Sequence) {
+	// Mark submission time before prompt tokenization so TTFT includes
+	// tokenization, queueing, prefill, and first-token sampling.
+	seq.MarkSubmitted(time.Now())
+
 	// Encode prompt if tokenizer available and prompt not yet encoded
 	if s.tokenizer != nil && len(seq.PromptTokens()) == 0 && seq.prompt != "" {
 		tokens, err := s.tokenizer.Encode(seq.prompt)
