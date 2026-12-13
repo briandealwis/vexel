@@ -138,7 +138,6 @@ func (bs *BlockSpeculativeScheduler) runBlockPrefill(seq *Sequence) error {
 	prefillTime := time.Since(startTime)
 
 	seq.SetPrefillComplete(len(promptTokens))
-	seq.AddGeneratedToken(tokenID)
 
 	initK := bs.fixedK
 	if initK <= 0 {
@@ -162,22 +161,10 @@ func (bs *BlockSpeculativeScheduler) runBlockPrefill(seq *Sequence) error {
 	bs.metrics.PrefillTime += prefillTime
 	bs.mu.Unlock()
 
-	if bs.isStopToken(tokenID) {
-		bs.recordFirstToken(seq)
-		seq.SetState(StateFinished)
-		seq.Close()
+	if bs.emitGeneratedToken(seq, tokenID) {
 		delete(bs.seqState, seq.ID())
 		return nil
 	}
-
-	var text string
-	if bs.tokenizer != nil {
-		text, _ = bs.tokenizer.Decode([]int{tokenID})
-	} else {
-		text = fmt.Sprintf(" %d", tokenID)
-	}
-	bs.recordFirstToken(seq)
-	seq.PushToken(tokenID, text)
 	seq.SetState(StateDecoding)
 	return nil
 }
@@ -299,33 +286,11 @@ func (bs *BlockSpeculativeScheduler) runBlockDecodeStep(ctx context.Context, bat
 		if seq.State() == StatePending {
 			seq.SetState(StateDecoding)
 		}
-		seq.AddGeneratedToken(tokenID)
 		emitted++
-
-		if bs.isStopToken(tokenID) {
-			bs.recordFirstToken(seq)
-			seq.SetState(StateFinished)
-			seq.Close()
+		if bs.emitGeneratedToken(seq, tokenID) {
 			finished = true
 			break
 		}
-
-		if bs.config.MaxTokens > 0 && len(seq.GeneratedTokens()) >= bs.config.MaxTokens {
-			bs.recordFirstToken(seq)
-			seq.SetState(StateFinished)
-			seq.Close()
-			finished = true
-			break
-		}
-
-		var text string
-		if bs.tokenizer != nil {
-			text, _ = bs.tokenizer.Decode([]int{tokenID})
-		} else {
-			text = fmt.Sprintf(" %d", tokenID)
-		}
-		bs.recordFirstToken(seq)
-		seq.PushToken(tokenID, text)
 	}
 	if finished {
 		delete(bs.seqState, seq.ID())

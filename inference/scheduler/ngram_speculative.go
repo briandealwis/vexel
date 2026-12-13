@@ -2,7 +2,6 @@ package scheduler
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"vexel/inference/pkg/tokenizer"
@@ -259,31 +258,10 @@ func (ns *NGramSpeculativeScheduler) runNGramDecodeStep(ctx context.Context, bat
 		if seq.State() == StatePending {
 			seq.SetState(StateDecoding)
 		}
-		seq.AddGeneratedToken(tokenID)
 		emitted++
-
-		if ns.isStopToken(tokenID) {
-			ns.recordFirstToken(seq)
-			seq.SetState(StateFinished)
-			seq.Close()
+		if ns.emitGeneratedToken(seq, tokenID) {
 			break
 		}
-
-		if ns.config.MaxTokens > 0 && len(seq.GeneratedTokens()) >= ns.config.MaxTokens {
-			ns.recordFirstToken(seq)
-			seq.SetState(StateFinished)
-			seq.Close()
-			break
-		}
-
-		var text string
-		if ns.tokenizer != nil {
-			text, _ = ns.tokenizer.Decode([]int{tokenID})
-		} else {
-			text = fmt.Sprintf(" %d", tokenID)
-		}
-		ns.recordFirstToken(seq)
-		seq.PushToken(tokenID, text)
 	}
 
 	ns.mu.Lock()

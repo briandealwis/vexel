@@ -96,19 +96,18 @@ func TestBlockSpeculativeSchedulerMockDrafter(t *testing.T) {
 	}
 	cancel()
 
-	// Note: Scheduler stops emitting at MaxTokens (4 generated tokens: 10, 11, 12, 20,
-	// with the 4th hitting the MaxTokens finish check just like base Scheduler).
-	if len(seq.GeneratedTokens()) != 4 {
-		t.Fatalf("generated tokens = %v, want 4 tokens [10 11 12 20]", seq.GeneratedTokens())
-	}
+	// MaxTokens=4 must generate AND stream all 4 tokens [10, 11, 12, 20] with no off-by-one drop.
 	wantGen := []int{10, 11, 12, 20}
-	for i, w := range wantGen {
-		if seq.GeneratedTokens()[i] != w {
-			t.Fatalf("generated[%d] = %d, want %d (full=%v)", i, seq.GeneratedTokens()[i], w, seq.GeneratedTokens())
-		}
+	if len(seq.GeneratedTokens()) != len(wantGen) {
+		t.Fatalf("generated tokens = %v, want %v", seq.GeneratedTokens(), wantGen)
 	}
-	if len(got) < 3 {
-		t.Fatalf("streamed tokens = %v, expected at least 3 before MaxTokens close", got)
+	if len(got) != len(wantGen) {
+		t.Fatalf("streamed tokens = %v, want %v", got, wantGen)
+	}
+	for i, w := range wantGen {
+		if seq.GeneratedTokens()[i] != w || got[i] != w {
+			t.Fatalf("token[%d] generated=%d streamed=%d, want %d", i, seq.GeneratedTokens()[i], got[i], w)
+		}
 	}
 	if !seq.HasFirstToken() {
 		t.Fatalf("expected HasFirstToken() == true (TTFT recorded)")

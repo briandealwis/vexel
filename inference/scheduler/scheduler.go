@@ -127,6 +127,35 @@ func (s *Scheduler) isStopToken(tokenID int) bool {
 	return tokenID == 2
 }
 
+// emitGeneratedToken records a newly generated token on seq, streams it to seq.TokenChan()
+// unless it is a stop token, and marks the sequence finished once a stop token or MaxTokens
+// is reached (emitting all MaxTokens tokens without an off-by-one drop or wasted forward pass).
+func (s *Scheduler) emitGeneratedToken(seq *Sequence, tokenID int) (finished bool) {
+	seq.AddGeneratedToken(tokenID)
+	s.recordFirstToken(seq)
+
+	if s.isStopToken(tokenID) {
+		seq.SetState(StateFinished)
+		seq.Close()
+		return true
+	}
+
+	var text string
+	if s.tokenizer != nil {
+		text, _ = s.tokenizer.Decode([]int{tokenID})
+	} else {
+		text = fmt.Sprintf(" %d", tokenID)
+	}
+	seq.PushToken(tokenID, text)
+
+	if s.config.MaxTokens > 0 && len(seq.GeneratedTokens()) >= s.config.MaxTokens {
+		seq.SetState(StateFinished)
+		seq.Close()
+		return true
+	}
+	return false
+}
+
 // recordFirstToken records the time-to-first-token for seq if not already recorded.
 // Must be called before pushing the token to seq.TokenChan() or closing seq so that
 // consumers observe the recorded TTFT immediately upon receiving the first token.
@@ -351,25 +380,7 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 						seq.SetState(StateDecoding)
 					}
 					tokenID := s.sampler.Sample(singleLogitsData)
-					seq.AddGeneratedToken(tokenID)
-					if s.isStopToken(tokenID) {
-						s.recordFirstToken(seq)
-						seq.SetState(StateFinished)
-						seq.Close()
-					} else if s.config.MaxTokens > 0 && len(seq.GeneratedTokens()) >= s.config.MaxTokens {
-						s.recordFirstToken(seq)
-						seq.SetState(StateFinished)
-						seq.Close()
-					} else {
-						var text string
-						if s.tokenizer != nil {
-							text, _ = s.tokenizer.Decode([]int{tokenID})
-						} else {
-							text = fmt.Sprintf(" %d", tokenID)
-						}
-						s.recordFirstToken(seq)
-						seq.PushToken(tokenID, text)
-					}
+					s.emitGeneratedToken(seq, tokenID)
 				}
 			}
 			// Fall through to update metrics
@@ -400,25 +411,7 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 						seq.SetState(StateDecoding)
 					}
 					tokenID := s.sampler.Sample(singleLogitsData)
-					seq.AddGeneratedToken(tokenID)
-					if s.isStopToken(tokenID) {
-						s.recordFirstToken(seq)
-						seq.SetState(StateFinished)
-						seq.Close()
-					} else if s.config.MaxTokens > 0 && len(seq.GeneratedTokens()) >= s.config.MaxTokens {
-						s.recordFirstToken(seq)
-						seq.SetState(StateFinished)
-						seq.Close()
-					} else {
-						var text string
-						if s.tokenizer != nil {
-							text, _ = s.tokenizer.Decode([]int{tokenID})
-						} else {
-							text = fmt.Sprintf(" %d", tokenID)
-						}
-						s.recordFirstToken(seq)
-						seq.PushToken(tokenID, text)
-					}
+					s.emitGeneratedToken(seq, tokenID)
 				}
 			}
 			// Fall through
@@ -462,27 +455,7 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 			} else {
 				tokenID = s.sampleToken(logits, vocabSize)
 			}
-			seq.AddGeneratedToken(tokenID)
-
-			// Check for EOS
-			if s.isStopToken(tokenID) {
-				s.recordFirstToken(seq)
-				seq.SetState(StateFinished)
-				seq.Close()
-			} else if s.config.MaxTokens > 0 && len(seq.GeneratedTokens()) >= s.config.MaxTokens {
-				s.recordFirstToken(seq)
-				seq.SetState(StateFinished)
-				seq.Close()
-			} else {
-				var text string
-				if s.tokenizer != nil {
-					text, _ = s.tokenizer.Decode([]int{tokenID})
-				} else {
-					text = fmt.Sprintf(" %d", tokenID)
-				}
-				s.recordFirstToken(seq)
-				seq.PushToken(tokenID, text)
-			}
+			s.emitGeneratedToken(seq, tokenID)
 		} else {
 			// Multi-sequence or non-greedy: copy logits to CPU
 			logitsData := s.getLogitsOnCPU(logits, len(decodeSeqs)*vocabSize)
@@ -506,36 +479,9 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 
 				seqLogits := logitsData[start:end]
 
-				// Sample
+				// Sample and emit
 				tokenID := s.sampler.Sample(seqLogits)
-				seq.AddGeneratedToken(tokenID)
-
-				// Check for EOS
-				if s.isStopToken(tokenID) {
-					s.recordFirstToken(seq)
-					seq.SetState(StateFinished)
-					seq.Close()
-					continue
-				}
-
-				// Check max tokens
-				if s.config.MaxTokens > 0 && len(seq.GeneratedTokens()) >= s.config.MaxTokens {
-					s.recordFirstToken(seq)
-					seq.SetState(StateFinished)
-					seq.Close()
-					continue
-				}
-
-				// Decode token to text
-				var text string
-				if s.tokenizer != nil {
-					text, _ = s.tokenizer.Decode([]int{tokenID})
-				} else {
-					text = fmt.Sprintf(" %d", tokenID)
-				}
-
-				s.recordFirstToken(seq)
-				seq.PushToken(tokenID, text)
+				s.emitGeneratedToken(seq, tokenID)
 			}
 		}
 	}
@@ -649,7 +595,6 @@ func (s *Scheduler) runGPUPrefill(seq *Sequence) error {
 			return fmt.Errorf("GPU prefill failed: %w", err)
 		}
 		seq.SetPrefillComplete(len(promptTokens))
-		seq.AddGeneratedToken(tokenID)
 	} else {
 		logits, err := s.runtime.DecodeWithGPUKV(promptTokens, 0)
 		if err != nil {
@@ -674,7 +619,6 @@ func (s *Scheduler) runGPUPrefill(seq *Sequence) error {
 
 		// Sample first generated token
 		tokenID = s.sampler.Sample(seqLogits)
-		seq.AddGeneratedToken(tokenID)
 	}
 
 	// Update metrics (including sampling/sync time)
@@ -685,23 +629,9 @@ func (s *Scheduler) runGPUPrefill(seq *Sequence) error {
 	s.metrics.PrefillTime += prefillTime
 	s.mu.Unlock()
 
-	// Check for EOS
-	if s.isStopToken(tokenID) {
-		s.recordFirstToken(seq)
-		seq.SetState(StateFinished)
-		seq.Close()
+	if s.emitGeneratedToken(seq, tokenID) {
 		return nil
 	}
-
-	// Decode and push token
-	var text string
-	if s.tokenizer != nil {
-		text, _ = s.tokenizer.Decode([]int{tokenID})
-	} else {
-		text = fmt.Sprintf(" %d", tokenID)
-	}
-	s.recordFirstToken(seq)
-	seq.PushToken(tokenID, text)
 
 	// Transition to decode state
 	seq.SetState(StateDecoding)

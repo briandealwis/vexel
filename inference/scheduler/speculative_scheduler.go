@@ -2,7 +2,6 @@ package scheduler
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"vexel/inference/pkg/sampler"
@@ -190,35 +189,10 @@ func (ss *SpeculativeScheduler) runSpeculativeDecodeStep(ctx context.Context, ba
 		if seq.State() == StatePending {
 			seq.SetState(StateDecoding)
 		}
-
-		seq.AddGeneratedToken(tokenID)
 		emitted++
-
-		// Check for EOS
-		if ss.isStopToken(tokenID) {
-			ss.recordFirstToken(seq)
-			seq.SetState(StateFinished)
-			seq.Close()
+		if ss.emitGeneratedToken(seq, tokenID) {
 			break
 		}
-
-		// Check max tokens
-		if ss.config.MaxTokens > 0 && len(seq.GeneratedTokens()) >= ss.config.MaxTokens {
-			ss.recordFirstToken(seq)
-			seq.SetState(StateFinished)
-			seq.Close()
-			break
-		}
-
-		// Decode and push token
-		var text string
-		if ss.tokenizer != nil {
-			text, _ = ss.tokenizer.Decode([]int{tokenID})
-		} else {
-			text = fmt.Sprintf(" %d", tokenID)
-		}
-		ss.recordFirstToken(seq)
-		seq.PushToken(tokenID, text)
 	}
 
 	// Update metrics

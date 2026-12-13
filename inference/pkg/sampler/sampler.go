@@ -50,6 +50,94 @@ func (s *Sampler) IsGreedy() bool {
 	return s == nil || s.config.Temperature == 0
 }
 
+// RandFloat32 returns a uniform random float32 in [0, 1) from the sampler's RNG.
+func (s *Sampler) RandFloat32() float32 {
+	return s.rng.Float32()
+}
+
+// SampleFromDistribution samples a token index from a normalized probability distribution.
+func (s *Sampler) SampleFromDistribution(probs []float32) int {
+	return sampleFromProbs(probs, s.rng)
+}
+
+// Probabilities applies the sampler's exact temperature, top-K, and top-P transforms
+// to logits and returns the normalized probability distribution over the vocabulary.
+// At Temperature == 0 (greedy), returns a one-hot distribution at Argmax(logits).
+func (s *Sampler) Probabilities(logits []float32) []float32 {
+	if len(logits) == 0 {
+		return nil
+	}
+	probs := make([]float32, len(logits))
+	if s.IsGreedy() {
+		probs[Argmax(logits)] = 1.0
+		return probs
+	}
+
+	if s.config.TopK > 0 && s.config.TopK < len(logits) {
+		k := s.config.TopK
+		heap := make([]idxVal, k)
+		for i := 0; i < k; i++ {
+			heap[i] = idxVal{idx: i, val: logits[i]}
+		}
+		for i := k/2 - 1; i >= 0; i-- {
+			siftDownMin(heap, i, k)
+		}
+		for i := k; i < len(logits); i++ {
+			if logits[i] > heap[0].val {
+				heap[0] = idxVal{idx: i, val: logits[i]}
+				siftDownMin(heap, 0, k)
+			}
+		}
+		sort.Slice(heap, func(i, j int) bool { return heap[i].val > heap[j].val })
+
+		invTemp := float32(1.0) / s.config.Temperature
+		maxScaled := heap[0].val * invTemp
+		topProbs := make([]float32, k)
+		var sum float32
+		for i := 0; i < k; i++ {
+			p := float32(math.Exp(float64(heap[i].val*invTemp - maxScaled)))
+			topProbs[i] = p
+			sum += p
+		}
+		if sum > 0 {
+			for i := 0; i < k; i++ {
+				topProbs[i] /= sum
+			}
+		}
+		cutoff := k
+		if s.config.TopP > 0 && s.config.TopP < 1.0 {
+			var cum, keptSum float32
+			for i := 0; i < k; i++ {
+				cum += topProbs[i]
+				keptSum += topProbs[i]
+				if cum >= s.config.TopP {
+					cutoff = i + 1
+					break
+				}
+			}
+			if keptSum > 0 {
+				for i := 0; i < cutoff; i++ {
+					topProbs[i] /= keptSum
+				}
+			}
+		}
+		for i := 0; i < cutoff; i++ {
+			probs[heap[i].idx] = topProbs[i]
+		}
+		return probs
+	}
+
+	scaled := make([]float32, len(logits))
+	for i, v := range logits {
+		scaled[i] = v / s.config.Temperature
+	}
+	probs = softmax(scaled)
+	if s.config.TopP > 0 && s.config.TopP < 1.0 {
+		probs = topP(probs, s.config.TopP)
+	}
+	return probs
+}
+
 // Sample selects a token from the logits distribution.
 func (s *Sampler) Sample(logits []float32) int {
 	// Temperature 0 = greedy

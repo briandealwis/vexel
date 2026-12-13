@@ -66,6 +66,9 @@ type SpeculativeDecoder struct {
 	config      SpeculativeConfig
 	metrics     SpeculativeMetrics
 
+	// Stochastic verification state: full processed draft distributions q_i saved during GenerateDraftTokens
+	lastDraftDists [][]float32
+
 	// When all K draft tokens are accepted, the draft model has only processed
 	// [input, d0, ..., d_{K-2}] (stopping before d_{K-1}). We remember d_{K-1}
 	// and fold [d_{K-1}, nextInput] into the first step of the next draft call.
@@ -132,6 +135,7 @@ func (sd *SpeculativeDecoder) GenerateDraftTokens(startPos int) ([]int, []float3
 func (sd *SpeculativeDecoder) GenerateDraftTokensFrom(inputToken int, startPos int) ([]int, []float32, error) {
 	draftTokens := make([]int, 0, sd.config.NumDraftTokens)
 	draftProbs := make([]float32, 0, sd.config.NumDraftTokens)
+	sd.lastDraftDists = sd.lastDraftDists[:0]
 
 	startTime := time.Now()
 
@@ -179,8 +183,12 @@ func (sd *SpeculativeDecoder) GenerateDraftTokensFrom(inputToken int, startPos i
 			if logitsData == nil {
 				break
 			}
-			tokenID = sd.sampler.Sample(logitsData)
-			tokenProb = getTokenProbability(logitsData, tokenID, sd.sampler)
+			dist := sd.sampler.Probabilities(logitsData)
+			tokenID = sd.sampler.SampleFromDistribution(dist)
+			if tokenID >= 0 && tokenID < len(dist) {
+				tokenProb = dist[tokenID]
+			}
+			sd.lastDraftDists = append(sd.lastDraftDists, dist)
 		}
 
 		if hasRecurrent && i < numDraft-1 {
@@ -265,34 +273,10 @@ func (sd *SpeculativeDecoder) VerifyDraftTokens(
 		return 0, 0, nil, nil
 	}
 
-	// Verify each draft token
-	// Target logits[i] predicts the token at position i+1
-	// So target logits[0] predicts draftTokens[0], etc.
-	for i, draftToken := range draftTokens {
-		targetLogits := allLogits[i*vocabSize : (i+1)*vocabSize]
-
-		// Get target model's probability for the draft token
-		targetProb := getTokenProbability(targetLogits, draftToken, sd.sampler)
-
-		// Get target model's preferred token
-		targetToken := sd.sampler.Sample(targetLogits)
-
-		// Accept if target agrees with draft or if probability is high enough
-		// Standard speculative decoding: accept if target would have sampled this token
-		if draftToken == targetToken || targetProb >= draftProbs[i] {
-			numAccepted++
-			sd.metrics.DraftTokensAccepted++
-		} else {
-			// Reject: return the correct token from target model
-			return numAccepted, targetToken, targetLogits, nil
-		}
-	}
-
-	// All draft tokens accepted!
-	// Sample one more token from the last position's logits
-	finalLogits = allLogits[len(draftTokens)*vocabSize:]
-	finalToken = sd.sampler.Sample(finalLogits)
-
+	numAccepted, finalToken, finalLogits = verifyDraftWithDistributions(
+		allLogits, draftTokens, draftProbs, sd.lastDraftDists, vocabSize, sd.sampler,
+	)
+	sd.metrics.DraftTokensAccepted += numAccepted
 	return numAccepted, finalToken, finalLogits, nil
 }
 
@@ -300,16 +284,26 @@ func (sd *SpeculativeDecoder) VerifyDraftTokens(
 // It checks draft tokens against pre-computed target model logits and returns
 // the number of accepted tokens, the final token (correction or bonus), and
 // the final position's logits.
-//
-// allLogits: flat []float32 with shape [(numDraft+1) * vocabSize] or [numDraft * vocabSize]
-// draftTokens: proposed tokens from the draft model
-// draftProbs: probability of each draft token from the draft model
-// vocabSize: vocabulary size for slicing logits
-// s: sampler for token selection (argmax at temp=0)
 func verifyDraftAgainstLogits(
 	allLogits []float32,
 	draftTokens []int,
 	draftProbs []float32,
+	vocabSize int,
+	s *sampler.Sampler,
+) (numAccepted int, finalToken int, finalLogits []float32) {
+	return verifyDraftWithDistributions(allLogits, draftTokens, draftProbs, nil, vocabSize, s)
+}
+
+// verifyDraftWithDistributions implements lossless speculative verification:
+//   - Greedy (temp == 0): accept iff draftToken == argmax(targetLogits).
+//   - Stochastic (temp > 0): Leviathan et al. / Chen et al. rejection sampling using the
+//     exact temperature/top-K/top-P processed distributions p (target) and q (draft):
+//     accept with probability min(1, p(d)/q(d)); on rejection resample from norm(max(0, p - q)).
+func verifyDraftWithDistributions(
+	allLogits []float32,
+	draftTokens []int,
+	draftProbs []float32,
+	draftDists [][]float32,
 	vocabSize int,
 	s *sampler.Sampler,
 ) (numAccepted int, finalToken int, finalLogits []float32) {
@@ -323,19 +317,59 @@ func verifyDraftAgainstLogits(
 		}
 		targetLogits := allLogits[i*vocabSize : (i+1)*vocabSize]
 
-		// Get target model's probability for the draft token
-		targetProb := getTokenProbability(targetLogits, draftToken, s)
-
-		// Get target model's preferred token
-		targetToken := s.Sample(targetLogits)
-
-		// Accept if target agrees with draft or if probability is high enough
-		if draftToken == targetToken || targetProb >= draftProbs[i] {
-			numAccepted++
-		} else {
-			// Reject: return the correct token from target model
+		if s.IsGreedy() {
+			targetToken := sampler.Argmax(targetLogits)
+			if draftToken == targetToken {
+				numAccepted++
+				continue
+			}
 			return numAccepted, targetToken, targetLogits
 		}
+
+		// Exact target probability distribution under the active sampler settings
+		targetDist := s.Probabilities(targetLogits)
+		var pt float32
+		if draftToken >= 0 && draftToken < len(targetDist) {
+			pt = targetDist[draftToken]
+		}
+		var qd float32
+		if i < len(draftDists) && draftToken >= 0 && draftToken < len(draftDists[i]) {
+			qd = draftDists[i][draftToken]
+		} else if i < len(draftProbs) {
+			qd = draftProbs[i]
+		}
+
+		// Accept with probability min(1, p_t(d) / q_d(d))
+		accept := false
+		if pt >= qd {
+			accept = true
+		} else if qd > 0 && s.RandFloat32() < pt/qd {
+			accept = true
+		}
+		if accept {
+			numAccepted++
+			continue
+		}
+
+		// Reject: resample from residual distribution norm(max(0, p - q)) when q is available
+		if i < len(draftDists) && len(draftDists[i]) == len(targetDist) {
+			residual := make([]float32, len(targetDist))
+			var sum float32
+			for v, p := range targetDist {
+				if diff := p - draftDists[i][v]; diff > 0 {
+					residual[v] = diff
+					sum += diff
+				}
+			}
+			if sum > 0 {
+				invSum := float32(1.0) / sum
+				for v := range residual {
+					residual[v] *= invSum
+				}
+				return numAccepted, s.SampleFromDistribution(residual), targetLogits
+			}
+		}
+		return numAccepted, s.SampleFromDistribution(targetDist), targetLogits
 	}
 
 	// All draft tokens accepted — sample bonus token from next position if available

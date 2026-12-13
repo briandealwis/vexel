@@ -116,6 +116,39 @@ func TestVerifyDraftRejectLast(t *testing.T) {
 	}
 }
 
+// TestVerifyDraftStochasticLosslessDistribution verifies that temp > 0 rejection sampling
+// plus residual resampling recovers the exact target distribution p(x) regardless of draft q(x).
+func TestVerifyDraftStochasticLosslessDistribution(t *testing.T) {
+	s := sampler.New(sampler.Config{Temperature: 0.8, TopK: 0, TopP: 1.0}, 12345)
+	targetLogits := []float32{2.0, 1.0, 0.2, -0.5}
+	draftLogits := []float32{0.1, 2.2, 0.5, 1.5}
+
+	targetDist := s.Probabilities(targetLogits)
+	draftDist := s.Probabilities(draftLogits)
+
+	const trials = 20000
+	counts := make([]int, len(targetLogits))
+	for i := 0; i < trials; i++ {
+		dTok := s.SampleFromDistribution(draftDist)
+		accepted, finalTok, _ := verifyDraftWithDistributions(
+			targetLogits, []int{dTok}, []float32{draftDist[dTok]}, [][]float32{draftDist}, len(targetLogits), s,
+		)
+		var outTok int
+		if accepted == 1 {
+			outTok = dTok
+		} else {
+			outTok = finalTok
+		}
+		counts[outTok]++
+	}
+	for v, wantP := range targetDist {
+		gotP := float64(counts[v]) / float64(trials)
+		if math.Abs(gotP-float64(wantP)) > 0.015 {
+			t.Errorf("token %d empirical prob = %.4f, want exact target prob = %.4f", v, gotP, wantP)
+		}
+	}
+}
+
 // TestVerifyDraftEmpty verifies behavior with no draft tokens.
 func TestVerifyDraftEmpty(t *testing.T) {
 	s := sampler.New(sampler.Config{Temperature: 0}, 42)
@@ -162,7 +195,8 @@ func TestVerifyDraftProbabilityAcceptance(t *testing.T) {
 	allLogits[0*vocabSize+1] = 2.0 // token 1 has decent probability
 	allLogits[1*vocabSize+7%vocabSize] = 10.0 // bonus
 
-	s := sampler.New(sampler.Config{Temperature: 0}, 42)
+	// Stochastic probability-based acceptance (Temperature > 0; greedy requires exact argmax match)
+	s := sampler.New(sampler.Config{Temperature: 1.0}, 42)
 
 	accepted, _, _ := verifyDraftAgainstLogits(
 		allLogits, draftTokens, draftProbs, vocabSize, s,
