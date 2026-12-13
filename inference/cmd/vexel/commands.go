@@ -34,6 +34,11 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose in
 		return nil, nil, nil, fmt.Errorf("--model flag is required")
 	}
 
+	// Direct HuggingFace safetensors directory path for Inkling 2 / Inkling 2 Loop.
+	if runtime.IsInkling2ModelPath(modelPath) {
+		return initInkling2Model(modelPath, tokenizerPath, maxTokens, verbose)
+	}
+
 	// Overlap Metal backend initialization with GGUF header parsing & tokenizer loading.
 	type metalInitRes struct {
 		backend *metal.Backend
@@ -155,6 +160,104 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose in
 	}
 
 	return model, tok, gpuBackend, nil
+}
+
+// initInkling2Model loads an Inkling 2 / Inkling 2 Loop model directory directly
+// from HuggingFace safetensors with zero-copy Metal mmap.
+func initInkling2Model(modelPath string, tokenizerPath string, maxTokens int, verbose int) (*runtime.ModelRuntime, *tokenizer.Tokenizer, *metal.Backend, error) {
+	type metalInitRes struct {
+		backend *metal.Backend
+		err     error
+	}
+	metalCh := make(chan metalInitRes, 1)
+	go func() {
+		// Inkling 2 (~19 GB weights + bundled MTP drafter) avoids macOS 27 Metal 4
+		// dual-residency-set validation stalls on Metal 3 (~2x faster MTP draft, identical M=1).
+		// Set VEXEL_METAL4=1 to explicitly force Metal 4.
+		var b *metal.Backend
+		var err error
+		if os.Getenv("VEXEL_METAL4") == "1" {
+			b, err = metal.NewBackend(0)
+		} else {
+			b, err = metal.NewBackendMetal3(0)
+		}
+		metalCh <- metalInitRes{backend: b, err: err}
+	}()
+
+	modelCfg, err := runtime.LoadInkling2Config(modelPath)
+	if err != nil {
+		res := <-metalCh
+		if res.backend != nil {
+			res.backend.Close()
+		}
+		return nil, nil, nil, err
+	}
+
+	tokSrc := tokenizerPath
+	if tokSrc == "" {
+		tokSrc = filepath.Join(modelCfg.Inkling2.ModelDir, "tokenizer.json")
+	}
+	type tokInitRes struct {
+		tok *tokenizer.Tokenizer
+		err error
+	}
+	tokCh := make(chan tokInitRes, 1)
+	go func() {
+		t, e := tokenizer.Load(tokSrc)
+		if e == nil {
+			if modelCfg.Inkling2.EOSTokenID > 0 {
+				t.SetEOS(modelCfg.Inkling2.EOSTokenID)
+			}
+			t.SetAddBOS(false)
+		}
+		tokCh <- tokInitRes{tok: t, err: e}
+	}()
+
+	res := <-metalCh
+	if res.err != nil {
+		<-tokCh
+		return nil, nil, nil, fmt.Errorf("metal backend: %w", res.err)
+	}
+	gpuBackend := res.backend
+
+	maxContextLen := 2048
+	maxBatchSize := maxContextLen
+	if maxTokens > maxBatchSize {
+		maxBatchSize = maxTokens
+	}
+	memCtx := memory.NewInferenceContext(tensor.Metal)
+	totalScratch := modelCfg.GPUKVArenaBytes(maxBatchSize)
+	memCtx.AddArenaWithBackend(memory.Scratch, int(totalScratch), gpuBackend.Alloc)
+
+	model, err := runtime.NewModelRuntime(gpuBackend, memCtx, nil, modelCfg)
+	if err != nil {
+		<-tokCh
+		gpuBackend.Close()
+		return nil, nil, nil, fmt.Errorf("create runtime: %w", err)
+	}
+	if verbose > 0 {
+		log.Printf("Loading Inkling 2 safetensors from %s...", modelPath)
+	}
+	if err := model.LoadInkling2Safetensors(modelPath); err != nil {
+		<-tokCh
+		gpuBackend.Close()
+		return nil, nil, nil, err
+	}
+	model.CreateGPUKVCache(maxContextLen)
+	gpuBackend.PrewarmInkling2Pipelines()
+
+	tokRes := <-tokCh
+	if tokRes.err != nil {
+		gpuBackend.Close()
+		return nil, nil, nil, fmt.Errorf("load tokenizer %s: %w", tokSrc, tokRes.err)
+	}
+	if tokenizerPath == "" {
+		log.Printf("Loaded tokenizer from %s", tokSrc)
+	}
+	if verbose > 2 {
+		fmt.Print(tokRes.tok.Dump())
+	}
+	return model, tokRes.tok, gpuBackend, nil
 }
 
 // loadDraftModel loads a separate draft model for speculative decoding on a child
@@ -347,16 +450,41 @@ func runGenerate(globals GlobalFlags, args []string) error {
 		runFunc = ss.Run
 		specMetricsFn = ss.SpecMetrics
 	} else if globals.Speculative || gf.Speculative {
-		ns, err := scheduler.NewNGramSpeculativeScheduler(model, tok, schedConfig, 6)
-		if err != nil {
-			return fmt.Errorf("create n-gram speculative scheduler: %w", err)
+		if model.Config().HasInkling2() && model.Config().Inkling2.HasMTP() {
+			maxSeqLen := 4096
+			if gf.MaxTokens+1024 > maxSeqLen {
+				maxSeqLen = gf.MaxTokens + 1024
+			}
+			mtp, err := runtime.LoadInkling2MTP(model, globals.Model, maxSeqLen)
+			if err != nil {
+				return fmt.Errorf("load Inkling 2 MTP drafter: %w", err)
+			}
+			defer mtp.Close()
+			if cache := model.GPUKVCache(); cache != nil {
+				cache.EnableSpeculativeCheckpoints(mtp.BlockSize())
+			}
+			ms, err := scheduler.NewInkling2MTPScheduler(model, mtp, tok, schedConfig)
+			if err != nil {
+				return fmt.Errorf("create Inkling 2 MTP scheduler: %w", err)
+			}
+			if globals.Verbose > 0 {
+				log.Printf("Using lossless Inkling 2 DSpark MTP speculative decoding (block=%d, gamma=%d)", mtp.BlockSize(), mtp.Gamma())
+			}
+			baseSched = ms.Scheduler
+			runFunc = ms.Run
+			specMetricsFn = ms.SpecMetrics
+		} else {
+			ns, err := scheduler.NewNGramSpeculativeScheduler(model, tok, schedConfig, 6)
+			if err != nil {
+				return fmt.Errorf("create n-gram speculative scheduler: %w", err)
+			}
+			if globals.Verbose > 0 {
+				log.Printf("Using lossless n-gram / prompt-lookup speculative decoding")
+			}
+			baseSched = ns.Scheduler
+			runFunc = ns.Run
+			specMetricsFn = ns.SpecMetrics
 		}
-		if globals.Verbose > 0 {
-			log.Printf("Using lossless n-gram / prompt-lookup speculative decoding")
-		}
-		baseSched = ns.Scheduler
-		runFunc = ns.Run
-		specMetricsFn = ns.SpecMetrics
 	} else {
 		sched, err := scheduler.NewScheduler(model, tok, schedConfig)
 		if err != nil {

@@ -151,7 +151,8 @@ type ModelConfig struct {
 	PLEHeadOffsets      []uint64 // Row offset per head into per_layer_token_embd
 	PLEHeadVocabSizes   []uint64 // Prime table size per head
 
-	Architecture string // Architecture name from GGUF (e.g., "llama", "phi2", "qwen35", "qwen4exp")
+	Architecture string          // Architecture name from GGUF/HF (e.g., "llama", "phi2", "qwen35", "qwen4exp", "inkling2_loop")
+	Inkling2     *Inkling2Config // Non-nil for Inkling 2 / Inkling 2 Loop models
 }
 
 // EffectiveHeadDim returns the attention head dimension, preferring explicit HeadDim
@@ -457,8 +458,8 @@ func (c ModelConfig) GPUKVArenaBytes(maxBatchSize int) int64 {
 	}
 	logitsBytes := logitsRows * int64(c.VocabSize) * 4
 
-	if c.HasHyperConnections() {
-		total := tokenBytes + int64(c.VocabSize)*4 + 64*1024
+	if c.HasHyperConnections() || c.HasInkling2() {
+		total := tokenBytes + logitsBytes + 64*1024
 		return total + total/10
 	}
 

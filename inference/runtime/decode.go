@@ -457,6 +457,9 @@ func (m *ModelRuntime) decodeWithGPUKV(tokens []int, pos int, greedy bool) (tens
 	if m.config.HasHyperConnections() {
 		return m.decodeQwen4WithGPUKV(tokens, pos, greedy)
 	}
+	if m.config.HasInkling2() {
+		return m.decodeInkling2WithGPUKV(tokens, pos, greedy)
+	}
 
 	if m.gpuCache == nil {
 		return tensor.Tensor{}, 0, fmt.Errorf("GPU KV cache not initialized")
@@ -1204,6 +1207,9 @@ func (m *ModelRuntime) VerifySpeculative(tokens []int, pos int) (tensor.Tensor, 
 // greedy argmax tokens for all len(tokens) positions on GPU inside a single command buffer.
 // Caller must invoke CommitSpeculative(acceptedIdx, len(tokens), pos+acceptedIdx+1) afterward.
 func (m *ModelRuntime) VerifySpeculativeGreedy(tokens []int, pos int) ([]int, error) {
+	if m.config.HasInkling2() {
+		return m.VerifyInkling2SpeculativeGreedy(tokens, pos, tensor.DevicePtr{})
+	}
 	if m.config.HasHyperConnections() {
 		return m.verifyQwen4SpeculativeGreedy(tokens, pos)
 	}

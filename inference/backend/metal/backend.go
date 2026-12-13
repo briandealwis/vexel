@@ -79,6 +79,10 @@ type Backend struct {
 	qwen4PipeOnce sync.Once
 	qwen4         qwen4Pipelines
 
+	// Lazy compilation for Inkling 2 / Inkling 2 Loop pipelines
+	inkling2PipeOnce sync.Once
+	inkling2         inkling2Pipelines
+
 	// Buffer pool for temporary allocations
 	pool *bufferPool
 
@@ -213,6 +217,7 @@ type Backend struct {
 	// BF16 Matmul pipelines (for weight matrices in BFloat16 format)
 	matvecBF16NR2Pipeline       unsafe.Pointer
 	matvecBF16V2Pipeline        unsafe.Pointer
+	matvecBF16V3NR4Pipeline     unsafe.Pointer
 	matvecBF16V2NR1Pipeline     unsafe.Pointer
 	matmulBF16SmallMPipeline    unsafe.Pointer
 	matmulBF16SimdgroupPipeline unsafe.Pointer
@@ -300,8 +305,18 @@ func flashAttentionMinSeqLen() int {
 	return fa2MinSeqLen
 }
 
-// NewBackend creates a new Metal backend.
+// NewBackend creates a new Metal backend (Metal 4 on macOS 26+, unless VEXEL_METAL3=1).
 func NewBackend(deviceID int) (*Backend, error) {
+	return newBackend(deviceID, true)
+}
+
+// NewBackendMetal3 creates a Metal 3 command-queue backend (useful for ~20 GB models with
+// dual target/draft residency sets on 36 GB UMA where Metal 4 residency re-validation stalls).
+func NewBackendMetal3(deviceID int) (*Backend, error) {
+	return newBackend(deviceID, false)
+}
+
+func newBackend(deviceID int, allowMetal4 bool) (*Backend, error) {
 	b := &Backend{
 		deviceID:    deviceID,
 		pool:        newBufferPool(),
@@ -315,7 +330,11 @@ func NewBackend(deviceID int) (*Backend, error) {
 		return nil, fmt.Errorf("no Metal device available")
 	}
 
-	b.queue = C.metal_create_command_queue(b.device)
+	if allowMetal4 {
+		b.queue = C.metal_create_command_queue(b.device)
+	} else {
+		b.queue = C.metal_create_command_queue_metal3(b.device)
+	}
 	if b.queue == nil {
 		return nil, fmt.Errorf("failed to create command queue")
 	}
@@ -356,7 +375,11 @@ func (b *Backend) NewChildBackend() (*Backend, error) {
 		liveBuffers:  make(map[unsafe.Pointer]struct{}),
 		profiler:     NewDispatchProfiler(),
 	}
-	child.queue = C.metal_create_command_queue(b.device)
+	if b.IsMetal4() {
+		child.queue = C.metal_create_command_queue(b.device)
+	} else {
+		child.queue = C.metal_create_command_queue_metal3(b.device)
+	}
 	if child.queue == nil {
 		return nil, fmt.Errorf("failed to create child command queue")
 	}
@@ -376,6 +399,21 @@ func (b *Backend) NewChildBackend() (*Backend, error) {
 	child.bf16F32PipeSpecs = childBF
 	child.extraPipeSpecs = childExtra
 	return child, nil
+}
+
+// NewChildBackendInterface returns an isolated child backend as backend.Backend
+// (for packages that do not import backend/metal directly).
+func (b *Backend) NewChildBackendInterface() (backend.Backend, error) {
+	return b.NewChildBackend()
+}
+
+// AddBufferToResidency registers an externally owned MTLBuffer on the same MTLDevice
+// (e.g., a shared target embedding/unembed weight or aux buffer) into this backend's
+// MTLResidencySet without pulling in the owner backend's full residency set.
+func (b *Backend) AddBufferToResidency(ptr tensor.DevicePtr) {
+	if b.residencySet != nil && !ptr.IsNil() {
+		C.metal_residency_add(b.residencySet, unsafe.Pointer(ptr.Addr()))
+	}
 }
 
 func (b *Backend) pipelineEntries() (coreEntries, bf16F32Entries, extraEntries []pipeEntry) {
@@ -448,6 +486,7 @@ func (b *Backend) pipelineEntries() (coreEntries, bf16F32Entries, extraEntries [
 		{&b.gatedDeltaNetF16StateCkptPipeline, "gated_delta_net_f16state_ckpt_f32", 2, 128, 0x18},
 		{&b.matvecBF16NR2Pipeline, "matvec_bf16_nr2_f32", 1, 256, 0x2},
 		{&b.matvecBF16V2Pipeline, "matvec_bf16_v2_f32", 2, 64, 0x2},
+		{&b.matvecBF16V3NR4Pipeline, "matvec_bf16_v3_nr4_f32", 2, 64, 0x2},
 		{&b.matvecBF16V2NR1Pipeline, "matvec_bf16_v2_nr1_f32", 2, 64, 0x2},
 		{&b.matmulBF16SmallMPipeline, "matmul_bf16_smallm_f32", 2, 64, 0x2},
 		{&b.matmulBF16SimdgroupPipeline, "matmul_bf16_simdgroup_f32", 1, 128, 0x2},
@@ -648,6 +687,7 @@ func (b *Backend) Close() {
 		b.argmaxResultBuf = nil
 	}
 	b.releaseQwen4Pipelines()
+	b.releaseInkling2Pipelines()
 	if b.queue != nil {
 		C.metal_destroy_command_queue(b.queue)
 		b.queue = nil
@@ -1604,6 +1644,14 @@ func (b *Backend) MatMulBF16(a, bMat, out tensor.DevicePtr, m, n, k int) {
 					C.int(n), C.int(k))
 				return
 			}
+			if n >= 256 && k%8 == 0 && b.matvecBF16V3NR4Pipeline != nil {
+				C.metal_matvec_bf16_v3_nr4_f32(b.queue, b.matvecBF16V3NR4Pipeline,
+					unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()),
+					unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()),
+					unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
+					C.int(n), C.int(k))
+				return
+			}
 			if b.matvecBF16V2Pipeline != nil {
 				C.metal_matvec_bf16_v2_f32(b.queue, b.matvecBF16V2Pipeline,
 					unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()),
@@ -1621,13 +1669,13 @@ func (b *Backend) MatMulBF16(a, bMat, out tensor.DevicePtr, m, n, k int) {
 			unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()),
 			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
 			C.int(n), C.int(k))
-	} else if m >= 2 && m <= 8 && k%4 == 0 && b.matmulBF16SmallMPipeline != nil {
+	} else if m >= 2 && m <= 5 && k%4 == 0 && b.matmulBF16SmallMPipeline != nil {
 		C.metal_matmul_bf16_smallm_f32(b.queue, b.matmulBF16SmallMPipeline,
 			unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()),
 			unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()),
 			unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()),
 			C.int(m), C.int(n), C.int(k))
-	} else if m > 8 && k%32 == 0 && b.matmulBF16SimdgroupPipeline != nil {
+	} else if m >= 6 && k%32 == 0 && b.matmulBF16SimdgroupPipeline != nil {
 		C.metal_matmul_bf16_simdgroup_f32(b.queue, b.matmulBF16SimdgroupPipeline,
 			unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()),
 			unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()),

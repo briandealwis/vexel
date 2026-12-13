@@ -12,6 +12,7 @@ extern "C" {
 // Device and queue management
 void* metal_create_device(void);
 void* metal_create_command_queue(void* device);
+void* metal_create_command_queue_metal3(void* device);
 void metal_destroy_command_queue(void* queue);
 int metal_is_metal4(void* queue);
 const char* metal_device_name(void* device);
@@ -932,6 +933,7 @@ void metal_matvec_q8_0_v2_f32(void* queue, void* pipeline, void* A, uint64_t AOf
 void metal_matvec_q8_0_v2_nr4_f32(void* queue, void* pipeline, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K);
 void metal_matmul_q8_0_simdgroup_f32(void* queue, void* pipeline, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int M, int N, int K);
 void metal_matvec_bf16_v2_f32(void* queue, void* pipeline, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K);
+void metal_matvec_bf16_v3_nr4_f32(void* queue, void* pipeline, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K);
 void metal_matvec_bf16_v2_nr1_f32(void* queue, void* pipeline, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int N, int K);
 void metal_matmul_bf16_smallm_f32(void* queue, void* pipeline, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int M, int N, int K);
 void metal_matmul_bf16_simdgroup_f32(void* queue, void* pipeline, void* A, uint64_t AOff, void* B, uint64_t BOff, void* C, uint64_t COff, int M, int N, int K);
@@ -958,6 +960,235 @@ void metal_dilated_causal_conv1d_silu_ckpt_f32(
     void* out, uint64_t outOff,
     void* convCkpt, uint64_t convCkptOff,
     int seqLen, int channels, int kernelSize, int dilation);
+
+// Inkling 2 / Inkling 2 Loop kernels
+void metal_embedding_bf16_f32(
+    void* queue, void* pipeline,
+    void* tokens, uint64_t tokensOff,
+    void* weight, uint64_t weightOff,
+    void* out, uint64_t outOff,
+    int seqLen, int vocabSize, int hiddenDim);
+void metal_rmsnorm_nogamma_f32(
+    void* queue, void* pipeline,
+    void* x, uint64_t xOff,
+    void* out, uint64_t outOff,
+    int rows, int cols, float eps);
+void metal_attn_res_mix_normed_f32(
+    void* queue, void* pipeline,
+    void* normStates, uint64_t normStatesOff,
+    void* queries, uint64_t queriesOff,
+    void* out, uint64_t outOff,
+    int numStates, int numQueries, int seqLen, int hiddenDim);
+void metal_loop_control_prep_f32(
+    void* queue, void* pipeline,
+    void* cur, uint64_t curOff,
+    void* msg, uint64_t msgOff,
+    void* out, uint64_t outOff,
+    int seqLen, int hiddenDim, float eps);
+void metal_loop_control_apply_f32(
+    void* queue, void* pipeline,
+    void* cur, uint64_t curOff,
+    void* msg, uint64_t msgOff,
+    void* gain, uint64_t gainOff,
+    void* forget, uint64_t forgetOff,
+    void* out, uint64_t outOff,
+    int n);
+void metal_short_conv_residual_f32(
+    void* queue, void* pipeline,
+    void* x, uint64_t xOff,
+    void* weight, uint64_t weightOff,
+    void* dynamic, uint64_t dynamicOff,
+    void* convState, uint64_t convStateOff,
+    void* out, uint64_t outOff,
+    int seqLen, int channels, int numHeads, int kernelSize, int hasDyn);
+void metal_head_l2_clip_scale_f32(
+    void* queue, void* pipeline,
+    void* x, uint64_t xOff,
+    void* channelScale, uint64_t channelScaleOff,
+    void* out, uint64_t outOff,
+    int seqLen, int numHeads, int headDim, float threshold,
+    int startPos, int logFloor, float logAlpha, int hasScale);
+void metal_sdpa_inkling2_f16(
+    void* queue, void* pipeline,
+    void* q, uint64_t qOff,
+    void* kCache, uint64_t kCacheOff,
+    void* vCache, uint64_t vCacheOff,
+    void* relBias, uint64_t relBiasOff,
+    void* sinks, uint64_t sinksOff,
+    void* out, uint64_t outOff,
+    int seqLen, int startPos, int numQHeads, int numKVHeads,
+    int headDim, int kvHeadStride, int relExtent, int swaWindow, float scale);
+void metal_moe_router_sigmoid_bias_topk_f32(
+    void* queue, void* pipeline,
+    void* logits, uint64_t logitsOff,
+    void* bias, uint64_t biasOff,
+    void* expertIndices, uint64_t expertIndicesOff,
+    void* expertWeights, uint64_t expertWeightsOff,
+    int seqLen, int numExperts, int topK, float routeScale, float normEps, int hasBias);
+void metal_moe_expert_w13_situ_nvfp4_f32(
+    void* queue, void* pipeline,
+    void* x, uint64_t xOff,
+    void* w13Packed, uint64_t w13PackedOff,
+    void* w13Scale, uint64_t w13ScaleOff,
+    void* outerScale, uint64_t outerScaleOff,
+    void* expertIndices, uint64_t expertIndicesOff,
+    void* out, uint64_t outOff,
+    int seqLen, int topK, int nIn, int nFF, float gateSoftcap, float upSoftcap);
+void metal_moe_expert_w2_accum_nvfp4_f32(
+    void* queue, void* pipeline,
+    void* hidden, uint64_t hiddenOff,
+    void* w2Packed, uint64_t w2PackedOff,
+    void* w2Scale, uint64_t w2ScaleOff,
+    void* outerScale, uint64_t outerScaleOff,
+    void* expertIndices, uint64_t expertIndicesOff,
+    void* expertWeights, uint64_t expertWeightsOff,
+    void* out, uint64_t outOff,
+    int seqLen, int topK, int nFF, int nOut);
+void metal_moe_expert_w13_situ_mxfp8_f32(
+    void* queue, void* pipeline,
+    void* x, uint64_t xOff,
+    void* w13FP8, uint64_t w13FP8Off,
+    void* w13Scale, uint64_t w13ScaleOff,
+    void* expertIndices, uint64_t expertIndicesOff,
+    void* out, uint64_t outOff,
+    int seqLen, int topK, int nIn, int nFF, float gateSoftcap, float upSoftcap);
+void metal_moe_expert_w2_accum_mxfp8_f32(
+    void* queue, void* pipeline,
+    void* hidden, uint64_t hiddenOff,
+    void* w2FP8, uint64_t w2FP8Off,
+    void* w2Scale, uint64_t w2ScaleOff,
+    void* expertIndices, uint64_t expertIndicesOff,
+    void* expertWeights, uint64_t expertWeightsOff,
+    void* out, uint64_t outOff,
+    int seqLen, int topK, int nFF, int nOut);
+void metal_logit_softcap_f32(
+    void* queue, void* pipeline,
+    void* x, uint64_t xOff,
+    int n, float cap);
+void metal_moe_group_experts_f32(
+    void* queue, void* pipeline,
+    void* expertIndices, uint64_t expertIndicesOff,
+    void* expertWeights, uint64_t expertWeightsOff,
+    void* uniqueExperts, uint64_t uniqueExpertsOff,
+    void* expOffsets, uint64_t expOffsetsOff,
+    void* sortedTok, uint64_t sortedTokOff,
+    void* sortedSlot, uint64_t sortedSlotOff,
+    void* sortedW, uint64_t sortedWOff,
+    int seqLen, int topK, int maxSlots, int hasWeights);
+void metal_moe_expert_w13_situ_nvfp4_grouped_f32(
+    void* queue, void* pipeline,
+    void* x, uint64_t xOff,
+    void* w13Packed, uint64_t w13PackedOff,
+    void* w13Scale, uint64_t w13ScaleOff,
+    void* outerScale, uint64_t outerScaleOff,
+    void* uniqueExperts, uint64_t uniqueExpertsOff,
+    void* expOffsets, uint64_t expOffsetsOff,
+    void* sortedTok, uint64_t sortedTokOff,
+    void* sortedSlot, uint64_t sortedSlotOff,
+    void* out, uint64_t outOff,
+    int nIn, int nFF, int maxSlots, float gateSoftcap, float upSoftcap);
+void metal_moe_expert_w2_nvfp4_grouped_f32(
+    void* queue, void* pipeline,
+    void* hidden, uint64_t hiddenOff,
+    void* w2Packed, uint64_t w2PackedOff,
+    void* w2Scale, uint64_t w2ScaleOff,
+    void* outerScale, uint64_t outerScaleOff,
+    void* uniqueExperts, uint64_t uniqueExpertsOff,
+    void* expOffsets, uint64_t expOffsetsOff,
+    void* sortedSlot, uint64_t sortedSlotOff,
+    void* sortedW, uint64_t sortedWOff,
+    void* expOut, uint64_t expOutOff,
+    int nFF, int nOut, int maxSlots);
+void metal_moe_expert_w13_situ_mxfp8_grouped_f32(
+    void* queue, void* pipeline,
+    void* x, uint64_t xOff,
+    void* w13FP8, uint64_t w13FP8Off,
+    void* w13Scale, uint64_t w13ScaleOff,
+    void* uniqueExperts, uint64_t uniqueExpertsOff,
+    void* expOffsets, uint64_t expOffsetsOff,
+    void* sortedTok, uint64_t sortedTokOff,
+    void* sortedSlot, uint64_t sortedSlotOff,
+    void* out, uint64_t outOff,
+    int nIn, int nFF, int maxSlots, float gateSoftcap, float upSoftcap);
+void metal_moe_expert_w2_mxfp8_grouped_f32(
+    void* queue, void* pipeline,
+    void* hidden, uint64_t hiddenOff,
+    void* w2FP8, uint64_t w2FP8Off,
+    void* w2Scale, uint64_t w2ScaleOff,
+    void* uniqueExperts, uint64_t uniqueExpertsOff,
+    void* expOffsets, uint64_t expOffsetsOff,
+    void* sortedSlot, uint64_t sortedSlotOff,
+    void* sortedW, uint64_t sortedWOff,
+    void* expOut, uint64_t expOutOff,
+    int nFF, int nOut, int maxSlots);
+void metal_moe_reduce_topk_f32(
+    void* queue, void* pipeline,
+    void* expOut, uint64_t expOutOff,
+    void* out, uint64_t outOff,
+    int seqLen, int topK, int nOut);
+void metal_short_conv_residual_ckpt_f32(
+    void* queue, void* pipeline,
+    void* x, uint64_t xOff,
+    void* weight, uint64_t weightOff,
+    void* dynamic, uint64_t dynamicOff,
+    void* convState, uint64_t convStateOff,
+    void* out, uint64_t outOff,
+    void* convCkpt, uint64_t convCkptOff,
+    int seqLen, int channels, int numHeads, int kernelSize, int hasDyn, int ckptStepFloats);
+void metal_inkling2_mtp_mix_rmsnorm_f32(
+    void* queue, void* pipeline,
+    void* aux, uint64_t auxOff,
+    void* weight, uint64_t weightOff,
+    void* out, uint64_t outOff,
+    float a0, float a1, float a2, float a3,
+    int auxSeqLen, int rowOffset, int nTok, int hiddenDim, float eps);
+void metal_inkling2_mtp_qknorm_rope_f32(
+    void* queue, void* pipeline,
+    void* x, uint64_t xOff,
+    void* weight, uint64_t weightOff,
+    void* out, uint64_t outOff,
+    int seqLen, int numHeads, int headDim, int startPos, float theta, float eps);
+void metal_inkling2_mtp_sdpa_f16(
+    void* queue, void* pipeline,
+    void* q, uint64_t qOff,
+    void* kCache, uint64_t kCacheOff,
+    void* vCache, uint64_t vCacheOff,
+    void* kBlk, uint64_t kBlkOff,
+    void* vBlk, uint64_t vBlkOff,
+    void* out, uint64_t outOff,
+    int blockSize, int ctxLen, int numQHeads, int numKVHeads,
+    int headDim, int kvHeadStride, int swaWindow, float scale);
+void metal_inkling2_mtp_rnn_inputs_f32(
+    void* queue, void* pipeline,
+    void* state, uint64_t stateOff,
+    void* prevTokBuf, uint64_t prevTokBufOff,
+    void* markovW1, uint64_t markovW1Off,
+    void* draftHidden, uint64_t draftHiddenOff,
+    void* fRnn, uint64_t fRnnOff,
+    void* out, uint64_t outOff,
+    int prevTokIdx, int stepIdx, int rank, int hiddenDim);
+void metal_inkling2_mtp_rnn_gates_f32(
+    void* queue, void* pipeline,
+    void* proj, uint64_t projOff,
+    void* bias, uint64_t biasOff,
+    void* state, uint64_t stateOff,
+    void* latent, uint64_t latentOff,
+    int rank);
+void metal_inkling2_mtp_markov_argmax_f16(
+    void* queue, void* pipeline,
+    void* latent, uint64_t latentOff,
+    void* foldWeight, uint64_t foldWeightOff,
+    void* foldBias, uint64_t foldBiasOff,
+    void* baseLogits, uint64_t baseLogitsOff,
+    void* partialVals, uint64_t partialValsOff,
+    void* partialIdx, uint64_t partialIdxOff,
+    int vocab, int rank, int stepIdx);
+void metal_inkling2_mtp_argmax_final_f32(
+    void* queue, void* pipeline,
+    void* partialVals, uint64_t partialValsOff,
+    void* partialIdx, uint64_t partialIdxOff,
+    void* draftTokens, uint64_t draftTokensOff,
+    int stepIdx);
 
 #ifdef __cplusplus
 }

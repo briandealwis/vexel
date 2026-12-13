@@ -62,6 +62,13 @@ type GPUKVCache struct {
 	pleConvStateBytes int
 	pleTokenHistory   []int // full sequence of token IDs seen so far (for n-gram lookback)
 
+	// Optional Inkling 2 per-virtual-slot short-conv rolling history (K, V, attn_post, mlp_post).
+	inkConvStates     []tensor.DevicePtr
+	inkConvCkpts      []tensor.DevicePtr
+	inkConvStateBytes int
+	inkKConvBytes     int
+	inkHiddenBytes    int
+
 	// Current sequence length (same for all layers in single-sequence case)
 	seqLen int
 }
@@ -249,6 +256,65 @@ func (c *GPUKVCache) InitPLEState(cfg ModelConfig) {
 	c.backend.Sync()
 }
 
+// InitInkling2ConvState allocates and zeroes the 4 short-conv rolling history sub-buffers
+// (K, V, attn_post, mlp_post) per virtual layer slot for Inkling 2 / Inkling 2 Loop.
+func (c *GPUKVCache) InitInkling2ConvState(cfg ModelConfig) {
+	if !cfg.HasInkling2() {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	hist := cfg.Inkling2.SConvKernelSize - 1
+	if hist <= 0 {
+		return
+	}
+	kvDim := cfg.NumKeyValueHeads * cfg.EffectiveHeadDim()
+	c.inkKConvBytes = hist * kvDim * 4
+	c.inkHiddenBytes = hist * cfg.HiddenSize * 4
+	c.inkConvStateBytes = 2*c.inkKConvBytes + 2*c.inkHiddenBytes
+
+	c.inkConvStates = make([]tensor.DevicePtr, c.numLayers)
+	zeros := make([]byte, c.inkConvStateBytes)
+	for i := 0; i < c.numLayers; i++ {
+		c.inkConvStates[i] = allocPermanentBuf(c.backend, c.inkConvStateBytes)
+		c.backend.ToDevice(c.inkConvStates[i], zeros)
+	}
+	c.backend.Sync()
+}
+
+// GetInkling2ConvStates returns the 4 short-conv rolling state DevicePtrs (K, V, attnPost, mlpPost)
+// for virtual layer slotIdx.
+func (c *GPUKVCache) GetInkling2ConvStates(slotIdx int) (kSt, vSt, attnSt, mlpSt tensor.DevicePtr) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if slotIdx < 0 || slotIdx >= len(c.inkConvStates) || c.inkConvStates[slotIdx].IsNil() {
+		return tensor.DevicePtr{}, tensor.DevicePtr{}, tensor.DevicePtr{}, tensor.DevicePtr{}
+	}
+	base := c.inkConvStates[slotIdx]
+	kSt = base
+	vSt = tensor.DevicePtrOffset(base, uintptr(c.inkKConvBytes))
+	attnSt = tensor.DevicePtrOffset(base, uintptr(2*c.inkKConvBytes))
+	mlpSt = tensor.DevicePtrOffset(base, uintptr(2*c.inkKConvBytes+c.inkHiddenBytes))
+	return kSt, vSt, attnSt, mlpSt
+}
+
+// GetInkling2ConvCheckpoints returns the 4 per-step checkpoint sub-buffer bases and step stride (in float32s)
+// for virtual layer slotIdx, or nil DevicePtrs if checkpoints are not allocated.
+func (c *GPUKVCache) GetInkling2ConvCheckpoints(slotIdx int) (kCkpt, vCkpt, attnCkpt, mlpCkpt tensor.DevicePtr, stepFloats int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if slotIdx < 0 || slotIdx >= len(c.inkConvCkpts) || c.inkConvCkpts[slotIdx].IsNil() || c.inkConvStateBytes <= 0 {
+		return tensor.DevicePtr{}, tensor.DevicePtr{}, tensor.DevicePtr{}, tensor.DevicePtr{}, 0
+	}
+	base := c.inkConvCkpts[slotIdx]
+	kCkpt = base
+	vCkpt = tensor.DevicePtrOffset(base, uintptr(c.inkKConvBytes))
+	attnCkpt = tensor.DevicePtrOffset(base, uintptr(2*c.inkKConvBytes))
+	mlpCkpt = tensor.DevicePtrOffset(base, uintptr(2*c.inkKConvBytes+c.inkHiddenBytes))
+	return kCkpt, vCkpt, attnCkpt, mlpCkpt, c.inkConvStateBytes / 4
+}
+
 // GetPLEConvState returns the dilated causal conv1d state buffer for layerIdx.
 func (c *GPUKVCache) GetPLEConvState(layerIdx int) tensor.DevicePtr {
 	c.mu.Lock()
@@ -355,6 +421,15 @@ func (c *GPUKVCache) Reset() {
 		for i := range c.pleConvStates {
 			if !c.pleConvStates[i].IsNil() {
 				c.backend.ToDevice(c.pleConvStates[i], pleZeros)
+			}
+		}
+	}
+	if len(c.inkConvStates) > 0 && c.inkConvStateBytes > 0 {
+		c.backend.Sync()
+		inkZeros := make([]byte, c.inkConvStateBytes)
+		for i := range c.inkConvStates {
+			if !c.inkConvStates[i].IsNil() {
+				c.backend.ToDevice(c.inkConvStates[i], inkZeros)
 			}
 		}
 	}
@@ -542,7 +617,7 @@ func (c *GPUKVCache) Truncate(newSeqLen int) {
 func (c *GPUKVCache) EnableSpeculativeCheckpoints(maxM int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if (len(c.ssmStates) == 0 && len(c.pleConvStates) == 0) || maxM <= c.ckptMaxM {
+	if (len(c.ssmStates) == 0 && len(c.pleConvStates) == 0 && len(c.inkConvStates) == 0) || maxM <= c.ckptMaxM {
 		return
 	}
 	// Allocate permanent buffers (not pool-recycled) so ResetPool() cannot alias checkpoints.
@@ -565,9 +640,15 @@ func (c *GPUKVCache) EnableSpeculativeCheckpoints(maxM int) {
 			c.backend.Free(c.pleConvCkpts[i])
 		}
 	}
+	for i := range c.inkConvCkpts {
+		if !c.inkConvCkpts[i].IsNil() {
+			c.backend.Free(c.inkConvCkpts[i])
+		}
+	}
 	c.convCkpts = make([]tensor.DevicePtr, c.numLayers)
 	c.ssmCkpts = make([]tensor.DevicePtr, c.numLayers)
 	c.pleConvCkpts = make([]tensor.DevicePtr, c.numLayers)
+	c.inkConvCkpts = make([]tensor.DevicePtr, c.numLayers)
 	for i := 0; i < c.numLayers; i++ {
 		if i < len(c.convStates) && !c.convStates[i].IsNil() && c.convStateBytes > 0 {
 			c.convCkpts[i] = allocPerm(maxM * c.convStateBytes)
@@ -577,6 +658,9 @@ func (c *GPUKVCache) EnableSpeculativeCheckpoints(maxM int) {
 		}
 		if i < len(c.pleConvStates) && !c.pleConvStates[i].IsNil() && c.pleConvStateBytes > 0 {
 			c.pleConvCkpts[i] = allocPerm(maxM * c.pleConvStateBytes)
+		}
+		if i < len(c.inkConvStates) && !c.inkConvStates[i].IsNil() && c.inkConvStateBytes > 0 {
+			c.inkConvCkpts[i] = allocPerm(maxM * c.inkConvStateBytes)
 		}
 	}
 	c.ckptMaxM = maxM
@@ -619,11 +703,11 @@ func (c *GPUKVCache) PLEConvCheckpoint(layerIdx int) tensor.DevicePtr {
 	return tensor.DevicePtr{}
 }
 
-// HasRecurrentState returns true if this cache holds DeltaNet SSM or PLE conv recurrent state.
+// HasRecurrentState returns true if this cache holds DeltaNet SSM, PLE conv, or Inkling 2 conv state.
 func (c *GPUKVCache) HasRecurrentState() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.ssmStates) > 0 || len(c.pleConvStates) > 0
+	return len(c.ssmStates) > 0 || len(c.pleConvStates) > 0 || len(c.inkConvStates) > 0
 }
 
 // SaveRecurrentCheckpoint snapshots the current live DeltaNet/PLE recurrent states into
@@ -668,10 +752,11 @@ func (c *GPUKVCache) SaveRecurrentCheckpoint(slot int) {
 func (c *GPUKVCache) CommitSpeculativeCheckpoint(acceptedIdx, totalM, newSeqLen int) {
 	c.mu.Lock()
 	needRestore := acceptedIdx >= 0 && acceptedIdx < totalM-1 && c.ckptMaxM > acceptedIdx &&
-		(len(c.ssmStates) > 0 || len(c.pleConvStates) > 0)
+		(len(c.ssmStates) > 0 || len(c.pleConvStates) > 0 || len(c.inkConvStates) > 0)
 	convBytes := c.convStateBytes
 	ssmBytes := c.ssmStateBytes
 	pleBytes := c.pleConvStateBytes
+	inkBytes := c.inkConvStateBytes
 	c.mu.Unlock()
 
 	if needRestore {
@@ -689,6 +774,9 @@ func (c *GPUKVCache) CommitSpeculativeCheckpoint(acceptedIdx, totalM, newSeqLen 
 				}
 				if i < len(c.pleConvStates) && !c.pleConvStates[i].IsNil() && i < len(c.pleConvCkpts) && !c.pleConvCkpts[i].IsNil() && pleBytes > 0 {
 					copier.CopyBuffer(c.pleConvCkpts[i], acceptedIdx*pleBytes, c.pleConvStates[i], 0, pleBytes)
+				}
+				if i < len(c.inkConvStates) && !c.inkConvStates[i].IsNil() && i < len(c.inkConvCkpts) && !c.inkConvCkpts[i].IsNil() && inkBytes > 0 {
+					copier.CopyBuffer(c.inkConvCkpts[i], acceptedIdx*inkBytes, c.inkConvStates[i], 0, inkBytes)
 				}
 			}
 			if hasBatcher {
@@ -733,6 +821,16 @@ func (c *GPUKVCache) Free() {
 	for i := range c.pleConvCkpts {
 		if !c.pleConvCkpts[i].IsNil() {
 			c.backend.Free(c.pleConvCkpts[i])
+		}
+	}
+	for i := range c.inkConvStates {
+		if !c.inkConvStates[i].IsNil() {
+			c.backend.Free(c.inkConvStates[i])
+		}
+	}
+	for i := range c.inkConvCkpts {
+		if !c.inkConvCkpts[i].IsNil() {
+			c.backend.Free(c.inkConvCkpts[i])
 		}
 	}
 }

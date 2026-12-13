@@ -56,6 +56,9 @@ type ModelRuntime struct {
 	// Keep converted weight slices alive to prevent GC
 	keepAlive      [][]float32
 	keepAliveBytes [][]byte // For raw quantized weight data
+
+	// Inkling 2 / Inkling 2 Loop weights (when config.HasInkling2())
+	inkling2 *inkling2Weights
 }
 
 // NewModelRuntime initializes a new model runtime.
@@ -260,9 +263,13 @@ func (m *ModelRuntime) CreateGPUKVCache(maxSeqLen int) *GPUKVCache {
 	if m.config.HasLinearAttn() {
 		hasKV = func(i int) bool { return !m.config.IsLinearAttnLayer(i) }
 	}
+	numCacheLayers := m.config.NumHiddenLayers
+	if m.config.HasInkling2() {
+		numCacheLayers = m.config.Inkling2.NumVirtualLayers(m.config.NumHiddenLayers)
+	}
 	cache := newGPUKVCacheWithLayerFilter(
 		m.backend,
-		m.config.NumHiddenLayers,
+		numCacheLayers,
 		m.config.NumKeyValueHeads,
 		headDim,
 		maxSeqLen,
@@ -274,6 +281,9 @@ func (m *ModelRuntime) CreateGPUKVCache(maxSeqLen int) *GPUKVCache {
 	}
 	if m.config.HasPLE() {
 		cache.InitPLEState(m.config)
+	}
+	if m.config.HasInkling2() {
+		cache.InitInkling2ConvState(m.config)
 	}
 	m.gpuCache = cache
 	return cache

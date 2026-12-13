@@ -45,6 +45,16 @@ type Config struct {
 	UseByteLevel  bool
 }
 
+// SetEOS overrides the end-of-sequence token ID (e.g. from HuggingFace config.json).
+func (t *Tokenizer) SetEOS(id int) {
+	t.eos = id
+}
+
+// SetAddBOS overrides whether a BOS token is prepended during encoding.
+func (t *Tokenizer) SetAddBOS(v bool) {
+	t.addBos = v
+}
+
 // New creates a new Tokenizer from a configuration.
 func New(cfg Config) *Tokenizer {
 	ids := cfg.IDS
