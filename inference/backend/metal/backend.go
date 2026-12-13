@@ -75,13 +75,13 @@ type Backend struct {
 	bf16F32PipeOnce  sync.Once
 	bf16F32PipeSpecs []pipeEntry
 
-	// Lazy compilation for Qwen 4 (qwen4exp) pipelines (HC, MoE Q4_K, PLE)
-	qwen4PipeOnce sync.Once
-	qwen4         qwen4Pipelines
+	// Lazy compilation for Hyper-Connections, MoE, and PLE pipelines
+	hcMoEPipeOnce sync.Once
+	hcMoE         hcMoEPipelines
 
-	// Lazy compilation for Inkling 2 / Inkling 2 Loop pipelines
-	inkling2PipeOnce sync.Once
-	inkling2         inkling2Pipelines
+	// Lazy compilation for AttnRes, ShortConv, NVFP4/MXFP8 MoE, and BlockDraft pipelines
+	attnResPipeOnce sync.Once
+	attnRes         attnResPipelines
 
 	// Buffer pool for temporary allocations
 	pool *bufferPool
@@ -90,7 +90,7 @@ type Backend struct {
 	// can release them cleanly and Free() cannot double-release.
 	bufMu       sync.Mutex
 	liveBuffers map[unsafe.Pointer]struct{}
-	mmapRegions [][]byte // mmap slices wrapped via WrapMmap; unmapped in Close() after MTLBuffers release
+	mmapByBuf   map[unsafe.Pointer][]byte // mmap slices wrapped via WrapMmap; unmapped only after their MTLBuffer releases
 
 	// Dispatch profiler for kernel counting and allocation tracking
 	profiler *DispatchProfiler
@@ -654,10 +654,10 @@ func (b *Backend) Close() {
 		b.pool.available = nil
 	}
 	// Unmap any mmap regions ONLY AFTER their wrapping MTLBuffers are released.
-	for _, region := range b.mmapRegions {
+	for _, region := range b.mmapByBuf {
 		_ = syscall.Munmap(region)
 	}
-	b.mmapRegions = nil
+	b.mmapByBuf = nil
 	b.bufMu.Unlock()
 
 	// Release scratch allocator buffer
@@ -686,8 +686,8 @@ func (b *Backend) Close() {
 		C.metal_release(b.argmaxResultBuf)
 		b.argmaxResultBuf = nil
 	}
-	b.releaseQwen4Pipelines()
-	b.releaseInkling2Pipelines()
+	b.releaseHCMoEPipelines()
+	b.releaseAttnResPipelines()
 	if b.queue != nil {
 		C.metal_destroy_command_queue(b.queue)
 		b.queue = nil
@@ -858,7 +858,10 @@ func (b *Backend) WrapMmap(data []byte) (tensor.DevicePtr, error) {
 	}
 	b.bufMu.Lock()
 	b.liveBuffers[buf] = struct{}{}
-	b.mmapRegions = append(b.mmapRegions, data)
+	if b.mmapByBuf == nil {
+		b.mmapByBuf = make(map[unsafe.Pointer][]byte)
+	}
+	b.mmapByBuf[buf] = data
 	b.bufMu.Unlock()
 	return tensor.NewDevicePtr(tensor.Metal, uintptr(buf)), nil
 }
@@ -880,6 +883,10 @@ func (b *Backend) Free(ptr tensor.DevicePtr) {
 		return
 	}
 	delete(b.liveBuffers, buf)
+	mmapRegion, hasMmap := b.mmapByBuf[buf]
+	if hasMmap {
+		delete(b.mmapByBuf, buf)
+	}
 	b.bufMu.Unlock()
 	// Ensure any unretained in-flight command buffer completes before releasing the buffer.
 	C.metal_sync_if_pending(b.queue)
@@ -887,6 +894,9 @@ func (b *Backend) Free(ptr tensor.DevicePtr) {
 		C.metal_residency_remove(b.residencySet, buf)
 	}
 	C.metal_release(buf)
+	if hasMmap {
+		_ = syscall.Munmap(mmapRegion)
+	}
 }
 
 // ResetPool returns all in-use buffers to the pool for reuse.
@@ -952,32 +962,36 @@ func (b *Backend) MemoryBarrier() {
 
 // CopyBuffer copies data from one GPU buffer to another (GPU-to-GPU).
 func (b *Backend) CopyBuffer(src tensor.DevicePtr, srcOffset int, dst tensor.DevicePtr, dstOffset int, size int) {
+	sOff := int(src.Offset()) + srcOffset
+	dOff := int(dst.Offset()) + dstOffset
 	// On Metal 4, MTL4ComputeCommandEncoder copyFromBuffer: with MTLStageBlit barriers
 	// stalls ~130-170ms on large residency sets (e.g., 35B models). Pure compute copy
 	// stays in MTLStageDispatch and executes disjoint copies concurrently in <0.2ms.
-	if b.IsMetal4() && size > 0 && (size|srcOffset|dstOffset)&3 == 0 && b.memcpyComputePipeline != nil {
+	if b.IsMetal4() && size > 0 && (size|sOff|dOff)&3 == 0 && b.memcpyComputePipeline != nil {
 		C.metal_copy_buffer_compute(b.queue, b.memcpyComputePipeline,
-			unsafe.Pointer(src.Addr()), C.size_t(srcOffset),
-			unsafe.Pointer(dst.Addr()), C.size_t(dstOffset), C.size_t(size))
+			unsafe.Pointer(src.Addr()), C.size_t(sOff),
+			unsafe.Pointer(dst.Addr()), C.size_t(dOff), C.size_t(size))
 		return
 	}
-	C.metal_copy_buffer(b.queue, unsafe.Pointer(src.Addr()), C.size_t(srcOffset),
-		unsafe.Pointer(dst.Addr()), C.size_t(dstOffset), C.size_t(size))
+	C.metal_copy_buffer(b.queue, unsafe.Pointer(src.Addr()), C.size_t(sOff),
+		unsafe.Pointer(dst.Addr()), C.size_t(dOff), C.size_t(size))
 }
 
 // CopyBufferBatched copies data integrating with command batching.
 // VEXEL_USE_COMPUTE_COPY=1 uses compute-based copy (experimental).
 // Default is blit-based copy which requires mid-layer sync for correct output.
 func (b *Backend) CopyBufferBatched(src tensor.DevicePtr, srcOffset int, dst tensor.DevicePtr, dstOffset int, size int) {
+	sOff := int(src.Offset()) + srcOffset
+	dOff := int(dst.Offset()) + dstOffset
 	useComputeCopy := os.Getenv("VEXEL_USE_COMPUTE_COPY") == "1"
 	if useComputeCopy {
 		b.ensureExtraPipelines()
 		C.metal_copy_buffer_compute(b.queue, b.memcpyComputePipeline,
-			unsafe.Pointer(src.Addr()), C.size_t(srcOffset),
-			unsafe.Pointer(dst.Addr()), C.size_t(dstOffset), C.size_t(size))
+			unsafe.Pointer(src.Addr()), C.size_t(sOff),
+			unsafe.Pointer(dst.Addr()), C.size_t(dOff), C.size_t(size))
 	} else {
-		C.metal_copy_buffer_batched(b.queue, unsafe.Pointer(src.Addr()), C.size_t(srcOffset),
-			unsafe.Pointer(dst.Addr()), C.size_t(dstOffset), C.size_t(size))
+		C.metal_copy_buffer_batched(b.queue, unsafe.Pointer(src.Addr()), C.size_t(sOff),
+			unsafe.Pointer(dst.Addr()), C.size_t(dOff), C.size_t(size))
 	}
 }
 

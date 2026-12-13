@@ -265,10 +265,22 @@ func Open(path string) (*Store, error) {
 		}
 		s.Files = append(s.Files, f)
 
+		fi, err := f.Stat()
+		if err != nil {
+			s.Close()
+			return nil, fmt.Errorf("safetensors: stat %s: %w", sf, err)
+		}
+		fileSize := fi.Size()
+
+		const maxHeaderBytes uint64 = 256 << 20 // 256 MiB safety cap
 		var hdrLen uint64
 		if err := binary.Read(f, binary.LittleEndian, &hdrLen); err != nil {
 			s.Close()
 			return nil, fmt.Errorf("safetensors: read header length %s: %w", sf, err)
+		}
+		if hdrLen == 0 || hdrLen > maxHeaderBytes || int64(8+hdrLen) > fileSize {
+			s.Close()
+			return nil, fmt.Errorf("safetensors: invalid header length %d in %s (file size %d)", hdrLen, sf, fileSize)
 		}
 		hdrBytes := make([]byte, hdrLen)
 		if _, err := f.ReadAt(hdrBytes, 8); err != nil {
@@ -285,15 +297,27 @@ func Open(path string) (*Store, error) {
 			if name == "__metadata__" {
 				continue
 			}
+			if _, dup := s.Tensors[name]; dup {
+				s.Close()
+				return nil, fmt.Errorf("safetensors: duplicate tensor %q in %s", name, sf)
+			}
 			var info TensorInfo
 			if err := json.Unmarshal(rawVal, &info); err != nil {
 				s.Close()
 				return nil, fmt.Errorf("safetensors: parse tensor %q in %s: %w", name, sf, err)
 			}
+			if info.DataOffsets[0] < 0 || info.DataOffsets[1] < info.DataOffsets[0] {
+				s.Close()
+				return nil, fmt.Errorf("safetensors: invalid data_offsets %v for %q in %s", info.DataOffsets, name, sf)
+			}
 			info.Name = name
 			info.ShardIdx = sIdx
 			info.AbsStart = dataStart + info.DataOffsets[0]
 			info.AbsEnd = dataStart + info.DataOffsets[1]
+			if info.AbsEnd > fileSize {
+				s.Close()
+				return nil, fmt.Errorf("safetensors: tensor %q end %d exceeds shard %s size %d (truncated file?)", name, info.AbsEnd, sf, fileSize)
+			}
 			s.Tensors[name] = info
 		}
 	}
@@ -437,11 +461,19 @@ func (s *Store) PlanAndWrapMmap(mw MmapWrapper, policyFn func(name string, info 
 			if segEnd <= segStart {
 				return
 			}
+			if segEnd > fileSize {
+				segEnd = fileSize
+			}
 			pStart := (segStart / pageSize) * pageSize
 			pEnd := ((segEnd + pageSize - 1) / pageSize) * pageSize
+			maxPEnd := ((fileSize + pageSize - 1) / pageSize) * pageSize
+			if pEnd > maxPEnd {
+				pEnd = maxPEnd
+			}
 			mapLen := int(pEnd - pStart)
-			if pStart+int64(mapLen) > ((fileSize+pageSize-1)/pageSize)*pageSize {
-				mapLen = int(((fileSize + pageSize - 1) / pageSize) * pageSize - pStart)
+			if mapLen <= 0 {
+				segStart, segEnd = 0, 0
+				return
 			}
 			mapped, err := syscall.Mmap(int(s.Files[sIdx].Fd()), pStart, mapLen, syscall.PROT_READ, syscall.MAP_SHARED)
 			if err != nil {

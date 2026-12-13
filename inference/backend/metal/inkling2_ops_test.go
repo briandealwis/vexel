@@ -330,7 +330,7 @@ func TestInkling2KernelBench(t *testing.T) {
 		t.Fatalf("metal.NewBackend: %v", err)
 	}
 	defer mb.Close()
-	mb.PrewarmInkling2Pipelines()
+	mb.PrewarmAttnResPipelines()
 
 	const (
 		H     = 2304

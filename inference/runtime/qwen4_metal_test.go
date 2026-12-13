@@ -303,7 +303,7 @@ func TestQwen4SpeculativeVerifyRollbackParity(t *testing.T) {
 	}
 	cache := model.CreateGPUKVCache(512)
 	defer cache.Free()
-	b.PrewarmQwen4Pipelines()
+	b.PrewarmHyperConnMoEPipelines()
 
 	promptTokens, err := tok.Encode("How's it going?")
 	if err != nil {

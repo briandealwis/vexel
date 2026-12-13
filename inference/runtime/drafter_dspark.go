@@ -20,7 +20,7 @@ type draftExecOps interface {
 	backend.EmbeddingOps
 }
 
-type inkling2MTPLayerWeights struct {
+type dsparkLayerWeights struct {
 	isLocal bool
 
 	// Norms (F32)
@@ -43,21 +43,21 @@ type inkling2MTPLayerWeights struct {
 	wDown tensor.DevicePtr // [H, inter]
 }
 
-// Inkling2MTPDrafter executes Inkling 2's bundled DSpark / DFlare Multi-Token Prediction
-// drafter (mtp.safetensors) on the target model's GPU backend, producing blockSize-1 (7)
+// DSparkDrafter executes a bundled DSpark / DFlare Multi-Token Prediction block drafter
+// (mtp.safetensors) on an isolated child GPU backend, producing blockSize-1 (e.g. 7)
 // draft tokens per step in a single Metal 4 / Metal 3 command buffer batch.
-type Inkling2MTPDrafter struct {
+type DSparkDrafter struct {
 	target      *ModelRuntime
 	b           backend.Backend // isolated child backend (own queue + ~1.7 GB residency set) when supported
 	ownsBackend bool
-	cfg         *Inkling2MTPConfig
+	cfg         *DSparkDraftConfig
 
 	// Softmax-normalized fusion weights [numLayers+1][4]:
 	// rows 0..numLayers-1 -> draft layers, row numLayers -> markov_head f_rnn.
 	fuseAlpha [][4]float32
 
 	// Draft weights
-	layers           []inkling2MTPLayerWeights
+	layers           []dsparkLayerWeights
 	maskEmbed        tensor.DevicePtr // [H] F32
 	finalNorm        tensor.DevicePtr // [H] F32
 	markovDFlareNorm tensor.DevicePtr // [H] F32
@@ -100,11 +100,12 @@ type Inkling2MTPDrafter struct {
 	tokBuf        tensor.DevicePtr // [blockSize] I32 ([anchor, d0..d_{gamma-1}])
 
 	// Zero-copy mmap backing & permanent allocations to free on Close()
-	store        *safetensors.Store
-	mmapData     []byte
-	mmapPtr      tensor.DevicePtr
-	permAllocs   []tensor.DevicePtr // owned by d.b
-	targetAllocs []tensor.DevicePtr // owned by d.target.backend (e.g. auxBuf)
+	store              *safetensors.Store
+	mmapData           []byte
+	mmapPtr            tensor.DevicePtr
+	mmapOwnedByBackend bool // true when WrapMmap transferred munmap ownership to d.b
+	permAllocs         []tensor.DevicePtr // owned by d.b
+	targetAllocs       []tensor.DevicePtr // owned by d.target.backend (e.g. auxBuf)
 }
 
 type childBackendFactory interface {
@@ -115,22 +116,22 @@ type residencyRegistrar interface {
 	AddBufferToResidency(ptr tensor.DevicePtr)
 }
 
-// LoadInkling2MTP loads models/<dir>/mtp.safetensors with zero-copy mmap, pre-folds the
+// LoadDSparkDrafter loads models/<dir>/mtp.safetensors with zero-copy mmap, pre-folds the
 // Markov output head against the target model's unembed matrix on GPU, and allocates the
 // 3-layer FP16 draft KV cache.
-func LoadInkling2MTP(target *ModelRuntime, modelPath string, maxSeqLen int) (*Inkling2MTPDrafter, error) {
-	if target == nil || !target.config.HasInkling2() || target.inkling2 == nil {
-		return nil, fmt.Errorf("inkling2_mtp: target Inkling 2 model not loaded")
+func LoadDSparkDrafter(target *ModelRuntime, modelPath string, maxSeqLen int) (*DSparkDrafter, error) {
+	if target == nil || !target.config.HasLoopAttnRes() || target.loopAttnRes == nil {
+		return nil, fmt.Errorf("dspark_drafter: target LoopAttnRes model not loaded")
 	}
-	ic := target.config.Inkling2
+	ic := target.config.LoopAttnRes
 	mc := ic.MTP
 	if mc == nil {
-		return nil, fmt.Errorf("inkling2_mtp: config.json has no mtp_config")
+		return nil, fmt.Errorf("dspark_drafter: config.json has no mtp_config")
 	}
 	if len(mc.TargetLayerIDs) != 4 {
-		return nil, fmt.Errorf("inkling2_mtp: expected 4 target_layer_ids, got %d", len(mc.TargetLayerIDs))
+		return nil, fmt.Errorf("dspark_drafter: expected 4 target_layer_ids, got %d", len(mc.TargetLayerIDs))
 	}
-	dir, ok := resolveInkling2Dir(modelPath)
+	dir, ok := safetensors.ResolveDir(modelPath)
 	if !ok {
 		dir = ic.ModelDir
 	}
@@ -154,12 +155,12 @@ func LoadInkling2MTP(target *ModelRuntime, modelPath string, maxSeqLen int) (*In
 	ops, ok := b.(draftExecOps)
 	if !ok {
 		closeChild()
-		return nil, fmt.Errorf("inkling2_mtp: backend does not implement BlockDraftOps/AttentionExtOps/EmbeddingOps")
+		return nil, fmt.Errorf("dspark_drafter: backend does not implement BlockDraftOps/AttentionExtOps/EmbeddingOps")
 	}
 	bf16Ops, ok := b.(backend.QuantizedMatMul)
 	if !ok {
 		closeChild()
-		return nil, fmt.Errorf("inkling2_mtp: backend does not implement QuantizedMatMul")
+		return nil, fmt.Errorf("dspark_drafter: backend does not implement QuantizedMatMul")
 	}
 
 	// Register only the minimal shared target weight buffers on the isolated child residency set
@@ -167,18 +168,18 @@ func LoadInkling2MTP(target *ModelRuntime, modelPath string, maxSeqLen int) (*In
 	// buffers only wire ~1.66 GB instead of the target model's ~18 GB residency set.
 	if ownsBackend {
 		if reg, ok := b.(residencyRegistrar); ok {
-			if !target.inkling2.embed.IsNil() {
-				reg.AddBufferToResidency(target.inkling2.embed)
+			if !target.loopAttnRes.embed.IsNil() {
+				reg.AddBufferToResidency(target.loopAttnRes.embed)
 			}
-			reg.AddBufferToResidency(target.inkling2.embedNorm)
-			reg.AddBufferToResidency(target.inkling2.unembed)
+			reg.AddBufferToResidency(target.loopAttnRes.embedNorm)
+			reg.AddBufferToResidency(target.loopAttnRes.unembed)
 		}
 	}
 
 	store, err := safetensors.Open(mtpPath)
 	if err != nil {
 		closeChild()
-		return nil, fmt.Errorf("inkling2_mtp: open %s: %w", mtpPath, err)
+		return nil, fmt.Errorf("dspark_drafter: open %s: %w", mtpPath, err)
 	}
 
 	type singleMmapWrapper interface {
@@ -192,17 +193,18 @@ func LoadInkling2MTP(target *ModelRuntime, modelPath string, maxSeqLen int) (*In
 	if err != nil {
 		store.Close()
 		closeChild()
-		return nil, fmt.Errorf("inkling2_mtp: mmap %s: %w", mtpPath, err)
+		return nil, fmt.Errorf("dspark_drafter: mmap %s: %w", mtpPath, err)
 	}
 
-	d := &Inkling2MTPDrafter{
-		target:      target,
-		b:           b,
-		ownsBackend: ownsBackend,
-		cfg:         mc,
-		store:       store,
-		mmapData:    mmapData,
-		mmapPtr:     mmapPtr,
+	d := &DSparkDrafter{
+		target:             target,
+		b:                  b,
+		ownsBackend:        ownsBackend,
+		cfg:                mc,
+		store:              store,
+		mmapData:           mmapData,
+		mmapPtr:            mmapPtr,
+		mmapOwnedByBackend: !mmapPtr.IsNil(),
 	}
 	cleanupOnErr := func() { d.Close() }
 
@@ -214,7 +216,7 @@ func LoadInkling2MTP(target *ModelRuntime, modelPath string, maxSeqLen int) (*In
 	mustEntry := func(name string) (safetensors.TensorInfo, error) {
 		info, ok := store.Get(name)
 		if !ok {
-			return safetensors.TensorInfo{}, fmt.Errorf("inkling2_mtp: missing tensor %q", name)
+			return safetensors.TensorInfo{}, fmt.Errorf("dspark_drafter: missing tensor %q", name)
 		}
 		return info, nil
 	}
@@ -237,7 +239,7 @@ func LoadInkling2MTP(target *ModelRuntime, modelPath string, maxSeqLen int) (*In
 		}
 		f32, err := safetensors.DecodeFloat32(mmapData[e.AbsStart:e.AbsEnd], e.DType)
 		if err != nil {
-			return tensor.DevicePtr{}, fmt.Errorf("inkling2_mtp: %q: %w", name, err)
+			return tensor.DevicePtr{}, fmt.Errorf("dspark_drafter: %q: %w", name, err)
 		}
 		p := allocPerm(len(f32) * 4)
 		b.ToDevice(p, unsafe.Slice((*byte)(unsafe.Pointer(&f32[0])), len(f32)*4))
@@ -295,7 +297,7 @@ func LoadInkling2MTP(target *ModelRuntime, modelPath string, maxSeqLen int) (*In
 	}
 
 	// 3. Load 3 DFlash transformer layers
-	d.layers = make([]inkling2MTPLayerWeights, mc.NumLayers)
+	d.layers = make([]dsparkLayerWeights, mc.NumLayers)
 	for i := 0; i < mc.NumLayers; i++ {
 		pfx := fmt.Sprintf("layers.%d.", i)
 		lw := &d.layers[i]
@@ -366,7 +368,7 @@ func LoadInkling2MTP(target *ModelRuntime, modelPath string, maxSeqLen int) (*In
 	if hasBatcher {
 		batcher.BeginBatch()
 	}
-	bf16Ops.MatMulBF16(hiddenOutBiasPtr, target.inkling2.unembed, d.foldBias, 1, vocab, H)
+	bf16Ops.MatMulBF16(hiddenOutBiasPtr, target.loopAttnRes.unembed, d.foldBias, 1, vocab, H)
 	if hasBatcher {
 		batcher.MemoryBarrier()
 	}
@@ -376,7 +378,7 @@ func LoadInkling2MTP(target *ModelRuntime, modelPath string, maxSeqLen int) (*In
 			n = vocab - start
 		}
 		idxOff := tensor.DevicePtrOffset(tokIdxBuf, uintptr(start*4))
-		ops.EmbeddingBF16(idxOff, target.inkling2.unembed, wuChunkF32, n, target.inkling2.embedVocab, H)
+		ops.EmbeddingBF16(idxOff, target.loopAttnRes.unembed, wuChunkF32, n, target.loopAttnRes.embedVocab, H)
 		if hasBatcher {
 			batcher.MemoryBarrier()
 		}
@@ -452,7 +454,7 @@ func LoadInkling2MTP(target *ModelRuntime, modelPath string, maxSeqLen int) (*In
 
 // AuxBuffer ensures the persistent [4, seqLen, H] aux hidden capture buffer is large enough
 // for seqLen tokens and returns its DevicePtr.
-func (d *Inkling2MTPDrafter) AuxBuffer(seqLen int) tensor.DevicePtr {
+func (d *DSparkDrafter) AuxBuffer(seqLen int) tensor.DevicePtr {
 	if seqLen > d.auxCap {
 		H := d.cfg.HiddenSize
 		kvDim := d.cfg.NumKVHeads * d.cfg.HeadDim
@@ -473,20 +475,20 @@ func (d *Inkling2MTPDrafter) AuxBuffer(seqLen int) tensor.DevicePtr {
 }
 
 // BlockSize returns the draft block size (8 for Inkling-2-Mini -> 1 anchor + 7 drafts).
-func (d *Inkling2MTPDrafter) BlockSize() int { return d.cfg.BlockSize }
+func (d *DSparkDrafter) BlockSize() int { return d.cfg.BlockSize }
 
 // Gamma returns the number of drafted tokens per step (blockSize - 1 = 7).
-func (d *Inkling2MTPDrafter) Gamma() int { return d.cfg.BlockSize - 1 }
+func (d *DSparkDrafter) Gamma() int { return d.cfg.BlockSize - 1 }
 
 // Reset clears the draft KV cache for a new sequence.
-func (d *Inkling2MTPDrafter) Reset() {
+func (d *DSparkDrafter) Reset() {
 	if d.draftKV != nil {
 		d.draftKV.Reset()
 	}
 }
 
 // Close releases all GPU buffers and unmaps mtp.safetensors.
-func (d *Inkling2MTPDrafter) Close() {
+func (d *DSparkDrafter) Close() {
 	if d.b != nil {
 		d.b.Sync()
 	}
@@ -518,7 +520,9 @@ func (d *Inkling2MTPDrafter) Close() {
 	}
 	d.targetAllocs = nil
 	if d.mmapData != nil {
-		_ = syscall.Munmap(d.mmapData)
+		if !d.mmapOwnedByBackend {
+			_ = syscall.Munmap(d.mmapData)
+		}
 		d.mmapData = nil
 	}
 	if d.store != nil {
@@ -529,7 +533,7 @@ func (d *Inkling2MTPDrafter) Close() {
 
 // IngestAndPropose ingests commitLen committed target aux rows and proposes all gamma (=7)
 // draft tokens in a single Metal 4 / Metal 3 command buffer batch.
-func (d *Inkling2MTPDrafter) IngestAndPropose(
+func (d *DSparkDrafter) IngestAndPropose(
 	auxSeqLen, commitOffset, commitLen, commitStartPos int,
 	anchorToken, anchorPos int,
 ) ([]int, error) {
@@ -541,13 +545,13 @@ func (d *Inkling2MTPDrafter) IngestAndPropose(
 // into the 3-layer draft KV cache, updates f_rnn from the last committed row, and proposes
 // maxDrafts (1..gamma) draft tokens following anchorToken at anchorPos (= commitStartPos + commitLen) —
 // ALL inside ONE Metal 4 / Metal 3 command buffer batch with zero intermediate CPU syncs!
-func (d *Inkling2MTPDrafter) IngestAndProposeN(
+func (d *DSparkDrafter) IngestAndProposeN(
 	auxSeqLen, commitOffset, commitLen, commitStartPos int,
 	anchorToken, anchorPos, maxDrafts int,
 ) ([]int, error) {
 	mc := d.cfg
-	ic := d.target.config.Inkling2
-	iw := d.target.inkling2
+	ic := d.target.config.LoopAttnRes
+	iw := d.target.loopAttnRes
 	H := mc.HiddenSize
 	nHeads := mc.NumHeads
 	nKVHeads := mc.NumKVHeads
@@ -569,7 +573,10 @@ func (d *Inkling2MTPDrafter) IngestAndProposeN(
 
 	ops := d.b.(draftExecOps)
 	bf16Ops := d.b.(backend.QuantizedMatMul)
-	copier := d.b.(backend.BufferCopier)
+	copier, ok := d.b.(backend.BufferCopier)
+	if !ok {
+		return nil, fmt.Errorf("dspark_drafter: backend does not implement BufferCopier")
+	}
 
 	// Upload anchor token to tokBuf[0], anchor embedding (CPU-only lazy mmap), and zero rnnStateBuf before batch
 	anchorInt32 := [1]int32{int32(anchorToken)}

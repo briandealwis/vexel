@@ -181,6 +181,12 @@ func buildShardMmapSegments(gf *gguf.File, mmapAlloc backend.MmapAllocator) []mm
 		segStart := (spans[0].start / pageSize) * pageSize
 		segEnd := spans[0].end
 		flush := func() {
+			if segEnd > fileSize {
+				segEnd = fileSize
+			}
+			if segEnd <= segStart {
+				return
+			}
 			pEnd := ((segEnd + pageSize - 1) / pageSize) * pageSize
 			if pEnd > fileSize {
 				// Keep length page-aligned; mmap pads final partial page with zeros.
@@ -345,6 +351,12 @@ func (m *ModelRuntime) LoadWeightsFromGGUF(gf *gguf.File) error {
 		return dims
 	}
 
+	// Reject Sparse MoE GGUFs on standard BlockRuntime until BlockRuntime supports MoE FFN.
+	if m.config.HasMoE() && !m.config.HasHyperConnections() {
+		return fmt.Errorf("GGUF architecture %q requires Sparse MoE FFN (%d experts), which is not yet supported on standard BlockRuntime",
+			m.config.Architecture, m.config.ExpertCount)
+	}
+
 	// Load each required tensor
 	tensorNames := m.requiredTensorNames(loader)
 	loadedCount := 0
@@ -383,8 +395,7 @@ func (m *ModelRuntime) LoadWeightsFromGGUF(gf *gguf.File) error {
 			fmt.Printf("Loading %s (%s): Type=%v\n", hfName, ggufName, info.Type)
 		}
 		if !found {
-			fmt.Printf("Warning: tensor %s (%s) not found\n", hfName, ggufName)
-			continue
+			return fmt.Errorf("missing required GGUF tensor %q (mapped to %q)", hfName, ggufName)
 		}
 
 		// If lm_head is tied to token_embd and Embedding was already loaded in compatible
@@ -501,8 +512,7 @@ func (m *ModelRuntime) LoadWeightsF32(path string) error {
 			}
 		}
 		if !found {
-			fmt.Printf("Warning: tensor %s (%s) not found\n", hfName, ggufName)
-			continue
+			return fmt.Errorf("missing required GGUF tensor %q (mapped to %q)", hfName, ggufName)
 		}
 		_ = info // Unused but needed for consistency
 
@@ -536,7 +546,7 @@ func (m *ModelRuntime) isWeightMatrix(name string) bool {
 	if name == "model.embed_tokens.weight" || name == "lm_head.weight" {
 		return false
 	}
-	if strings.HasSuffix(name, "_layernorm.weight") || strings.HasSuffix(name, ".norm.weight") ||
+	if strings.HasSuffix(name, ".bias") || strings.HasSuffix(name, "_layernorm.weight") || strings.HasSuffix(name, ".norm.weight") ||
 		strings.HasSuffix(name, "_norm.weight") || strings.Contains(name, ".ple_norm_") {
 		return false
 	}
@@ -560,134 +570,11 @@ func (m *ModelRuntime) isWeightMatrix(name string) bool {
 	return false
 }
 
-// requiredTensorNames returns the list of tensor names needed for the model.
-// The optional loader is used to check for architecture-specific tensor variants (e.g., hybrid Attention/SSM).
+// requiredTensorNames returns the list of tensor names needed for the model,
+// composed purely from ModelConfig capabilities (Hyper-Connections, LayerNorm,
+// hybrid linear attention, PLE, Sparse MoE, GELU vs SwiGLU/GeGLU) and optional
+// GGUF tensor presence probing for merged/optional variants.
 func (m *ModelRuntime) requiredTensorNames(loader *gguf.TensorLoader) []string {
-	// Qwen 4 (qwen4exp) uses Hyper-Connections, Sparse MoE, merged DeltaNet tensors, QSA indexer, and PLE
-	if m.config.Architecture == "qwen4exp" || m.config.HasHyperConnections() {
-		return m.requiredTensorNamesQwen4(loader)
-	}
-
-	names := []string{
-		"model.embed_tokens.weight",
-		"model.norm.weight",
-		"lm_head.weight",
-	}
-
-	// Add final norm bias for LayerNorm architectures
-	if m.config.NormType == NormLayerNorm {
-		names = append(names, "model.norm.bias")
-	}
-
-	for i := 0; i < m.config.NumHiddenLayers; i++ {
-		prefix := fmt.Sprintf("model.layers.%d.", i)
-
-		if m.config.MLPType == MLPGELU {
-			// Phi-style architecture: combined QKV, fc1/fc2 MLP
-			// Note: Phi uses parallel residual - no separate FFN norm (ffn_norm/post_attention_layernorm)
-			// Both attn and MLP share the same attn_norm input
-			names = append(names,
-				prefix+"self_attn.qkv_proj.weight", // Combined QKV
-				prefix+"self_attn.o_proj.weight",
-				prefix+"mlp.fc1.weight", // Up/Gate combined
-				prefix+"mlp.fc2.weight", // Down
-				prefix+"input_layernorm.weight",
-				// No post_attention_layernorm for parallel residual
-			)
-			// Add bias tensors
-			if m.config.HasBias {
-				names = append(names,
-					prefix+"self_attn.qkv_proj.bias",
-					prefix+"self_attn.o_proj.bias",
-					prefix+"mlp.fc1.bias",
-					prefix+"mlp.fc2.bias",
-					prefix+"input_layernorm.bias",
-					// No post_attention_layernorm.bias for parallel residual
-				)
-			}
-		} else {
-			// LLaMA-style / Qwen hybrid architecture
-			isLinearLayer := false
-			hasCombined := false
-			if loader != nil {
-				ggufPrefix := fmt.Sprintf("blk.%d.", i)
-				_, isLinearLayer = loader.GetTensorInfo(ggufPrefix + "ssm_a")
-				_, hasCombined = loader.GetTensorInfo(ggufPrefix + "attn_qkv.weight")
-			}
-
-			if isLinearLayer {
-				// Qwen 3.5 / Qwen 4 Gated DeltaNet layer
-				names = append(names,
-					prefix+"self_attn.qkv_proj.weight",
-					prefix+"self_attn.gate_proj.weight",
-					prefix+"linear_attn.conv1d.weight",
-					prefix+"linear_attn.A",
-					prefix+"linear_attn.dt_bias",
-					prefix+"linear_attn.in_proj_a.weight",
-					prefix+"linear_attn.in_proj_b.weight",
-					prefix+"linear_attn.norm.weight",
-					prefix+"linear_attn.out_proj.weight",
-				)
-			} else if hasCombined {
-				names = append(names,
-					prefix+"self_attn.qkv_proj.weight",
-					prefix+"self_attn.o_proj.weight",
-				)
-			} else {
-				names = append(names,
-					prefix+"self_attn.q_proj.weight",
-					prefix+"self_attn.k_proj.weight",
-					prefix+"self_attn.v_proj.weight",
-					prefix+"self_attn.o_proj.weight",
-				)
-				if loader != nil {
-					ggufPrefix := fmt.Sprintf("blk.%d.", i)
-					if _, ok := loader.GetTensorInfo(ggufPrefix + "attn_q_norm.weight"); ok {
-						names = append(names, prefix+"self_attn.q_norm.weight")
-					}
-					if _, ok := loader.GetTensorInfo(ggufPrefix + "attn_k_norm.weight"); ok {
-						names = append(names, prefix+"self_attn.k_norm.weight")
-					}
-				}
-			}
-
-			names = append(names,
-				prefix+"mlp.gate_proj.weight",
-				prefix+"mlp.up_proj.weight",
-				prefix+"mlp.down_proj.weight",
-				prefix+"input_layernorm.weight",
-			)
-
-			// Check for additional optional tensors (post-norms, etc.)
-			if loader != nil {
-				ggufPrefix := fmt.Sprintf("blk.%d.", i)
-
-				// Optional Attention gate for non-linear layers
-				if !isLinearLayer {
-					if _, ok := loader.GetTensorInfo(ggufPrefix + "attn_gate.weight"); ok {
-						names = append(names, prefix+"self_attn.gate_proj.weight")
-					}
-				}
-
-				// Optional post-attention norm (can be ffn_norm or post_attention_norm)
-				_, hasFFNNorm := loader.GetTensorInfo(ggufPrefix + "ffn_norm.weight")
-				_, hasPostAttnNorm := loader.GetTensorInfo(ggufPrefix + "post_attention_norm.weight")
-				if hasFFNNorm || hasPostAttnNorm {
-					names = append(names, prefix+"post_attention_layernorm.weight")
-				}
-			} else {
-				// Safetensors fallback - assume standard LLaMA layout
-				names = append(names, prefix+"post_attention_layernorm.weight")
-			}
-		}
-	}
-
-	return names
-}
-
-// requiredTensorNamesQwen4 returns the required GGUF tensor names for Qwen 4 (qwen4exp).
-// Note: per_layer_token_embd.weight is handled separately via CPU-only lazy mmap.
-func (m *ModelRuntime) requiredTensorNamesQwen4(loader *gguf.TensorLoader) []string {
 	has := func(name string) bool {
 		if loader == nil {
 			return false
@@ -699,58 +586,124 @@ func (m *ModelRuntime) requiredTensorNamesQwen4(loader *gguf.TensorLoader) []str
 	names := []string{
 		"model.embed_tokens.weight",
 		"lm_head.weight",
-		"output_hc_norm.weight",
-		"output_hc_down.weight",
-		"output_hc_up.weight",
+	}
+
+	// Global final norm / Hyper-Connection output mixer
+	if m.config.HasHyperConnections() {
+		names = append(names,
+			"output_hc_norm.weight",
+			"output_hc_down.weight",
+			"output_hc_up.weight",
+		)
+	} else {
+		names = append(names, "model.norm.weight")
+		if m.config.NormType == NormLayerNorm {
+			names = append(names, "model.norm.bias")
+		}
 	}
 
 	for i := 0; i < m.config.NumHiddenLayers; i++ {
+		prefix := fmt.Sprintf("model.layers.%d.", i)
 		gp := fmt.Sprintf("blk.%d.", i)
 
-		// Hyper-Connection attention & FFN mixers
-		names = append(names, gp+"hc_attn_norm.weight", gp+"hc_attn_up.weight")
-		if has(gp + "hc_attn_down_inject.weight") {
-			names = append(names, gp+"hc_attn_down_inject.weight")
+		// 1. Residual mixers / norms
+		if m.config.HasHyperConnections() {
+			names = append(names, gp+"hc_attn_norm.weight", gp+"hc_attn_up.weight")
+			if has(gp + "hc_attn_down_inject.weight") {
+				names = append(names, gp+"hc_attn_down_inject.weight")
+			} else {
+				names = append(names, gp+"hc_attn_down.weight", gp+"hc_attn_inject.weight")
+			}
+			names = append(names, gp+"hc_ffn_norm.weight", gp+"hc_ffn_up.weight")
+			if has(gp + "hc_ffn_down_inject.weight") {
+				names = append(names, gp+"hc_ffn_down_inject.weight")
+			} else {
+				names = append(names, gp+"hc_ffn_down.weight", gp+"hc_ffn_inject.weight")
+			}
 		} else {
-			names = append(names, gp+"hc_attn_down.weight", gp+"hc_attn_inject.weight")
+			names = append(names, prefix+"input_layernorm.weight")
+			if m.config.HasBias && m.config.NormType == NormLayerNorm {
+				names = append(names, prefix+"input_layernorm.bias")
+			}
+			if !m.config.ParallelResidual {
+				if loader != nil {
+					if has(gp+"ffn_norm.weight") || has(gp+"post_attention_norm.weight") {
+						names = append(names, prefix+"post_attention_layernorm.weight")
+					}
+				} else {
+					names = append(names, prefix+"post_attention_layernorm.weight")
+				}
+			}
 		}
 
-		names = append(names, gp+"hc_ffn_norm.weight", gp+"hc_ffn_up.weight")
-		if has(gp + "hc_ffn_down_inject.weight") {
-			names = append(names, gp+"hc_ffn_down_inject.weight")
-		} else {
-			names = append(names, gp+"hc_ffn_down.weight", gp+"hc_ffn_inject.weight")
-		}
-
-		// Token mixer: Gated DeltaNet vs Full Attention (QSA)
+		// 2. Token mixer: Gated DeltaNet / SSM vs Full / Combined-QKV Attention
 		isLinear := m.config.IsLinearAttnLayer(i) || has(gp+"ssm_a")
 		if isLinear {
 			if has(gp + "attn_qkv_gate.weight") {
 				names = append(names, gp+"attn_qkv_gate.weight")
 			} else {
-				names = append(names, gp+"attn_qkv.weight", gp+"attn_gate.weight")
+				names = append(names,
+					prefix+"self_attn.qkv_proj.weight",
+					prefix+"self_attn.gate_proj.weight",
+				)
 			}
 			if has(gp + "ssm_beta_alpha.weight") {
 				names = append(names, gp+"ssm_beta_alpha.weight")
 			} else {
-				names = append(names, gp+"ssm_beta.weight", gp+"ssm_alpha.weight")
+				names = append(names,
+					prefix+"linear_attn.in_proj_a.weight",
+					prefix+"linear_attn.in_proj_b.weight",
+				)
 			}
 			names = append(names,
-				gp+"ssm_conv1d.weight",
-				gp+"ssm_a",
-				gp+"ssm_dt.bias",
-				gp+"ssm_norm.weight",
-				gp+"ssm_out.weight",
+				prefix+"linear_attn.conv1d.weight",
+				prefix+"linear_attn.A",
+				prefix+"linear_attn.dt_bias",
+				prefix+"linear_attn.norm.weight",
+				prefix+"linear_attn.out_proj.weight",
 			)
+		} else if m.config.MLPType == MLPGELU || has(gp+"attn_qkv.weight") {
+			names = append(names,
+				prefix+"self_attn.qkv_proj.weight",
+				prefix+"self_attn.o_proj.weight",
+			)
+			if has(gp + "attn_gate.weight") {
+				names = append(names, prefix+"self_attn.gate_proj.weight")
+			}
+			if m.config.HasBias {
+				names = append(names,
+					prefix+"self_attn.qkv_proj.bias",
+					prefix+"self_attn.o_proj.bias",
+				)
+			}
 		} else {
 			names = append(names,
-				gp+"attn_q.weight",
-				gp+"attn_k.weight",
-				gp+"attn_v.weight",
-				gp+"attn_output.weight",
-				gp+"attn_q_norm.weight",
-				gp+"attn_k_norm.weight",
+				prefix+"self_attn.q_proj.weight",
+				prefix+"self_attn.k_proj.weight",
+				prefix+"self_attn.v_proj.weight",
+				prefix+"self_attn.o_proj.weight",
 			)
+			if has(gp + "attn_q.bias") {
+				names = append(names, prefix+"self_attn.q_proj.bias")
+			}
+			if has(gp + "attn_k.bias") {
+				names = append(names, prefix+"self_attn.k_proj.bias")
+			}
+			if has(gp + "attn_v.bias") {
+				names = append(names, prefix+"self_attn.v_proj.bias")
+			}
+			if has(gp + "attn_output.bias") {
+				names = append(names, prefix+"self_attn.o_proj.bias")
+			}
+			if has(gp + "attn_q_norm.weight") {
+				names = append(names, prefix+"self_attn.q_norm.weight")
+			}
+			if has(gp + "attn_k_norm.weight") {
+				names = append(names, prefix+"self_attn.k_norm.weight")
+			}
+			if has(gp + "attn_gate.weight") {
+				names = append(names, prefix+"self_attn.gate_proj.weight")
+			}
 			if has(gp + "indexer.q_proj.weight") {
 				names = append(names,
 					gp+"indexer.q_proj.weight",
@@ -761,8 +714,8 @@ func (m *ModelRuntime) requiredTensorNamesQwen4(loader *gguf.TensorLoader) []str
 			}
 		}
 
-		// PLE (Per-Layer N-gram Embedding) injection on designated layer(s)
-		if m.config.IsPLELayer(i) || has(gp+"ple_key.weight") {
+		// 3. Optional Per-Layer N-gram Embedding (PLE) injection (Hyper-Connections models)
+		if m.config.HasHyperConnections() && (m.config.IsPLELayer(i) || has(gp+"ple_key.weight")) {
 			names = append(names,
 				gp+"ple_key.weight",
 				gp+"ple_value.weight",
@@ -773,8 +726,8 @@ func (m *ModelRuntime) requiredTensorNamesQwen4(loader *gguf.TensorLoader) []str
 			)
 		}
 
-		// FFN: Sparse MoE + shared expert (or dense fallback)
-		if m.config.HasMoE() || has(gp+"ffn_gate_inp.weight") {
+		// 4. Feed-forward network: Sparse MoE (+ optional shared expert), GELU, or SwiGLU/GeGLU
+		if m.config.HasHyperConnections() && (m.config.HasMoE() || has(gp+"ffn_gate_inp.weight")) {
 			names = append(names,
 				gp+"ffn_gate_inp.weight",
 				gp+"ffn_gate_exps.weight",
@@ -789,8 +742,23 @@ func (m *ModelRuntime) requiredTensorNamesQwen4(loader *gguf.TensorLoader) []str
 					gp+"ffn_down_shexp.weight",
 				)
 			}
+		} else if m.config.MLPType == MLPGELU {
+			names = append(names,
+				prefix+"mlp.fc1.weight",
+				prefix+"mlp.fc2.weight",
+			)
+			if m.config.HasBias {
+				names = append(names,
+					prefix+"mlp.fc1.bias",
+					prefix+"mlp.fc2.bias",
+				)
+			}
 		} else {
-			names = append(names, gp+"ffn_gate.weight", gp+"ffn_up.weight", gp+"ffn_down.weight")
+			names = append(names,
+				prefix+"mlp.gate_proj.weight",
+				prefix+"mlp.up_proj.weight",
+				prefix+"mlp.down_proj.weight",
+			)
 		}
 	}
 
@@ -1454,10 +1422,22 @@ func (m *ModelRuntime) mapTensor(name string, t tensor.Tensor) {
 	// LLaMA-style separate Q/K/V projections
 	case "self_attn.q_proj.weight", "attn_q.weight":
 		layer.Wq = t
+	case "self_attn.q_proj.bias", "attn_q.bias":
+		layer.WqBias = t
+		layer.HasBias = true
+		m.config.HasBias = true
 	case "self_attn.k_proj.weight", "attn_k.weight":
 		layer.Wk = t
+	case "self_attn.k_proj.bias", "attn_k.bias":
+		layer.WkBias = t
+		layer.HasBias = true
+		m.config.HasBias = true
 	case "self_attn.v_proj.weight", "attn_v.weight":
 		layer.Wv = t
+	case "self_attn.v_proj.bias", "attn_v.bias":
+		layer.WvBias = t
+		layer.HasBias = true
+		m.config.HasBias = true
 
 	// Phi-style combined QKV projection (needs splitting)
 	// Also handling Phi-2 legacy names

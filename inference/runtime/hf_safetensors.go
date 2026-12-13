@@ -225,15 +225,15 @@ type SafetensorsMeta struct {
 // LoadSafetensorsConfig inspects a HuggingFace safetensors model directory or file and
 // parses its ModelConfig using the appropriate architecture loader.
 func LoadSafetensorsConfig(modelPath string) (SafetensorsMeta, error) {
-	if IsInkling2ModelPath(modelPath) {
-		cfg, err := LoadInkling2Config(modelPath)
+	if IsLoopAttnResModelPath(modelPath) {
+		cfg, err := LoadLoopAttnResConfig(modelPath)
 		if err != nil {
 			return SafetensorsMeta{}, err
 		}
 		return SafetensorsMeta{
 			Config:       cfg,
-			ModelDir:     cfg.Inkling2.ModelDir,
-			EOSTokenID:   cfg.Inkling2.EOSTokenID,
+			ModelDir:     cfg.LoopAttnRes.ModelDir,
+			EOSTokenID:   cfg.LoopAttnRes.EOSTokenID,
 			AddBOS:       false,
 			PreferMetal3: true, // avoids macOS 27 Metal 4 dual-residency-set stalls with bundled child drafter
 		}, nil
@@ -253,8 +253,8 @@ func LoadSafetensorsConfig(modelPath string) (SafetensorsMeta, error) {
 // LoadSafetensors loads weights from a HuggingFace safetensors model directory or file
 // into ModelRuntime, automatically selecting the right loader for the configured architecture.
 func (m *ModelRuntime) LoadSafetensors(modelPath string) error {
-	if m.config.HasInkling2() {
-		return m.LoadInkling2Safetensors(modelPath)
+	if m.config.HasLoopAttnRes() {
+		return m.LoadLoopAttnResSafetensors(modelPath)
 	}
 	return m.LoadHFSafetensors(modelPath)
 }
@@ -271,6 +271,12 @@ func (m *ModelRuntime) LoadHFSafetensors(modelPath string) error {
 	if err != nil {
 		return fmt.Errorf("hf_safetensors: %w", err)
 	}
+	loaded := false
+	defer func() {
+		if !loaded {
+			_ = store.Close()
+		}
+	}()
 	m.mappedFile = store
 
 	// Plan zero-copy GPU mmap for large BF16/F32 weight matrices (>= 64 KB), skipping vision towers.
@@ -491,6 +497,7 @@ func (m *ModelRuntime) LoadHFSafetensors(modelPath string) error {
 		}
 	}
 
+	loaded = true
 	m.backend.Sync()
 	return nil
 }

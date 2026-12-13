@@ -29,16 +29,16 @@ func TestInkling2PrefillVsSequentialAndGenerate(t *testing.T) {
 	}
 	defer b.Close()
 
-	cfg, err := runtime.LoadInkling2Config(modelDir)
+	cfg, err := runtime.LoadLoopAttnResConfig(modelDir)
 	if err != nil {
-		t.Fatalf("LoadInkling2Config: %v", err)
+		t.Fatalf("LoadLoopAttnResConfig: %v", err)
 	}
 
 	tok, err := tokenizer.Load(filepath.Join(modelDir, "tokenizer.json"))
 	if err != nil {
 		t.Fatalf("tokenizer.Load: %v", err)
 	}
-	tok.SetEOS(cfg.Inkling2.EOSTokenID)
+	tok.SetEOS(cfg.LoopAttnRes.EOSTokenID)
 	tok.SetAddBOS(false)
 
 	memCtx := memory.NewInferenceContext(tensor.Metal)
@@ -49,13 +49,13 @@ func TestInkling2PrefillVsSequentialAndGenerate(t *testing.T) {
 		t.Fatalf("NewModelRuntime: %v", err)
 	}
 	tLoad := time.Now()
-	if err := model.LoadInkling2Safetensors(modelDir); err != nil {
-		t.Fatalf("LoadInkling2Safetensors: %v", err)
+	if err := model.LoadLoopAttnResSafetensors(modelDir); err != nil {
+		t.Fatalf("LoadLoopAttnResSafetensors: %v", err)
 	}
 	t.Logf("Loaded Inkling-2-Mini safetensors zero-copy in %v", time.Since(tLoad))
 
 	cache := model.CreateGPUKVCache(512)
-	b.PrewarmInkling2Pipelines()
+	b.PrewarmAttnResPipelines()
 
 	prompt := "How's it going?"
 	promptTokens, err := tok.Encode(prompt)
@@ -147,9 +147,9 @@ func TestInkling2WarmTiming(t *testing.T) {
 	}
 	defer b.Close()
 
-	cfg, err := runtime.LoadInkling2Config(modelDir)
+	cfg, err := runtime.LoadLoopAttnResConfig(modelDir)
 	if err != nil {
-		t.Fatalf("LoadInkling2Config: %v", err)
+		t.Fatalf("LoadLoopAttnResConfig: %v", err)
 	}
 	memCtx := memory.NewInferenceContext(tensor.Metal)
 	memCtx.AddArenaWithBackend(memory.Scratch, int(cfg.GPUKVArenaBytes(512)), b.Alloc)
@@ -158,11 +158,11 @@ func TestInkling2WarmTiming(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewModelRuntime: %v", err)
 	}
-	if err := model.LoadInkling2Safetensors(modelDir); err != nil {
-		t.Fatalf("LoadInkling2Safetensors: %v", err)
+	if err := model.LoadLoopAttnResSafetensors(modelDir); err != nil {
+		t.Fatalf("LoadLoopAttnResSafetensors: %v", err)
 	}
 	cache := model.CreateGPUKVCache(512)
-	b.PrewarmInkling2Pipelines()
+	b.PrewarmAttnResPipelines()
 
 	// Warmup (wires residency set and ramps GPU clocks)
 	prompt := []int{1592, 6, 82, 149921, 151228, 30, 68014, 371}
@@ -216,9 +216,9 @@ func TestInkling2SpeculativeVerifyRollbackParity(t *testing.T) {
 	}
 	defer b.Close()
 
-	cfg, err := runtime.LoadInkling2Config(modelDir)
+	cfg, err := runtime.LoadLoopAttnResConfig(modelDir)
 	if err != nil {
-		t.Fatalf("LoadInkling2Config: %v", err)
+		t.Fatalf("LoadLoopAttnResConfig: %v", err)
 	}
 	memCtx := memory.NewInferenceContext(tensor.Metal)
 	memCtx.AddArenaWithBackend(memory.Scratch, int(cfg.GPUKVArenaBytes(512)), b.Alloc)
@@ -227,11 +227,11 @@ func TestInkling2SpeculativeVerifyRollbackParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewModelRuntime: %v", err)
 	}
-	if err := model.LoadInkling2Safetensors(modelDir); err != nil {
-		t.Fatalf("LoadInkling2Safetensors: %v", err)
+	if err := model.LoadLoopAttnResSafetensors(modelDir); err != nil {
+		t.Fatalf("LoadLoopAttnResSafetensors: %v", err)
 	}
 	cache := model.CreateGPUKVCache(512)
-	b.PrewarmInkling2Pipelines()
+	b.PrewarmAttnResPipelines()
 
 	prompt := []int{1592, 6, 82, 149921, 151228, 30}
 
@@ -298,9 +298,9 @@ func TestInkling2MTPDraftAndGenerateParity(t *testing.T) {
 	}
 	defer b.Close()
 
-	cfg, err := runtime.LoadInkling2Config(modelDir)
+	cfg, err := runtime.LoadLoopAttnResConfig(modelDir)
 	if err != nil {
-		t.Fatalf("LoadInkling2Config: %v", err)
+		t.Fatalf("LoadLoopAttnResConfig: %v", err)
 	}
 
 	const maxSeq = 512
@@ -311,18 +311,18 @@ func TestInkling2MTPDraftAndGenerateParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewModelRuntime: %v", err)
 	}
-	if err := model.LoadInkling2Safetensors(modelDir); err != nil {
-		t.Fatalf("LoadInkling2Safetensors: %v", err)
+	if err := model.LoadLoopAttnResSafetensors(modelDir); err != nil {
+		t.Fatalf("LoadLoopAttnResSafetensors: %v", err)
 	}
 
 	cache := model.CreateGPUKVCache(maxSeq)
 	defer cache.Free()
-	cache.EnableSpeculativeCheckpoints(cfg.Inkling2.MTP.BlockSize)
-	b.PrewarmInkling2Pipelines()
+	cache.EnableSpeculativeCheckpoints(cfg.LoopAttnRes.MTP.BlockSize)
+	b.PrewarmAttnResPipelines()
 
-	mtp, err := runtime.LoadInkling2MTP(model, modelDir, maxSeq)
+	mtp, err := runtime.LoadDSparkDrafter(model, modelDir, maxSeq)
 	if err != nil {
-		t.Fatalf("LoadInkling2MTP: %v", err)
+		t.Fatalf("LoadDSparkDrafter: %v", err)
 	}
 	defer mtp.Close()
 
@@ -330,7 +330,7 @@ func TestInkling2MTPDraftAndGenerateParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tokenizer.Load: %v", err)
 	}
-	tok.SetEOS(cfg.Inkling2.EOSTokenID)
+	tok.SetEOS(cfg.LoopAttnRes.EOSTokenID)
 	tok.SetAddBOS(false)
 
 	// Test two realistic prompts (chat + Go code) to measure real acceptance rate & verify 100% lossless parity!
@@ -382,7 +382,7 @@ func TestInkling2MTPDraftAndGenerateParity(t *testing.T) {
 			cache.Reset()
 			mtp.Reset()
 			tSpecStart := time.Now()
-			_, ftSpec, err := model.DecodeInkling2WithAux(prompt, 0, true, mtp.AuxBuffer(len(prompt)))
+			_, ftSpec, err := model.DecodeLoopAttnResWithAux(prompt, 0, true, mtp.AuxBuffer(len(prompt)))
 			if err != nil {
 				t.Fatalf("spec prefill: %v", err)
 			}
@@ -417,9 +417,9 @@ func TestInkling2MTPDraftAndGenerateParity(t *testing.T) {
 				copy(verifyIn[1:], drafts)
 
 				tV := time.Now()
-				targets, err := model.VerifyInkling2SpeculativeGreedy(verifyIn, pos, mtp.AuxBuffer(len(verifyIn)))
+				targets, err := model.VerifyLoopAttnResSpeculativeGreedy(verifyIn, pos, mtp.AuxBuffer(len(verifyIn)))
 				if err != nil {
-					t.Fatalf("step %d VerifyInkling2SpeculativeGreedy: %v", steps, err)
+					t.Fatalf("step %d VerifyLoopAttnResSpeculativeGreedy: %v", steps, err)
 				}
 				verifyDur := time.Since(tV)
 				sumVerifyDur += verifyDur

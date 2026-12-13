@@ -5,14 +5,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
+	"vexel/inference/pkg/safetensors"
 	"vexel/inference/tensor"
 )
 
-// Inkling2Config holds Inkling 2 / Inkling 2 Loop architecture hyperparameters
-// parsed from a HuggingFace config.json (model_type: inkling2 / inkling2_loop).
-type Inkling2Config struct {
+// LoopAttnResConfig holds Looped Block Attention-Residual + ShortConv + MoE hyperparameters
+// parsed from a HuggingFace config.json (e.g. model_type: inkling2 / inkling2_loop).
+type LoopAttnResConfig struct {
 	ModelDir              string
 	UnpaddedVocabSize     int
 	EOSTokenID            int
@@ -32,21 +32,21 @@ type Inkling2Config struct {
 	RouteScale            float32 // MoE router weight multiplier (8.0)
 	UseGateBias           bool    // MoE router e_score_correction_bias
 
-	// Loop configuration (Inkling 2 Loop)
+	// Loop configuration
 	LoopCoreStart int  // First looped physical layer (6)
 	LoopCoreEnd   int  // Exclusive end of looped physical layers (18)
 	LoopNumPasses int  // Total passes over [CoreStart, CoreEnd) (3)
 	LoopGateRank  int  // Low-rank loop controller dim (64)
-	IsVarLoop     bool // Variable loop flag (false for Inkling-2-Mini)
+	IsVarLoop     bool // Variable loop flag
 
 	// Optional native DSpark / DFlare MTP drafter configuration (mtp_config + mtp.safetensors).
-	MTP *Inkling2MTPConfig
+	MTP *DSparkDraftConfig
 
 	isSWA []bool
 }
 
-// Inkling2MTPConfig holds hyperparameters for Inkling 2's bundled DSpark MTP drafter.
-type Inkling2MTPConfig struct {
+// DSparkDraftConfig holds hyperparameters for a bundled DSpark / DFlare block drafter.
+type DSparkDraftConfig struct {
 	NumLayers         int
 	HiddenSize        int
 	NumHeads          int
@@ -57,57 +57,57 @@ type Inkling2MTPConfig struct {
 	RoPETheta         float32
 	LocalLayerIDs     []int
 	SlidingWindowSize int
-	BlockSize         int   // 8 (1 anchor + 7 draft tokens)
-	MarkovRank        int   // 256
+	BlockSize         int    // 8 (1 anchor + 7 draft tokens)
+	MarkovRank        int    // 256
 	MarkovHeadType    string // "rnn_hidden"
-	TargetLayerIDs    []int // [5, 23, 41, 48]
+	TargetLayerIDs    []int  // e.g. [5, 23, 41, 48]
 
 	isLocal []bool
 }
 
 // IsLocalLayer reports whether draft layer idx uses sliding-window attention.
-func (mc *Inkling2MTPConfig) IsLocalLayer(idx int) bool {
+func (mc *DSparkDraftConfig) IsLocalLayer(idx int) bool {
 	if mc == nil || idx < 0 || idx >= len(mc.isLocal) {
 		return false
 	}
 	return mc.isLocal[idx]
 }
 
-// HasMTP reports whether this Inkling 2 config has an MTP drafter config and mtp.safetensors on disk.
-func (ic *Inkling2Config) HasMTP() bool {
-	if ic == nil || ic.MTP == nil || ic.ModelDir == "" {
+// HasMTP reports whether this config has a bundled DSpark MTP drafter and mtp.safetensors on disk.
+func (lc *LoopAttnResConfig) HasMTP() bool {
+	if lc == nil || lc.MTP == nil || lc.ModelDir == "" {
 		return false
 	}
-	_, err := os.Stat(filepath.Join(ic.ModelDir, "mtp.safetensors"))
+	_, err := os.Stat(filepath.Join(lc.ModelDir, "mtp.safetensors"))
 	return err == nil
 }
 
-// HasInkling2 returns true if this config describes an Inkling 2 / Inkling 2 Loop model.
-func (c ModelConfig) HasInkling2() bool {
-	return c.Inkling2 != nil
+// HasLoopAttnRes returns true if this config describes a Looped Block Attention-Residual model.
+func (c ModelConfig) HasLoopAttnRes() bool {
+	return c.LoopAttnRes != nil
 }
 
 // NumVirtualLayers returns the total number of KV/conv state slots needed.
-// For Inkling 2 Loop: n_phys + (num_passes - 1) * (core_end - core_start) = 24 + 2*12 = 48.
-func (ic *Inkling2Config) NumVirtualLayers(nPhys int) int {
-	if ic == nil || ic.LoopNumPasses <= 1 || ic.LoopCoreEnd <= ic.LoopCoreStart {
+// For a 3-pass 12-layer core on 24 physical layers: 24 + 2*12 = 48.
+func (lc *LoopAttnResConfig) NumVirtualLayers(nPhys int) int {
+	if lc == nil || lc.LoopNumPasses <= 1 || lc.LoopCoreEnd <= lc.LoopCoreStart {
 		return nPhys
 	}
-	return nPhys + (ic.LoopNumPasses-1)*(ic.LoopCoreEnd-ic.LoopCoreStart)
+	return nPhys + (lc.LoopNumPasses-1)*(lc.LoopCoreEnd-lc.LoopCoreStart)
 }
 
 // IsSWALayer reports whether physical layer index physIdx uses sliding-window attention.
-func (ic *Inkling2Config) IsSWALayer(physIdx int) bool {
-	if ic == nil || physIdx < 0 || physIdx >= len(ic.isSWA) {
+func (lc *LoopAttnResConfig) IsSWALayer(physIdx int) bool {
+	if lc == nil || physIdx < 0 || physIdx >= len(lc.isSWA) {
 		return false
 	}
-	return ic.isSWA[physIdx]
+	return lc.isSWA[physIdx]
 }
 
-// IsInkling2ModelPath returns true if path points to an Inkling 2 model directory
-// or safetensors file inside a directory containing an inkling2* config.json.
-func IsInkling2ModelPath(path string) bool {
-	dir, ok := resolveInkling2Dir(path)
+// IsLoopAttnResModelPath returns true if path points to a model directory or safetensors file
+// whose config.json declares a looped block attention-residual architecture (e.g. inkling2*).
+func IsLoopAttnResModelPath(path string) bool {
+	dir, ok := safetensors.ResolveDir(path)
 	if !ok {
 		return false
 	}
@@ -125,35 +125,15 @@ func IsInkling2ModelPath(path string) bool {
 		hdr.ModelType == "inkling2_loop" || hdr.ModelType == "inkling2_loop_text"
 }
 
-func resolveInkling2Dir(path string) (string, bool) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return "", false
-	}
-	if info.IsDir() {
-		if _, err := os.Stat(filepath.Join(path, "config.json")); err == nil {
-			return path, true
-		}
-		return "", false
-	}
-	if strings.HasSuffix(path, ".safetensors") || filepath.Base(path) == "config.json" {
-		dir := filepath.Dir(path)
-		if _, err := os.Stat(filepath.Join(dir, "config.json")); err == nil {
-			return dir, true
-		}
-	}
-	return "", false
-}
-
-// LoadInkling2Config parses config.json from an Inkling 2 / Inkling 2 Loop model directory.
-func LoadInkling2Config(path string) (ModelConfig, error) {
-	dir, ok := resolveInkling2Dir(path)
+// LoadLoopAttnResConfig parses config.json from a looped attention-residual model directory.
+func LoadLoopAttnResConfig(path string) (ModelConfig, error) {
+	dir, ok := safetensors.ResolveDir(path)
 	if !ok {
-		return ModelConfig{}, fmt.Errorf("inkling2: config.json not found for %q", path)
+		return ModelConfig{}, fmt.Errorf("loop_attnres: config.json not found for %q", path)
 	}
 	raw, err := os.ReadFile(filepath.Join(dir, "config.json"))
 	if err != nil {
-		return ModelConfig{}, fmt.Errorf("inkling2: read config.json: %w", err)
+		return ModelConfig{}, fmt.Errorf("loop_attnres: read config.json: %w", err)
 	}
 
 	type loopJSON struct {
@@ -243,7 +223,7 @@ func LoadInkling2Config(path string) (ModelConfig, error) {
 	if eps == 0 {
 		eps = 1e-6
 	}
-	ic := &Inkling2Config{
+	lc := &LoopAttnResConfig{
 		ModelDir:              dir,
 		UnpaddedVocabSize:     unpadded,
 		EOSTokenID:            root.EOSTokenID,
@@ -285,7 +265,7 @@ func LoadInkling2Config(path string) (ModelConfig, error) {
 				isLoc[id] = true
 			}
 		}
-		ic.MTP = &Inkling2MTPConfig{
+		lc.MTP = &DSparkDraftConfig{
 			NumLayers:         mc.NumHiddenLayers,
 			HiddenSize:        mc.HiddenSize,
 			NumHeads:          mc.NumAttentionHeads,
@@ -310,7 +290,7 @@ func LoadInkling2Config(path string) (ModelConfig, error) {
 	}
 
 	fmt.Printf("[CONFIG] Architecture=%s: PhysLayers=%d, VirtualLayers=%d, Hidden=%d, Heads=%d/%d, HeadDim=%d, Experts=%d (top-%d), UnpaddedVocab=%d, EOS=%d\n",
-		root.ModelType, tc.NumHiddenLayers, ic.NumVirtualLayers(tc.NumHiddenLayers),
+		root.ModelType, tc.NumHiddenLayers, lc.NumVirtualLayers(tc.NumHiddenLayers),
 		tc.HiddenSize, tc.NumAttentionHeads, tc.NumKeyValueHeads, tc.HeadDim,
 		tc.NRoutedExperts, tc.NumExpertsPerTok, unpadded, root.EOSTokenID)
 
@@ -332,6 +312,6 @@ func LoadInkling2Config(path string) (ModelConfig, error) {
 		ExpertUsedCount:         tc.NumExpertsPerTok,
 		ExpertFeedForwardLength: tc.IntermediateSize,
 		Architecture:            root.ModelType,
-		Inkling2:                ic,
+		LoopAttnRes:             lc,
 	}, nil
 }

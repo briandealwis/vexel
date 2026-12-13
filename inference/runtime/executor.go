@@ -3,6 +3,7 @@ package runtime
 import (
 	"fmt"
 
+	"vexel/inference/backend"
 	"vexel/inference/tensor"
 )
 
@@ -19,6 +20,8 @@ type ArchExecutor interface {
 	NumCacheLayers(cfg *ModelConfig) int
 	// InitCache initializes any architecture-specific recurrent/conv state on the GPU KV cache.
 	InitCache(cache *GPUKVCache, cfg *ModelConfig)
+	// Prewarm compiles any specialized backend compute pipelines ahead of the first forward pass.
+	Prewarm(b backend.Backend)
 	// Decode runs a forward pass over tokens starting at pos (greedy=true fuses GPU argmax).
 	Decode(m *ModelRuntime, tokens []int, pos int, greedy bool) (tensor.Tensor, int, error)
 	// VerifySpeculative runs multi-token verification returning [len(tokens), vocabSize] logits.
@@ -27,22 +30,7 @@ type ArchExecutor interface {
 	VerifySpeculativeGreedy(m *ModelRuntime, tokens []int, startPos int) ([]int, error)
 }
 
-// selectArchExecutor chooses a specialized ArchExecutor for cfg, or returns nil for
-// standard BlockRuntime transformer execution.
-func selectArchExecutor(cfg *ModelConfig) ArchExecutor {
-	if cfg == nil {
-		return nil
-	}
-	if cfg.HasHyperConnections() {
-		return hyperConnExecutor{}
-	}
-	if cfg.HasInkling2() {
-		return loopAttnResExecutor{}
-	}
-	return nil
-}
-
-// hyperConnExecutor runs multi-stream Gated Hyper-Connections models (e.g. Qwen 4 35B-A3B).
+// hyperConnExecutor runs multi-stream Gated Hyper-Connections models.
 type hyperConnExecutor struct{}
 
 func (hyperConnExecutor) Name() string { return "hyper_connections" }
@@ -55,33 +43,45 @@ func (hyperConnExecutor) InitCache(_ *GPUKVCache, _ *ModelConfig) {
 	// Linear-attention SSM and PLE states are initialized generically via cfg.HasLinearAttn/HasPLE.
 }
 
+func (hyperConnExecutor) Prewarm(b backend.Backend) {
+	if p, ok := b.(interface{ PrewarmHyperConnMoEPipelines() }); ok {
+		p.PrewarmHyperConnMoEPipelines()
+	}
+}
+
 func (hyperConnExecutor) Decode(m *ModelRuntime, tokens []int, pos int, greedy bool) (tensor.Tensor, int, error) {
-	return m.decodeQwen4WithGPUKV(tokens, pos, greedy)
+	return m.decodeHyperConnWithGPUKV(tokens, pos, greedy)
 }
 
 func (hyperConnExecutor) VerifySpeculative(m *ModelRuntime, tokens []int, startPos int) (tensor.Tensor, error) {
-	return m.verifyQwen4Speculative(tokens, startPos)
+	return m.verifyHyperConnSpeculative(tokens, startPos)
 }
 
 func (hyperConnExecutor) VerifySpeculativeGreedy(m *ModelRuntime, tokens []int, startPos int) ([]int, error) {
-	return m.verifyQwen4SpeculativeGreedy(tokens, startPos)
+	return m.verifyHyperConnSpeculativeGreedy(tokens, startPos)
 }
 
-// loopAttnResExecutor runs Looped Attention-Residual + ShortConv + MoE models (e.g. Inkling 2 Loop).
+// loopAttnResExecutor runs Looped Attention-Residual + ShortConv + MoE models.
 type loopAttnResExecutor struct{}
 
 func (loopAttnResExecutor) Name() string { return "loop_attnres_moe" }
 
 func (loopAttnResExecutor) NumCacheLayers(cfg *ModelConfig) int {
-	return cfg.Inkling2.NumVirtualLayers(cfg.NumHiddenLayers)
+	return cfg.LoopAttnRes.NumVirtualLayers(cfg.NumHiddenLayers)
 }
 
 func (loopAttnResExecutor) InitCache(cache *GPUKVCache, cfg *ModelConfig) {
-	cache.InitInkling2ConvState(*cfg)
+	cache.InitShortConvState(*cfg)
+}
+
+func (loopAttnResExecutor) Prewarm(b backend.Backend) {
+	if p, ok := b.(interface{ PrewarmAttnResPipelines() }); ok {
+		p.PrewarmAttnResPipelines()
+	}
 }
 
 func (loopAttnResExecutor) Decode(m *ModelRuntime, tokens []int, pos int, greedy bool) (tensor.Tensor, int, error) {
-	return m.decodeInkling2WithGPUKV(tokens, pos, greedy)
+	return m.decodeLoopAttnResWithGPUKV(tokens, pos, greedy)
 }
 
 func (loopAttnResExecutor) VerifySpeculative(_ *ModelRuntime, _ []int, _ int) (tensor.Tensor, error) {
@@ -89,5 +89,5 @@ func (loopAttnResExecutor) VerifySpeculative(_ *ModelRuntime, _ []int, _ int) (t
 }
 
 func (loopAttnResExecutor) VerifySpeculativeGreedy(m *ModelRuntime, tokens []int, startPos int) ([]int, error) {
-	return m.VerifyInkling2SpeculativeGreedy(tokens, startPos, tensor.DevicePtr{})
+	return m.VerifyLoopAttnResSpeculativeGreedy(tokens, startPos, tensor.DevicePtr{})
 }

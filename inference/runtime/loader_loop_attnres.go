@@ -9,18 +9,18 @@ import (
 	"vexel/inference/tensor"
 )
 
-type inkling2CtrlWeights struct {
+type loopCtrlWeights struct {
 	down   tensor.DevicePtr // [gateRank, 2*hidden] BF16
 	gain   tensor.DevicePtr // [hidden, gateRank] BF16
 	forget tensor.DevicePtr // [hidden, gateRank] BF16
 }
 
-type inkling2LoopLayer struct {
-	msgQuery tensor.DevicePtr       // [4, hidden] F32 ([Q, K, V, FFN])
-	ctrl     [4]inkling2CtrlWeights // 0=Q(attn), 1=K, 2=V, 3=FFN(mlp)
+type loopPassLayer struct {
+	msgQuery tensor.DevicePtr   // [4, hidden] F32 ([Q, K, V, FFN])
+	ctrl     [4]loopCtrlWeights // 0=Q(attn), 1=K, 2=V, 3=FFN(mlp)
 }
 
-type inkling2LayerWeights struct {
+type loopAttnResLayerWeights struct {
 	isSWA bool
 
 	// Norms (F32 [hidden])
@@ -70,7 +70,7 @@ type inkling2LayerWeights struct {
 	w2OutScale   tensor.DevicePtr // NVFP4 only: [E] F32 (amax / outer_scale_denominator)
 }
 
-type inkling2Weights struct {
+type loopAttnResWeights struct {
 	embed          tensor.DevicePtr       // [vocabPadded, hidden] BF16 (optional GPU fallback if embedTable is nil)
 	embedTable     *safetensors.MmapTable // CPU-only mmap for model.llm.embed.weight (saves ~926 MB wired GPU RAM!)
 	embedVocab     int                    // vocabPadded (201024)
@@ -78,36 +78,42 @@ type inkling2Weights struct {
 	outputResQuery tensor.DevicePtr       // [1, hidden] F32
 	finalNorm      tensor.DevicePtr       // [hidden] F32
 	unembed        tensor.DevicePtr       // [vocabPadded, hidden] BF16 (isolated standalone segment for MTP child backend)
-	layers         []inkling2LayerWeights
-	loopLayers     []inkling2LoopLayer
+	layers         []loopAttnResLayerWeights
+	loopLayers     []loopPassLayer
 	store          *safetensors.Store
 }
 
 // LookupEmbedF32 converts the BF16 embedding rows for tokens from the CPU-only mmap
 // into a contiguous [len(tokens), embedHidden] float32 slice (zero wired GPU RAM).
-func (iw *inkling2Weights) LookupEmbedF32(tokens []int) []float32 {
+func (iw *loopAttnResWeights) LookupEmbedF32(tokens []int) []float32 {
 	if iw.embedTable == nil {
 		return nil
 	}
 	return iw.embedTable.LookupRowsF32(tokens)
 }
 
-// LoadInkling2Safetensors maps and loads an Inkling 2 / Inkling 2 Loop model directory
+// LoadLoopAttnResSafetensors maps and loads a Looped Block Attention-Residual model directory
 // directly from HuggingFace safetensors with zero-copy GPU mmap for all large weights
 // (BF16 projections, NVFP4 and MXFP8 MoE experts, embed/unembed), skipping vision & MTP tensors.
-func (m *ModelRuntime) LoadInkling2Safetensors(modelPath string) error {
-	if !m.config.HasInkling2() {
-		return fmt.Errorf("LoadInkling2Safetensors called on non-Inkling2 runtime")
+func (m *ModelRuntime) LoadLoopAttnResSafetensors(modelPath string) error {
+	if !m.config.HasLoopAttnRes() {
+		return fmt.Errorf("LoadLoopAttnResSafetensors called on non-LoopAttnRes runtime")
 	}
 	dir, ok := safetensors.ResolveDir(modelPath)
 	if !ok {
-		return fmt.Errorf("inkling2: cannot resolve model directory from %q", modelPath)
+		return fmt.Errorf("loop_attnres: cannot resolve model directory from %q", modelPath)
 	}
 
 	store, err := safetensors.Open(dir)
 	if err != nil {
-		return fmt.Errorf("inkling2: %w", err)
+		return fmt.Errorf("loop_attnres: %w", err)
 	}
+	loaded := false
+	defer func() {
+		if !loaded {
+			_ = store.Close()
+		}
+	}()
 
 	// Zero-copy mmap planning for all large text backbone weights (<= 4 GiB segments),
 	// skipping vision tower, MTP, small tensors (<64 KB), and embed.weight (CPU-only table),
@@ -140,14 +146,14 @@ func (m *ModelRuntime) LoadInkling2Safetensors(modelPath string) error {
 	mapZeroCopy := func(name string) (tensor.DevicePtr, safetensors.TensorInfo, error) {
 		info, ok := store.Get(name)
 		if !ok {
-			return tensor.DevicePtr{}, safetensors.TensorInfo{}, fmt.Errorf("inkling2: missing tensor %q", name)
+			return tensor.DevicePtr{}, safetensors.TensorInfo{}, fmt.Errorf("loop_attnres: missing tensor %q", name)
 		}
 		if ptr, found := plan.Lookup(info); found {
 			return ptr, info, nil
 		}
 		raw, _, err := store.ReadBytes(name)
 		if err != nil {
-			return tensor.DevicePtr{}, info, fmt.Errorf("inkling2: %w", err)
+			return tensor.DevicePtr{}, info, fmt.Errorf("loop_attnres: %w", err)
 		}
 		ptr := allocPerm(len(raw))
 		m.backend.ToDevice(ptr, raw)
@@ -163,7 +169,7 @@ func (m *ModelRuntime) LoadInkling2Safetensors(modelPath string) error {
 	readAsF32 := func(name string) ([]float32, safetensors.TensorInfo, error) {
 		vals, info, err := store.ReadFloat32(name)
 		if err != nil {
-			return nil, info, fmt.Errorf("inkling2: %w", err)
+			return nil, info, fmt.Errorf("loop_attnres: %w", err)
 		}
 		return vals, info, nil
 	}
@@ -176,10 +182,10 @@ func (m *ModelRuntime) LoadInkling2Safetensors(modelPath string) error {
 		return uploadF32(vals), nil
 	}
 
-	ic := m.config.Inkling2
+	ic := m.config.LoopAttnRes
 	nPhys := m.config.NumHiddenLayers
-	iw := &inkling2Weights{
-		layers: make([]inkling2LayerWeights, nPhys),
+	iw := &loopAttnResWeights{
+		layers: make([]loopAttnResLayerWeights, nPhys),
 		store:  store,
 	}
 
@@ -187,7 +193,7 @@ func (m *ModelRuntime) LoadInkling2Safetensors(modelPath string) error {
 	embedTable, embedEnt, err := store.OpenMmapTable("model.llm.embed.weight")
 	if err != nil {
 		if _, ok := store.Get("model.llm.embed.weight"); !ok {
-			return fmt.Errorf("inkling2: missing tensor %q", "model.llm.embed.weight")
+			return fmt.Errorf("loop_attnres: missing tensor %q", "model.llm.embed.weight")
 		}
 		// Fallback to GPU mapping if CPU mmap fails
 		if iw.embed, embedEnt, err = mapZeroCopy("model.llm.embed.weight"); err != nil {
@@ -285,7 +291,7 @@ func (m *ModelRuntime) LoadInkling2Safetensors(modelPath string) error {
 			return err
 		}
 		if len(relEnt.Shape) != 2 {
-			return fmt.Errorf("inkling2: unexpected rel_logits_proj shape %v", relEnt.Shape)
+			return fmt.Errorf("loop_attnres: unexpected rel_logits_proj shape %v", relEnt.Shape)
 		}
 		dRel, ext := relEnt.Shape[0], relEnt.Shape[1]
 		relT := make([]float32, ext*dRel)
@@ -312,7 +318,7 @@ func (m *ModelRuntime) LoadInkling2Safetensors(modelPath string) error {
 					return tensor.DevicePtr{}, err
 				}
 				if len(e.Shape) != 2 {
-					return tensor.DevicePtr{}, fmt.Errorf("inkling2: unexpected %s shape %v", name, e.Shape)
+					return tensor.DevicePtr{}, fmt.Errorf("loop_attnres: unexpected %s shape %v", name, e.Shape)
 				}
 				kSz, ch := e.Shape[0], e.Shape[1]
 				out := make([]float32, ch*kSz)
@@ -389,7 +395,7 @@ func (m *ModelRuntime) LoadInkling2Safetensors(modelPath string) error {
 					return tensor.DevicePtr{}, err
 				}
 				if len(denom) == 0 || denom[0] == 0 {
-					return tensor.DevicePtr{}, fmt.Errorf("inkling2: invalid outer_scale_denominator for %s", base)
+					return tensor.DevicePtr{}, fmt.Errorf("loop_attnres: invalid outer_scale_denominator for %s", base)
 				}
 				d := denom[0]
 				out := make([]float32, len(amax))
@@ -410,7 +416,7 @@ func (m *ModelRuntime) LoadInkling2Safetensors(modelPath string) error {
 	// Loop core layers [LoopCoreStart, LoopCoreEnd)
 	if ic.LoopNumPasses > 1 && ic.LoopCoreEnd > ic.LoopCoreStart {
 		nCore := ic.LoopCoreEnd - ic.LoopCoreStart
-		iw.loopLayers = make([]inkling2LoopLayer, nCore)
+		iw.loopLayers = make([]loopPassLayer, nCore)
 
 		crossQ, _, err := readAsF32("model.llm.middle_cycle_cross_pass_queries")
 		if err != nil {
@@ -449,7 +455,8 @@ func (m *ModelRuntime) LoadInkling2Safetensors(modelPath string) error {
 		}
 	}
 
-	m.inkling2 = iw
+	m.loopAttnRes = iw
+	loaded = true
 	m.backend.Sync()
 	return nil
 }

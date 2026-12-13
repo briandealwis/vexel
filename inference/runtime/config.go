@@ -151,8 +151,8 @@ type ModelConfig struct {
 	PLEHeadOffsets      []uint64 // Row offset per head into per_layer_token_embd
 	PLEHeadVocabSizes   []uint64 // Prime table size per head
 
-	Architecture string          // Architecture name from GGUF/HF (e.g., "llama", "phi2", "qwen35", "qwen4exp", "inkling2_loop")
-	Inkling2     *Inkling2Config // Non-nil for Inkling 2 / Inkling 2 Loop models
+	Architecture string             // Architecture name from GGUF/HF (e.g., "llama", "phi2", "qwen35", "qwen4exp", "inkling2_loop")
+	LoopAttnRes  *LoopAttnResConfig // Non-nil for Looped Block Attention-Residual + ShortConv + MoE models
 }
 
 // EffectiveHeadDim returns the attention head dimension, preferring explicit HeadDim
@@ -444,10 +444,22 @@ func (c ModelConfig) ScratchBytes(maxBatchSize int) int64 {
 	return blockBytes
 }
 
+// Executor returns the specialized ArchExecutor required by this ModelConfig's capabilities,
+// or nil when the model runs on the standard BlockRuntime transformer stack.
+func (c ModelConfig) Executor() ArchExecutor {
+	if c.HasHyperConnections() {
+		return hyperConnExecutor{}
+	}
+	if c.HasLoopAttnRes() {
+		return loopAttnResExecutor{}
+	}
+	return nil
+}
+
 // UsesPooledIntermediates reports whether this architecture's executor manages its own
 // pooled per-pass intermediate buffers rather than allocating a flat BlockRuntime scratch arena.
 func (c ModelConfig) UsesPooledIntermediates() bool {
-	return selectArchExecutor(&c) != nil
+	return c.Executor() != nil
 }
 
 // GPUKVArenaBytes calculates the exact arena capacity needed by DecodeWithGPUKV and

@@ -9,39 +9,39 @@ import (
 	"vexel/inference/tensor"
 )
 
-// decodeInkling2WithGPUKV executes an Inkling 2 / Inkling 2 Loop forward pass
+// decodeLoopAttnResWithGPUKV executes a Looped Block Attention-Residual forward pass
 // (prefill or decode) in a single Metal 4 / Metal 3 command buffer batch.
-func (m *ModelRuntime) decodeInkling2WithGPUKV(tokens []int, pos int, greedy bool) (tensor.Tensor, int, error) {
-	logits, greedyToken, _, err := m.runInkling2Forward(tokens, pos, greedy, false, false, tensor.DevicePtr{})
+func (m *ModelRuntime) decodeLoopAttnResWithGPUKV(tokens []int, pos int, greedy bool) (tensor.Tensor, int, error) {
+	logits, greedyToken, _, err := m.runLoopAttnResForward(tokens, pos, greedy, false, false, tensor.DevicePtr{})
 	return logits, greedyToken, err
 }
 
-// DecodeInkling2WithAux runs an Inkling 2 forward pass (typically prefill) while also
-// capturing the 4 target aux hidden states [4, len(tokens), H] F32 for DSpark MTP.
-func (m *ModelRuntime) DecodeInkling2WithAux(tokens []int, pos int, greedy bool, auxOut tensor.DevicePtr) (tensor.Tensor, int, error) {
-	logits, greedyToken, _, err := m.runInkling2Forward(tokens, pos, greedy, false, false, auxOut)
+// DecodeLoopAttnResWithAux runs a forward pass (typically prefill) while also
+// capturing the 4 target aux hidden states [4, len(tokens), H] F32 for a DSpark block drafter.
+func (m *ModelRuntime) DecodeLoopAttnResWithAux(tokens []int, pos int, greedy bool, auxOut tensor.DevicePtr) (tensor.Tensor, int, error) {
+	logits, greedyToken, _, err := m.runLoopAttnResForward(tokens, pos, greedy, false, false, auxOut)
 	return logits, greedyToken, err
 }
 
-// VerifyInkling2SpeculativeGreedy runs speculative verification on `tokens` starting at `pos`,
+// VerifyLoopAttnResSpeculativeGreedy runs speculative verification on `tokens` starting at `pos`,
 // saving per-step short-conv checkpoints for O(1) rollback, optionally capturing the 4 target
 // aux hidden states [4, len(tokens), H] F32 into auxOut (if non-nil), and returning greedy argmax
 // tokens for all len(tokens) positions.
-func (m *ModelRuntime) VerifyInkling2SpeculativeGreedy(tokens []int, pos int, auxOut tensor.DevicePtr) ([]int, error) {
+func (m *ModelRuntime) VerifyLoopAttnResSpeculativeGreedy(tokens []int, pos int, auxOut tensor.DevicePtr) ([]int, error) {
 	if len(tokens) > 1 && m.gpuCache != nil {
 		m.gpuCache.EnableSpeculativeCheckpoints(len(tokens))
 	}
-	_, _, greedyRows, err := m.runInkling2Forward(tokens, pos, true, true, len(tokens) > 1, auxOut)
+	_, _, greedyRows, err := m.runLoopAttnResForward(tokens, pos, true, true, len(tokens) > 1, auxOut)
 	return greedyRows, err
 }
 
-func (m *ModelRuntime) runInkling2Forward(tokens []int, pos int, greedy bool, allPositions bool, saveCkpt bool, auxOut tensor.DevicePtr) (tensor.Tensor, int, []int, error) {
+func (m *ModelRuntime) runLoopAttnResForward(tokens []int, pos int, greedy bool, allPositions bool, saveCkpt bool, auxOut tensor.DevicePtr) (tensor.Tensor, int, []int, error) {
 	seqLen := len(tokens)
 	if seqLen == 0 {
 		return tensor.Tensor{}, 0, nil, nil
 	}
-	if m.inkling2 == nil {
-		return tensor.Tensor{}, 0, nil, fmt.Errorf("inkling2 weights not loaded")
+	if m.loopAttnRes == nil {
+		return tensor.Tensor{}, 0, nil, fmt.Errorf("loop_attnres weights not loaded")
 	}
 	if m.gpuCache == nil {
 		return tensor.Tensor{}, 0, nil, fmt.Errorf("GPU KV cache not initialized")
@@ -99,8 +99,8 @@ func (m *ModelRuntime) runInkling2Forward(tokens []int, pos int, greedy bool, al
 	}()
 
 	cfg := m.config
-	ic := cfg.Inkling2
-	iw := m.inkling2
+	ic := cfg.LoopAttnRes
+	iw := m.loopAttnRes
 	H := cfg.HiddenSize
 	nHeads := cfg.NumAttentionHeads
 	nKVHeads := cfg.NumKeyValueHeads
@@ -229,7 +229,7 @@ func (m *ModelRuntime) runInkling2Forward(tokens []int, pos int, greedy bool, al
 	}
 
 	// Helper: apply single loop controller ctrl (3 for FFN) to x and msg -> dst (safe if dst == x)
-	runControl := func(x, msg tensor.DevicePtr, ll *inkling2LoopLayer, ctrl int, dst tensor.DevicePtr) {
+	runControl := func(x, msg tensor.DevicePtr, ll *loopPassLayer, ctrl int, dst tensor.DevicePtr) {
 		inkOps.LoopControlPrep(x, msg, ctrlPrepBuf, seqLen, H, eps)
 		barrier()
 		bf16Ops.MatMulBF16(ctrlPrepBuf, ll.ctrl[ctrl].down, ctrlRankBuf, seqLen, ic.LoopGateRank, 2*H)
@@ -242,7 +242,7 @@ func (m *ModelRuntime) runInkling2Forward(tokens []int, pos int, greedy bool, al
 	}
 
 	// Helper: apply Q, K, V loop controllers (0, 1, 2) in parallel (4 barriers instead of 12!)
-	runControlQKV := func(qx, kx, vx tensor.DevicePtr, ll *inkling2LoopLayer, qDst, kDst, vDst tensor.DevicePtr) {
+	runControlQKV := func(qx, kx, vx tensor.DevicePtr, ll *loopPassLayer, qDst, kDst, vDst tensor.DevicePtr) {
 		xs := [3]tensor.DevicePtr{qx, kx, vx}
 		dsts := [3]tensor.DevicePtr{qDst, kDst, vDst}
 		for c := 0; c < 3; c++ {
@@ -283,7 +283,7 @@ func (m *ModelRuntime) runInkling2Forward(tokens []int, pos int, greedy bool, al
 	}
 
 	numBlocks := 0
-	runLayer := func(slot, ip int, ll *inkling2LoopLayer) {
+	runLayer := func(slot, ip int, ll *loopPassLayer) {
 		lw := &iw.layers[ip]
 		hasLoop := ll != nil
 
@@ -363,11 +363,11 @@ func (m *ModelRuntime) runInkling2Forward(tokens []int, pos int, greedy bool, al
 		barrier()
 
 		// 5. Short causal convolutions on K & V (with optional per-step checkpoints for speculative rollback)
-		kConvSt, vConvSt, attnConvSt, mlpConvSt := m.gpuCache.GetInkling2ConvStates(slot)
+		kConvSt, vConvSt, attnConvSt, mlpConvSt := m.gpuCache.GetShortConvStates(slot)
 		var kCkpt, vCkpt, attnCkpt, mlpCkpt tensor.DevicePtr
 		var ckptStepFloats int
 		if saveCkpt && seqLen > 1 {
-			kCkpt, vCkpt, attnCkpt, mlpCkpt, ckptStepFloats = m.gpuCache.GetInkling2ConvCheckpoints(slot)
+			kCkpt, vCkpt, attnCkpt, mlpCkpt, ckptStepFloats = m.gpuCache.GetShortConvCheckpoints(slot)
 		}
 		if ckptStepFloats > 0 {
 			if lw.isSWA {

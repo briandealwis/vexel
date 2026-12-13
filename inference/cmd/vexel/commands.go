@@ -133,7 +133,7 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose in
 		return nil, nil, nil, fmt.Errorf("copy weights: %w", err)
 	}
 	model.CreateGPUKVCache(maxContextLen)
-	gpuBackend.PrewarmArchPipelines(modelCfg.Architecture)
+	model.PrewarmBackend()
 
 	// Initialize GPU scratch allocator for decode & short-prompt prefill bump allocation.
 	// Architectures that use pooled per-pass allocations skip wiring an unused scratch buffer.
@@ -236,7 +236,7 @@ func initSafetensorsModel(modelPath string, tokenizerPath string, maxTokens int,
 		return nil, nil, nil, err
 	}
 	model.CreateGPUKVCache(maxContextLen)
-	gpuBackend.PrewarmArchPipelines(modelCfg.Architecture)
+	model.PrewarmBackend()
 
 	if os.Getenv("VEXEL_NO_SCRATCH") != "1" && !modelCfg.UsesPooledIntermediates() {
 		decodeScratchBytes := modelCfg.BlockScratchBytes(32) + 32*256
@@ -325,6 +325,7 @@ func runServe(globals GlobalFlags, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer model.Close()
 	defer gpuBackend.Close()
 
 	schedConfig := scheduler.Config{
@@ -411,6 +412,7 @@ func runGenerate(globals GlobalFlags, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer model.Close()
 	defer gpuBackend.Close()
 	loadDuration := time.Since(totalStart)
 
@@ -550,6 +552,7 @@ func runChat(globals GlobalFlags, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer model.Close()
 	defer gpuBackend.Close()
 
 	sched, err := scheduler.NewScheduler(model, tok, scheduler.Config{

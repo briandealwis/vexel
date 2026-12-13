@@ -91,60 +91,28 @@ func (m *ModelRuntime) lookupPLEEmbeddings(tokens []int, prevTokens []int) ([]fl
 	return out, nil
 }
 
-// matMulQwen4Weight performs out = x @ w^T where x is [M, K] F32 and w is [N, K] (quantized or F32).
-func (m *ModelRuntime) matMulQwen4Weight(x tensor.DevicePtr, w tensor.Tensor, out tensor.DevicePtr, rows, n, k int) {
-	if w.IsQuantized() {
-		if qm, ok := m.backend.(backend.QuantizedMatMul); ok {
-			switch w.QuantProfile() {
-			case tensor.Q8_0:
-				qm.MatMulQ8_0(x, w.DevicePtr(), out, rows, n, k)
-				return
-			case tensor.BF16:
-				qm.MatMulBF16(x, w.DevicePtr(), out, rows, n, k)
-				return
-			case tensor.Q4_K:
-				qm.MatMulQ4_K(x, w.DevicePtr(), out, rows, n, k)
-				return
-			case tensor.Q4_0:
-				qm.MatMulQ4_0(x, w.DevicePtr(), out, rows, n, k)
-				return
-			case tensor.Q4_1:
-				qm.MatMulQ4_1(x, w.DevicePtr(), out, rows, n, k)
-				return
-			case tensor.Q5_K:
-				qm.MatMulQ5_K(x, w.DevicePtr(), out, rows, n, k)
-				return
-			case tensor.Q6_K:
-				qm.MatMulQ6_K(x, w.DevicePtr(), out, rows, n, k)
-				return
-			}
-		}
-	}
-	m.backend.MatMulTransposed(x, w.DevicePtr(), out, rows, n, k)
-}
-
-// decodeQwen4WithGPUKV runs the full Qwen 4 (qwen4exp) forward pass with Gated Hyper-Connections,
-// PLE n-gram injection, hybrid Gated DeltaNet (sigmoid gate) + Full Attention, and Sparse MoE.
-func (m *ModelRuntime) decodeQwen4WithGPUKV(tokens []int, pos int, greedy bool) (tensor.Tensor, int, error) {
-	logits, tok, _, err := m.runQwen4WithGPUKV(tokens, pos, greedy, false, false)
+// decodeHyperConnWithGPUKV runs a forward pass for Gated Hyper-Connections models
+// with optional PLE n-gram injection, hybrid Gated DeltaNet + Full Attention, and Sparse MoE.
+func (m *ModelRuntime) decodeHyperConnWithGPUKV(tokens []int, pos int, greedy bool) (tensor.Tensor, int, error) {
+	logits, tok, _, err := m.runHyperConnWithGPUKV(tokens, pos, greedy, false, false)
 	return logits, tok, err
 }
 
-// verifyQwen4SpeculativeGreedy runs multi-token Qwen 4 speculative verification with per-step
+// verifyHyperConnSpeculativeGreedy runs multi-token speculative verification with per-step
 // PLE + DeltaNet checkpoint recording and GPU-side batched greedy argmax across all positions.
-func (m *ModelRuntime) verifyQwen4SpeculativeGreedy(tokens []int, pos int) ([]int, error) {
-	_, _, toks, err := m.runQwen4WithGPUKV(tokens, pos, true, true, true)
+func (m *ModelRuntime) verifyHyperConnSpeculativeGreedy(tokens []int, pos int) ([]int, error) {
+	_, _, toks, err := m.runHyperConnWithGPUKV(tokens, pos, true, true, true)
 	return toks, err
 }
 
-// verifyQwen4Speculative runs multi-token Qwen 4 speculative verification with per-step
+// verifyHyperConnSpeculative runs multi-token speculative verification with per-step
 // PLE + DeltaNet checkpoint recording and returns logits [len(tokens), vocabSize] for all positions.
-func (m *ModelRuntime) verifyQwen4Speculative(tokens []int, pos int) (tensor.Tensor, error) {
-	logits, _, _, err := m.runQwen4WithGPUKV(tokens, pos, false, true, true)
+func (m *ModelRuntime) verifyHyperConnSpeculative(tokens []int, pos int) (tensor.Tensor, error) {
+	logits, _, _, err := m.runHyperConnWithGPUKV(tokens, pos, false, true, true)
 	return logits, err
 }
 
-func (m *ModelRuntime) runQwen4WithGPUKV(tokens []int, pos int, greedy, allPositions, recordCkpt bool) (tensor.Tensor, int, []int, error) {
+func (m *ModelRuntime) runHyperConnWithGPUKV(tokens []int, pos int, greedy, allPositions, recordCkpt bool) (tensor.Tensor, int, []int, error) {
 	seqLen := len(tokens)
 	if seqLen == 0 {
 		return tensor.Tensor{}, 0, nil, nil
@@ -349,9 +317,9 @@ func (m *ModelRuntime) runQwen4WithGPUKV(tokens []int, pos int, greedy, allPosit
 			((withInject && !wDownInj.DevicePtr().IsNil() && wantFusedCombine) || !withInject)
 		if canFuseUp {
 			if withInject {
-				m.matMulQwen4Weight(xnBuf, wDownInj, loInjectBuf, 1, hcLowRank+hc, hcDim)
+				m.matMulWeight(xnBuf, wDownInj, loInjectBuf, 1, hcLowRank+hc, hcDim)
 			} else {
-				m.matMulQwen4Weight(xnBuf, wDown, loInjectBuf, 1, hcLowRank, hcDim)
+				m.matMulWeight(xnBuf, wDown, loInjectBuf, 1, hcLowRank, hcDim)
 			}
 			barrier()
 			if wUp.QuantProfile() == tensor.Q8_0 {
@@ -364,20 +332,20 @@ func (m *ModelRuntime) runQwen4WithGPUKV(tokens []int, pos int, greedy, allPosit
 		}
 
 		if withInject && !wDownInj.DevicePtr().IsNil() {
-			m.matMulQwen4Weight(xnBuf, wDownInj, loInjectBuf, rows, hcLowRank+hc, hcDim)
+			m.matMulWeight(xnBuf, wDownInj, loInjectBuf, rows, hcLowRank+hc, hcDim)
 			barrier()
 			q4Ops.HCScaleSplitSiLU(loInjectBuf, loBuf, injectBuf, rows, hcLowRank, hc, invHC)
 		} else {
-			m.matMulQwen4Weight(xnBuf, wDown, loInjectBuf, rows, hcLowRank, hcDim)
+			m.matMulWeight(xnBuf, wDown, loInjectBuf, rows, hcLowRank, hcDim)
 			barrier()
 			q4Ops.HCScaleSplitSiLU(loInjectBuf, loBuf, tensor.DevicePtr{}, rows, hcLowRank, 0, invHC)
 			if withInject && !wInj.DevicePtr().IsNil() {
-				m.matMulQwen4Weight(xnBuf, wInj, injectBuf, rows, hc, hcDim)
+				m.matMulWeight(xnBuf, wInj, injectBuf, rows, hc, hcDim)
 			}
 		}
 		barrier()
 
-		m.matMulQwen4Weight(loBuf, wUp, gateBuf, rows, hcDim, hcLowRank)
+		m.matMulWeight(loBuf, wUp, gateBuf, rows, hcDim, hcLowRank)
 		barrier()
 
 		q4Ops.HCSigmoidMean(xnBuf, gateBuf, mixedBuf, rows, hc, hiddenSize)
@@ -436,8 +404,8 @@ func (m *ModelRuntime) runQwen4WithGPUKV(tokens []int, pos int, greedy, allPosit
 			pleConvInBuf := allocTemp(seqLen * hcDim * 4)
 			pleConvOutBuf := allocTemp(seqLen * hcDim * 4)
 
-			m.matMulQwen4Weight(pleEmbPtr, layer.PLEKey, pleKeyBuf, seqLen, hcDim, hiddenSize)
-			m.matMulQwen4Weight(pleEmbPtr, layer.PLEValue, pleValBuf, seqLen, hiddenSize, hiddenSize)
+			m.matMulWeight(pleEmbPtr, layer.PLEKey, pleKeyBuf, seqLen, hcDim, hiddenSize)
+			m.matMulWeight(pleEmbPtr, layer.PLEValue, pleValBuf, seqLen, hiddenSize, hiddenSize)
 			barrier()
 
 			q4Ops.GroupedRMSNorm(pleKeyBuf, layer.PLENormKey.DevicePtr(), pleKeyNormBuf, seqLen, hc, hiddenSize, eps)
@@ -483,8 +451,8 @@ func (m *ModelRuntime) runQwen4WithGPUKV(tokens []int, pos int, greedy, allPosit
 			var qkvIn, zIn, betaIn, alphaIn tensor.DevicePtr
 			if seqLen == 1 && !layer.WqkvGate.DevicePtr().IsNil() && !layer.SSMBetaAlpha.DevicePtr().IsNil() {
 				// Decode fast path: launch merged QKVZ and BetaAlpha concurrently, then zero-copy slice views!
-				m.matMulQwen4Weight(mixedBuf, layer.WqkvGate, qkvzBuf, 1, qkvDim+valDim, hiddenSize)
-				m.matMulQwen4Weight(mixedBuf, layer.SSMBetaAlpha, baBuf, 1, 2*numVHeads, hiddenSize)
+				m.matMulWeight(mixedBuf, layer.WqkvGate, qkvzBuf, 1, qkvDim+valDim, hiddenSize)
+				m.matMulWeight(mixedBuf, layer.SSMBetaAlpha, baBuf, 1, 2*numVHeads, hiddenSize)
 				barrier()
 				qkvIn = qkvzBuf
 				zIn = tensor.DevicePtrOffset(qkvzBuf, uintptr(qkvDim*4))
@@ -493,22 +461,22 @@ func (m *ModelRuntime) runQwen4WithGPUKV(tokens []int, pos int, greedy, allPosit
 			} else {
 				// QKV + Z projection
 				if !layer.WqkvGate.DevicePtr().IsNil() {
-					m.matMulQwen4Weight(mixedBuf, layer.WqkvGate, qkvzBuf, seqLen, qkvDim+valDim, hiddenSize)
+					m.matMulWeight(mixedBuf, layer.WqkvGate, qkvzBuf, seqLen, qkvDim+valDim, hiddenSize)
 					barrier()
 					deinter.Deinterleave2Way(qkvzBuf, qkvBuf, zBuf, seqLen, qkvDim, valDim)
 				} else {
-					m.matMulQwen4Weight(mixedBuf, layer.Wqkv, qkvBuf, seqLen, qkvDim, hiddenSize)
-					m.matMulQwen4Weight(mixedBuf, layer.Wgate, zBuf, seqLen, valDim, hiddenSize)
+					m.matMulWeight(mixedBuf, layer.Wqkv, qkvBuf, seqLen, qkvDim, hiddenSize)
+					m.matMulWeight(mixedBuf, layer.Wgate, zBuf, seqLen, valDim, hiddenSize)
 				}
 
 				// Beta + Alpha projection (NOTE: merged ssm_beta_alpha puts beta FIRST, alpha SECOND!)
 				if !layer.SSMBetaAlpha.DevicePtr().IsNil() {
-					m.matMulQwen4Weight(mixedBuf, layer.SSMBetaAlpha, baBuf, seqLen, 2*numVHeads, hiddenSize)
+					m.matMulWeight(mixedBuf, layer.SSMBetaAlpha, baBuf, seqLen, 2*numVHeads, hiddenSize)
 					barrier()
 					deinter.Deinterleave2Way(baBuf, betaBuf, alphaBuf, seqLen, numVHeads, numVHeads)
 				} else {
-					m.matMulQwen4Weight(mixedBuf, layer.SSMBeta, betaBuf, seqLen, numVHeads, hiddenSize)
-					m.matMulQwen4Weight(mixedBuf, layer.SSMAlpha, alphaBuf, seqLen, numVHeads, hiddenSize)
+					m.matMulWeight(mixedBuf, layer.SSMBeta, betaBuf, seqLen, numVHeads, hiddenSize)
+					m.matMulWeight(mixedBuf, layer.SSMAlpha, alphaBuf, seqLen, numVHeads, hiddenSize)
 				}
 				barrier()
 				qkvIn, zIn, betaIn, alphaIn = qkvBuf, zBuf, betaBuf, alphaBuf
@@ -565,7 +533,7 @@ func (m *ModelRuntime) runQwen4WithGPUKV(tokens []int, pos int, greedy, allPosit
 			}
 
 			// Output projection ssm_out -> subOutBuf [seqLen, hiddenSize]
-			m.matMulQwen4Weight(ssmYBuf, layer.Wo, subOutBuf, seqLen, hiddenSize, valDim)
+			m.matMulWeight(ssmYBuf, layer.Wo, subOutBuf, seqLen, hiddenSize, valDim)
 			barrier()
 
 			if il == len(m.layers)-1 {
@@ -573,9 +541,9 @@ func (m *ModelRuntime) runQwen4WithGPUKV(tokens []int, pos int, greedy, allPosit
 			}
 		} else {
 			// Full Gated-Q Attention with QK-Norm + partial NeoX RoPE
-			m.matMulQwen4Weight(mixedBuf, layer.Wq, qGateRawBuf, seqLen, 2*qDim, hiddenSize)
-			m.matMulQwen4Weight(mixedBuf, layer.Wk, kBuf, seqLen, kvDim, hiddenSize)
-			m.matMulQwen4Weight(mixedBuf, layer.Wv, vBuf, seqLen, kvDim, hiddenSize)
+			m.matMulWeight(mixedBuf, layer.Wq, qGateRawBuf, seqLen, 2*qDim, hiddenSize)
+			m.matMulWeight(mixedBuf, layer.Wk, kBuf, seqLen, kvDim, hiddenSize)
+			m.matMulWeight(mixedBuf, layer.Wv, vBuf, seqLen, kvDim, hiddenSize)
 			barrier()
 
 			scale := float32(1.0 / math.Sqrt(float64(headDim)))
@@ -664,7 +632,7 @@ func (m *ModelRuntime) runQwen4WithGPUKV(tokens []int, pos int, greedy, allPosit
 				barrier()
 			}
 
-			m.matMulQwen4Weight(sdpaOutBuf, layer.Wo, subOutBuf, seqLen, hiddenSize, qDim)
+			m.matMulWeight(sdpaOutBuf, layer.Wo, subOutBuf, seqLen, hiddenSize, qDim)
 			barrier()
 		}
 
@@ -687,7 +655,7 @@ func (m *ModelRuntime) runQwen4WithGPUKV(tokens []int, pos int, greedy, allPosit
 		xnReady = false
 
 		// 4f. Sparse MoE + Shared Expert -> subOutBuf [seqLen, hiddenSize]
-		m.matMulQwen4Weight(mixedBuf, layer.FFNGateInp, routerLogitsBuf, seqLen, numExperts, hiddenSize)
+		m.matMulWeight(mixedBuf, layer.FFNGateInp, routerLogitsBuf, seqLen, numExperts, hiddenSize)
 		barrier()
 
 		q4Ops.MoERouterTopK(routerLogitsBuf, expIdxBuf, expWBuf, seqLen, numExperts, topK)
@@ -698,8 +666,8 @@ func (m *ModelRuntime) runQwen4WithGPUKV(tokens []int, pos int, greedy, allPosit
 		// Run shared expert gate & up concurrently with MoE gate+up!
 		hasShared := !layer.FFNGateShexp.DevicePtr().IsNil()
 		if hasShared {
-			m.matMulQwen4Weight(mixedBuf, layer.FFNGateShexp, shGateBuf, seqLen, shExpFF, hiddenSize)
-			m.matMulQwen4Weight(mixedBuf, layer.FFNUpShexp, shUpBuf, seqLen, shExpFF, hiddenSize)
+			m.matMulWeight(mixedBuf, layer.FFNGateShexp, shGateBuf, seqLen, shExpFF, hiddenSize)
+			m.matMulWeight(mixedBuf, layer.FFNUpShexp, shUpBuf, seqLen, shExpFF, hiddenSize)
 		}
 		barrier()
 
@@ -709,7 +677,7 @@ func (m *ModelRuntime) runQwen4WithGPUKV(tokens []int, pos int, greedy, allPosit
 			barrier()
 			q4Ops.MoEExpertDownWeightedAccum_Q4K(expHidBuf, layer.FFNDownExps.DevicePtr(),
 				expIdxBuf, expWBuf, moeOutBuf, seqLen, topK, expFF, hiddenSize)
-			m.matMulQwen4Weight(shGateBuf, layer.FFNDownShexp, shOutBuf, seqLen, hiddenSize, shExpFF)
+			m.matMulWeight(shGateBuf, layer.FFNDownShexp, shOutBuf, seqLen, hiddenSize, shExpFF)
 			barrier()
 			q4Ops.SigmoidDotScaleAdd(mixedBuf, layer.FFNGateInpShexp.DevicePtr(), shOutBuf, moeOutBuf, subOutBuf, seqLen, hiddenSize)
 		} else {

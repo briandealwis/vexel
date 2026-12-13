@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"sync"
+	"syscall"
 	"unsafe"
 
 	"vexel/inference/backend"
@@ -60,8 +61,8 @@ type ModelRuntime struct {
 	// Specialized architecture executor (nil = standard BlockRuntime transformer loop)
 	archExecutor ArchExecutor
 
-	// Inkling 2 / Inkling 2 Loop weights (when config.HasInkling2())
-	inkling2 *inkling2Weights
+	// Looped Block Attention-Residual weights (when config.HasLoopAttnRes())
+	loopAttnRes *loopAttnResWeights
 }
 
 // NewModelRuntime initializes a new model runtime.
@@ -82,8 +83,44 @@ func NewModelRuntime(b backend.Backend, ctx *memory.InferenceContext, cache *kv.
 		cache:        cache,
 		config:       config,
 		layers:       layers,
-		archExecutor: selectArchExecutor(&config),
+		archExecutor: config.Executor(),
 	}, nil
+}
+
+// PrewarmBackend pre-compiles specialized compute pipelines for the configured architecture
+// ahead of the first forward pass. No-op for standard transformer architectures.
+func (m *ModelRuntime) PrewarmBackend() {
+	if m.archExecutor != nil {
+		m.archExecutor.Prewarm(m.backend)
+	}
+}
+
+// Close releases host-side file descriptors and CPU-only mmap tables owned by ModelRuntime.
+// Callers using zero-copy GPU mmaps should close the GPU backend first (or defer model.Close
+// before defer gpuBackend.Close) so MTLBuffers release before underlying file handles close.
+func (m *ModelRuntime) Close() error {
+	var firstErr error
+	if m.pleTableMmap != nil {
+		if err := syscall.Munmap(m.pleTableMmap); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		m.pleTableMmap = nil
+		m.pleTableRaw = nil
+	}
+	if m.loopAttnRes != nil && m.loopAttnRes.store != nil {
+		if err := m.loopAttnRes.store.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		m.loopAttnRes.store = nil
+		m.loopAttnRes.embedTable = nil
+	}
+	if m.mappedFile != nil {
+		if err := m.mappedFile.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		m.mappedFile = nil
+	}
+	return firstErr
 }
 
 // Config returns the model configuration.
@@ -332,18 +369,60 @@ func (m *ModelRuntime) embedTokens(tokenPtr tensor.DevicePtr, numTokens int, out
 		return
 	}
 	if m.Embedding.IsQuantized() {
-		if m.Embedding.QuantProfile() == tensor.BF16 {
+		profile := m.Embedding.QuantProfile()
+		if profile == tensor.BF16 {
 			if eo, ok := m.backend.(backend.EmbeddingOps); ok {
 				eo.EmbeddingBF16(tokenPtr, m.Embedding.DevicePtr(), outPtr, numTokens, vocabSize, hiddenSize)
 				return
 			}
 		}
 		if qe, ok := m.backend.(backend.QuantizedEmbedding); ok {
-			qe.EmbeddingQuantized(tokenPtr, numTokens, m.Embedding.DevicePtr(), outPtr, vocabSize, hiddenSize, m.Embedding.QuantProfile())
+			qe.EmbeddingQuantized(tokenPtr, numTokens, m.Embedding.DevicePtr(), outPtr, vocabSize, hiddenSize, profile)
 			return
 		}
+		panic(fmt.Sprintf("embedTokens: backend does not support quantized embedding profile %v", profile))
 	}
 	m.backend.Embedding(tokenPtr, numTokens, m.Embedding.DevicePtr(), outPtr, vocabSize, hiddenSize)
+}
+
+// matMulWeight performs out = x @ w^T where x is [rows, k] F32 and w is [n, k] (quantized or F32).
+func (m *ModelRuntime) matMulWeight(x tensor.DevicePtr, w tensor.Tensor, out tensor.DevicePtr, rows, n, k int) {
+	if w.DevicePtr().IsNil() {
+		return
+	}
+	if w.IsQuantized() {
+		profile := w.QuantProfile()
+		qm, ok := m.backend.(backend.QuantizedMatMul)
+		if !ok {
+			panic(fmt.Sprintf("matMulWeight: backend does not implement QuantizedMatMul for profile %v", profile))
+		}
+		switch profile {
+		case tensor.Q6_K:
+			qm.MatMulQ6_K(x, w.DevicePtr(), out, rows, n, k)
+			return
+		case tensor.Q5_K:
+			qm.MatMulQ5_K(x, w.DevicePtr(), out, rows, n, k)
+			return
+		case tensor.Q4_0:
+			qm.MatMulQ4_0(x, w.DevicePtr(), out, rows, n, k)
+			return
+		case tensor.Q4_1:
+			qm.MatMulQ4_1(x, w.DevicePtr(), out, rows, n, k)
+			return
+		case tensor.Q4_K:
+			qm.MatMulQ4_K(x, w.DevicePtr(), out, rows, n, k)
+			return
+		case tensor.Q8_0:
+			qm.MatMulQ8_0(x, w.DevicePtr(), out, rows, n, k)
+			return
+		case tensor.BF16:
+			qm.MatMulBF16(x, w.DevicePtr(), out, rows, n, k)
+			return
+		default:
+			panic(fmt.Sprintf("matMulWeight: unsupported quantized profile %v", profile))
+		}
+	}
+	m.backend.MatMulTransposed(x, w.DevicePtr(), out, rows, n, k)
 }
 
 // outputHeadMatMul performs logits = state @ OutputHead^T, using quantized kernel if available.
@@ -351,47 +430,14 @@ func (m *ModelRuntime) outputHeadMatMul(statePtr, logitsPtr tensor.DevicePtr, ba
 	if m.OutputHead.DevicePtr().IsNil() {
 		return
 	}
-
-	// Check if we can use quantized kernel
-	// Note: Quantized matmul only supports M=1 (matvec), so we process one at a time for batched
 	if m.OutputHead.IsQuantized() {
-		if quantBackend, ok := m.backend.(backend.QuantizedMatMul); ok {
-			profile := m.OutputHead.QuantProfile()
-			outputHeadDebugOnce.Do(func() {
-				fmt.Printf("[DEBUG] OutputHead: IsQuantized=%v, Profile=%v, Backend implements QuantizedMatMul=%v\n",
-					m.OutputHead.IsQuantized(), profile, ok)
-			})
-
-			// Dispatch directly with full batchSize so backend small-M / MMA kernels
-			// read quantized lm_head weights ONCE across all batch positions.
-			switch profile {
-			case tensor.Q6_K:
-				quantBackend.MatMulQ6_K(statePtr, m.OutputHead.DevicePtr(), logitsPtr, batchSize, vocabSize, hiddenSize)
-				return
-			case tensor.Q5_K:
-				quantBackend.MatMulQ5_K(statePtr, m.OutputHead.DevicePtr(), logitsPtr, batchSize, vocabSize, hiddenSize)
-				return
-			case tensor.Q4_0:
-				quantBackend.MatMulQ4_0(statePtr, m.OutputHead.DevicePtr(), logitsPtr, batchSize, vocabSize, hiddenSize)
-				return
-			case tensor.Q4_1:
-				quantBackend.MatMulQ4_1(statePtr, m.OutputHead.DevicePtr(), logitsPtr, batchSize, vocabSize, hiddenSize)
-				return
-			case tensor.Q4_K:
-				quantBackend.MatMulQ4_K(statePtr, m.OutputHead.DevicePtr(), logitsPtr, batchSize, vocabSize, hiddenSize)
-				return
-			case tensor.Q8_0:
-				quantBackend.MatMulQ8_0(statePtr, m.OutputHead.DevicePtr(), logitsPtr, batchSize, vocabSize, hiddenSize)
-				return
-			case tensor.BF16:
-				quantBackend.MatMulBF16(statePtr, m.OutputHead.DevicePtr(), logitsPtr, batchSize, vocabSize, hiddenSize)
-				return
-			}
-		}
+		_, ok := m.backend.(backend.QuantizedMatMul)
+		outputHeadDebugOnce.Do(func() {
+			fmt.Printf("[DEBUG] OutputHead: IsQuantized=%v, Profile=%v, Backend implements QuantizedMatMul=%v\n",
+				m.OutputHead.IsQuantized(), m.OutputHead.QuantProfile(), ok)
+		})
 	}
-
-	// Fall back to F32 matmul
-	m.backend.MatMulTransposed(statePtr, m.OutputHead.DevicePtr(), logitsPtr, batchSize, vocabSize, hiddenSize)
+	m.matMulWeight(statePtr, m.OutputHead, logitsPtr, batchSize, vocabSize, hiddenSize)
 }
 
 // GetOutputHeadWeightsF32 returns the output head (lm_head) weights as F32.

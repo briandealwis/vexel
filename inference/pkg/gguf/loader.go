@@ -157,10 +157,16 @@ func GetLayerTensorName(hfName string) string {
 	// LLaMA-style separate Q/K/V projections
 	case "self_attn.q_proj.weight":
 		ggufSuffix = "attn_q.weight"
+	case "self_attn.q_proj.bias":
+		ggufSuffix = "attn_q.bias"
 	case "self_attn.k_proj.weight":
 		ggufSuffix = "attn_k.weight"
+	case "self_attn.k_proj.bias":
+		ggufSuffix = "attn_k.bias"
 	case "self_attn.v_proj.weight":
 		ggufSuffix = "attn_v.weight"
+	case "self_attn.v_proj.bias":
+		ggufSuffix = "attn_v.bias"
 
 	// Phi-style combined QKV projection
 	case "self_attn.qkv_proj.weight":
