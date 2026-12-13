@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"fmt"
 	"sync"
 
 	"vexel/inference/backend"
@@ -51,10 +52,11 @@ type GPUKVCache struct {
 
 	// Optional per-step DeltaNet checkpoint buffers for zero-replay speculative rollback.
 	// Lazy-allocated only when EnableSpeculativeCheckpoints is called.
-	convCkpts  []tensor.DevicePtr
-	ssmCkpts   []tensor.DevicePtr
-	ckptMaxM   int
-	ckptActive bool
+	convCkpts   []tensor.DevicePtr
+	ssmCkpts    []tensor.DevicePtr
+	ckptMaxM    int
+	ckptActive  bool
+	ckptWritten bool // true only when checkpoints were written since last Reset/Commit
 
 	// Optional PLE (Per-Layer N-gram Embedding) dilated causal conv1d state & token history (Qwen 4).
 	pleConvStates     []tensor.DevicePtr
@@ -388,11 +390,33 @@ func (c *GPUKVCache) AdvanceSeqLen(layerIdx, newTokens int) {
 	}
 }
 
+// MaxSeqLen returns the maximum sequence length capacity of this cache.
+func (c *GPUKVCache) MaxSeqLen() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.maxSeqLen
+}
+
+// ValidateCapacity checks that writing newTokens starting at pos fits within [0, maxSeqLen].
+func (c *GPUKVCache) ValidateCapacity(pos, newTokens int) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if pos < 0 || newTokens < 0 {
+		return fmt.Errorf("GPUKVCache invalid range: pos=%d newTokens=%d", pos, newTokens)
+	}
+	if pos+newTokens > c.maxSeqLen {
+		return fmt.Errorf("GPUKVCache capacity exceeded: pos=%d + newTokens=%d > maxSeqLen=%d", pos, newTokens, c.maxSeqLen)
+	}
+	return nil
+}
+
 // Reset clears the cache (and any SSM recurrent state) for a new sequence.
 func (c *GPUKVCache) Reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.seqLen = 0
+	c.ckptActive = false
+	c.ckptWritten = false
 
 	if len(c.convStates) > 0 || len(c.ssmStates) > 0 {
 		// Wait for any pending GPU work before zeroing recurrent state buffers.
@@ -476,6 +500,11 @@ func (c *GPUKVCache) KVHeadStride() int {
 func (c *GPUKVCache) AppendKV(layerIdx int, kPtr, vPtr tensor.DevicePtr, srcDType tensor.DType, newTokens int) (fullK, fullV tensor.DevicePtr, fullSeqLen int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	if c.seqLen+newTokens > c.maxSeqLen {
+		panic(fmt.Sprintf("GPUKVCache.AppendKV overflow: layer=%d seqLen=%d + newTokens=%d > maxSeqLen=%d",
+			layerIdx, c.seqLen, newTokens, c.maxSeqLen))
+	}
 
 	// Input layout: [newTokens, numKVHeads, headDim]
 	// Cache layout: [numKVHeads, maxSeqLen, headDim]
@@ -583,6 +612,10 @@ func (c *GPUKVCache) GetKV(layerIdx int) (k, v tensor.DevicePtr, seqLen int) {
 func (c *GPUKVCache) ReserveKV(layerIdx int, newTokens int) (dstK, dstV tensor.DevicePtr, seqPos, fullSeqLen, maxSeqLen int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.seqLen+newTokens > c.maxSeqLen {
+		panic(fmt.Sprintf("GPUKVCache.ReserveKV overflow: layer=%d seqLen=%d + newTokens=%d > maxSeqLen=%d",
+			layerIdx, c.seqLen, newTokens, c.maxSeqLen))
+	}
 	seqPos = c.seqLen
 	fullSeqLen = c.seqLen + newTokens
 	maxSeqLen = c.maxSeqLen
@@ -666,11 +699,14 @@ func (c *GPUKVCache) EnableSpeculativeCheckpoints(maxM int) {
 	c.ckptMaxM = maxM
 }
 
-// SetCheckpointActive toggles whether DeltaNet layers record per-step checkpoints.
+// SetCheckpointActive toggles whether recurrent layers record per-step checkpoints.
 func (c *GPUKVCache) SetCheckpointActive(active bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.ckptActive = active
+	if active {
+		c.ckptWritten = true
+	}
 }
 
 // IsCheckpointActive reports whether DeltaNet checkpoint recording is currently enabled.
@@ -703,22 +739,40 @@ func (c *GPUKVCache) PLEConvCheckpoint(layerIdx int) tensor.DevicePtr {
 	return tensor.DevicePtr{}
 }
 
-// HasRecurrentState returns true if this cache holds DeltaNet SSM, PLE conv, or Inkling 2 conv state.
+// HasSSMState reports whether this cache holds DeltaNet SSM state buffers.
+func (c *GPUKVCache) HasSSMState() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.ssmStates) > 0
+}
+
+// UseFP16SSM reports whether DeltaNet SSM state uses FP16 storage (which supports GPU checkpointing).
+func (c *GPUKVCache) UseFP16SSM() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.useFP16SSM
+}
+
+// HasRecurrentState returns true if this cache holds DeltaNet SSM, PLE conv, or ShortConv state.
 func (c *GPUKVCache) HasRecurrentState() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return len(c.ssmStates) > 0 || len(c.pleConvStates) > 0 || len(c.shortConvStates) > 0
 }
 
-// SaveRecurrentCheckpoint snapshots the current live DeltaNet/PLE recurrent states into
+// SaveRecurrentCheckpoint snapshots the current live DeltaNet/PLE/ShortConv recurrent states into
 // checkpoint slot `slot` (0 <= slot < ckptMaxM). Used by hybrid draft models during
 // multi-step single-token drafting so partial rejections roll back recurrent state cleanly.
 func (c *GPUKVCache) SaveRecurrentCheckpoint(slot int) {
 	c.mu.Lock()
-	canSave := slot >= 0 && slot < c.ckptMaxM && (len(c.ssmStates) > 0 || len(c.pleConvStates) > 0)
+	canSave := slot >= 0 && slot < c.ckptMaxM && (len(c.ssmStates) > 0 || len(c.pleConvStates) > 0 || len(c.shortConvStates) > 0)
+	if canSave {
+		c.ckptWritten = true
+	}
 	convBytes := c.convStateBytes
 	ssmBytes := c.ssmStateBytes
 	pleBytes := c.pleConvStateBytes
+	shortBytes := c.shortConvStateBytes
 	c.mu.Unlock()
 
 	if !canSave {
@@ -739,6 +793,9 @@ func (c *GPUKVCache) SaveRecurrentCheckpoint(slot int) {
 			if i < len(c.pleConvStates) && !c.pleConvStates[i].IsNil() && i < len(c.pleConvCkpts) && !c.pleConvCkpts[i].IsNil() && pleBytes > 0 {
 				copier.CopyBuffer(c.pleConvStates[i], 0, c.pleConvCkpts[i], slot*pleBytes, pleBytes)
 			}
+			if i < len(c.shortConvStates) && !c.shortConvStates[i].IsNil() && i < len(c.shortConvCkpts) && !c.shortConvCkpts[i].IsNil() && shortBytes > 0 {
+				copier.CopyBuffer(c.shortConvStates[i], 0, c.shortConvCkpts[i], slot*shortBytes, shortBytes)
+			}
 		}
 		if hasBatcher {
 			batcher.EndBatch()
@@ -746,13 +803,14 @@ func (c *GPUKVCache) SaveRecurrentCheckpoint(slot int) {
 	}
 }
 
-// CommitSpeculativeCheckpoint restores DeltaNet and PLE recurrent states to step acceptedIdx
+// CommitSpeculativeCheckpoint restores DeltaNet, PLE, and ShortConv recurrent states to step acceptedIdx
 // (0 <= acceptedIdx < totalM) when a draft was partially rejected, and truncates KV cache
 // to newSeqLen. When acceptedIdx == totalM-1, recurrent states are already exact (zero copy).
 func (c *GPUKVCache) CommitSpeculativeCheckpoint(acceptedIdx, totalM, newSeqLen int) {
 	c.mu.Lock()
-	needRestore := acceptedIdx >= 0 && acceptedIdx < totalM-1 && c.ckptMaxM > acceptedIdx &&
+	needRestore := c.ckptWritten && acceptedIdx >= 0 && acceptedIdx < totalM-1 && c.ckptMaxM > acceptedIdx &&
 		(len(c.ssmStates) > 0 || len(c.pleConvStates) > 0 || len(c.shortConvStates) > 0)
+	c.ckptWritten = false
 	convBytes := c.convStateBytes
 	ssmBytes := c.ssmStateBytes
 	pleBytes := c.pleConvStateBytes

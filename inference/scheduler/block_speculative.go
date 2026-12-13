@@ -122,6 +122,9 @@ func (bs *BlockSpeculativeScheduler) runBlockPrefill(seq *Sequence) error {
 	}
 
 	if cache := bs.runtime.GPUKVCache(); cache != nil {
+		if len(promptTokens) > cache.MaxSeqLen() {
+			return fmt.Errorf("prompt length %d exceeds GPU KV cache capacity %d", len(promptTokens), cache.MaxSeqLen())
+		}
 		cache.Reset()
 		cache.EnableSpeculativeCheckpoints(bs.drafter.BlockSize())
 	}

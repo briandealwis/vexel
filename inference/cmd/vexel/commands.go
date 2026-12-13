@@ -28,6 +28,26 @@ import (
 	"vexel/inference/tensor"
 )
 
+// computeMaxContextLen chooses a safe GPU KV cache window sized from the model's
+// configured MaxSeqLen and the requested generation budget (avoiding hardcoded 2048
+// overflows while also avoiding multi-GB KV allocations on 128K-context models).
+func computeMaxContextLen(cfg runtime.ModelConfig, maxTokens int) int {
+	ctxLen := 4096
+	if maxTokens+2048 > ctxLen {
+		ctxLen = maxTokens + 2048
+	}
+	if cfg.MaxSeqLen > 0 && ctxLen > cfg.MaxSeqLen {
+		ctxLen = cfg.MaxSeqLen
+	}
+	if ctxLen > 32768 {
+		ctxLen = 32768
+	}
+	if ctxLen < 256 {
+		ctxLen = 256
+	}
+	return ctxLen
+}
+
 // initModel loads the model from a GGUF file and returns the runtime, tokenizer, and backend.
 // This is shared setup used by serve, generate, and chat subcommands.
 func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose int) (*runtime.ModelRuntime, *tokenizer.Tokenizer, *metal.Backend, error) {
@@ -100,7 +120,7 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose in
 	// During prefill, batchSize = prompt length, which can be up to maxContextLen.
 	// During decode, batchSize = 1 (or small batch for concurrent requests).
 	// Use the KV cache context length as the upper bound for prefill.
-	maxContextLen := 2048 // matches CreateGPUKVCache below
+	maxContextLen := computeMaxContextLen(modelCfg, maxTokens)
 	maxBatchSize := maxContextLen
 	if maxTokens > maxBatchSize {
 		maxBatchSize = maxTokens
@@ -212,7 +232,7 @@ func initSafetensorsModel(modelPath string, tokenizerPath string, maxTokens int,
 	}
 	gpuBackend := res.backend
 
-	maxContextLen := 2048
+	maxContextLen := computeMaxContextLen(modelCfg, maxTokens)
 	maxBatchSize := maxContextLen
 	if maxTokens > maxBatchSize {
 		maxBatchSize = maxTokens
@@ -262,7 +282,7 @@ func initSafetensorsModel(modelPath string, tokenizerPath string, maxTokens int,
 // loadDraftModel loads a separate draft model for speculative decoding on a child
 // Metal backend sharing the parent's compiled shaders/pipelines while isolating its
 // small (~0.5 GB) MTLResidencySet and command queue from a large target model (~20+ GB).
-func loadDraftModel(draftPath string, gpuBackend *metal.Backend, maxTokens int, verbose int) (*runtime.ModelRuntime, *metal.Backend, error) {
+func loadDraftModel(draftPath string, gpuBackend *metal.Backend, targetMaxSeqLen int, maxTokens int, verbose int) (*runtime.ModelRuntime, *metal.Backend, error) {
 	draftBackend, err := gpuBackend.NewChildBackend()
 	if err != nil {
 		return nil, nil, fmt.Errorf("draft metal backend: %w", err)
@@ -274,7 +294,10 @@ func loadDraftModel(draftPath string, gpuBackend *metal.Backend, maxTokens int, 
 	}
 	draftCfg := runtime.ModelConfigFromGGUF(gf.GetModelConfig())
 
-	maxContextLen := 2048
+	maxContextLen := computeMaxContextLen(draftCfg, maxTokens)
+	if targetMaxSeqLen > maxContextLen {
+		maxContextLen = targetMaxSeqLen
+	}
 	maxBatchSize := maxContextLen
 	if maxTokens > maxBatchSize {
 		maxBatchSize = maxTokens
@@ -303,7 +326,7 @@ func loadDraftModel(draftPath string, gpuBackend *metal.Backend, maxTokens int, 
 		draftBackend.Close()
 		return nil, nil, fmt.Errorf("copy draft weights: %w", err)
 	}
-	draft.CreateGPUKVCache(2048)
+	draft.CreateGPUKVCache(maxContextLen)
 	if os.Getenv("VEXEL_NO_SCRATCH") != "1" && !draftCfg.UsesPooledIntermediates() {
 		draftScratchBytes := draftCfg.BlockScratchBytes(32) + 32*256
 		if err := draftBackend.InitScratch(int(draftScratchBytes)); err != nil {
@@ -343,10 +366,15 @@ func runServe(globals GlobalFlags, args []string) error {
 
 	// Use speculative scheduling if a draft model is provided
 	if globals.DraftModel != "" {
-		draft, draftBackend, err := loadDraftModel(globals.DraftModel, gpuBackend, sf.MaxTokens, globals.Verbose)
+		targetCtx := 4096
+		if c := model.GPUKVCache(); c != nil {
+			targetCtx = c.MaxSeqLen()
+		}
+		draft, draftBackend, err := loadDraftModel(globals.DraftModel, gpuBackend, targetCtx, sf.MaxTokens, globals.Verbose)
 		if err != nil {
 			return fmt.Errorf("load draft model: %w", err)
 		}
+		defer draft.Close()
 		defer draftBackend.Close()
 		specConfig := scheduler.DefaultSpeculativeConfig()
 		ss, err := scheduler.NewSpeculativeScheduler(model, draft, tok, schedConfig, specConfig)
@@ -434,10 +462,15 @@ func runGenerate(globals GlobalFlags, args []string) error {
 	var specMetricsFn func() scheduler.SpeculativeMetrics
 
 	if globals.DraftModel != "" {
-		draft, draftBackend, err := loadDraftModel(globals.DraftModel, gpuBackend, gf.MaxTokens, globals.Verbose)
+		targetCtx := 4096
+		if c := model.GPUKVCache(); c != nil {
+			targetCtx = c.MaxSeqLen()
+		}
+		draft, draftBackend, err := loadDraftModel(globals.DraftModel, gpuBackend, targetCtx, gf.MaxTokens, globals.Verbose)
 		if err != nil {
 			return fmt.Errorf("load draft model: %w", err)
 		}
+		defer draft.Close()
 		defer draftBackend.Close()
 		specConfig := scheduler.DefaultSpeculativeConfig()
 		ss, err := scheduler.NewSpeculativeScheduler(model, draft, tok, schedConfig, specConfig)
@@ -452,6 +485,9 @@ func runGenerate(globals GlobalFlags, args []string) error {
 		specMetricsFn = ss.SpecMetrics
 	} else if globals.Speculative || gf.Speculative {
 		maxSeqLen := 4096
+		if c := model.GPUKVCache(); c != nil && c.MaxSeqLen() > maxSeqLen {
+			maxSeqLen = c.MaxSeqLen()
+		}
 		if gf.MaxTokens+1024 > maxSeqLen {
 			maxSeqLen = gf.MaxTokens + 1024
 		}

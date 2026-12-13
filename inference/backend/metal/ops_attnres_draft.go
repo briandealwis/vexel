@@ -306,8 +306,8 @@ func (b *Backend) MoEExpertW13SITU_NVFP4(x, w13Packed, w13Scale, outerScale, exp
 	if seqLen >= 2 && seqLen*topK <= 256 && b.attnRes.moeW13SITUNVFP4Grouped != nil {
 		b.ensureGroupedMoEScratch(0)
 		maxSlots := seqLen * topK
-		if maxSlots > 128 {
-			maxSlots = 128
+		if maxSlots > 256 {
+			maxSlots = 256
 		}
 		C.metal_moe_group_experts_f32(b.queue, b.attnRes.moeGroupExperts,
 			unsafe.Pointer(expertIndices.Addr()), C.uint64_t(expertIndices.Offset()),
@@ -353,8 +353,8 @@ func (b *Backend) MoEExpertW2Accum_NVFP4(hidden, w2Packed, w2Scale, outerScale, 
 	if seqLen >= 2 && seqLen*topK <= 256 && b.attnRes.moeW2NVFP4Grouped != nil {
 		b.ensureGroupedMoEScratch(seqLen * topK * nOut * 4)
 		maxSlots := seqLen * topK
-		if maxSlots > 128 {
-			maxSlots = 128
+		if maxSlots > 256 {
+			maxSlots = 256
 		}
 		if !(b.attnRes.grpReady &&
 			b.attnRes.grpIdxAddr == expertIndices.Addr() &&
@@ -408,8 +408,8 @@ func (b *Backend) MoEExpertW13SITU_MXFP8(x, w13FP8, w13Scale, expertIndices, out
 	if seqLen >= 2 && seqLen*topK <= 256 && b.attnRes.moeW13SITUMXFP8Grouped != nil {
 		b.ensureGroupedMoEScratch(0)
 		maxSlots := seqLen * topK
-		if maxSlots > 128 {
-			maxSlots = 128
+		if maxSlots > 256 {
+			maxSlots = 256
 		}
 		C.metal_moe_group_experts_f32(b.queue, b.attnRes.moeGroupExperts,
 			unsafe.Pointer(expertIndices.Addr()), C.uint64_t(expertIndices.Offset()),
@@ -453,8 +453,8 @@ func (b *Backend) MoEExpertW2Accum_MXFP8(hidden, w2FP8, w2Scale, expertIndices, 
 	if seqLen >= 2 && seqLen*topK <= 256 && b.attnRes.moeW2MXFP8Grouped != nil {
 		b.ensureGroupedMoEScratch(seqLen * topK * nOut * 4)
 		maxSlots := seqLen * topK
-		if maxSlots > 128 {
-			maxSlots = 128
+		if maxSlots > 256 {
+			maxSlots = 256
 		}
 		if !(b.attnRes.grpReady &&
 			b.attnRes.grpIdxAddr == expertIndices.Addr() &&

@@ -3,8 +3,10 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"log"
 	"math"
 	"os"
+	"sort"
 	"sync"
 	"time"
 	"unsafe"
@@ -185,9 +187,17 @@ func (s *Scheduler) step(ctx context.Context) error {
 		return nil
 	}
 
-	// 3. Run DecodeStep
+	// 3. Run DecodeStep — isolate errors per batch so a single failing sequence
+	// fails cleanly instead of crashing the scheduler loop and hanging /stream.
 	if err := s.runDecodeStep(ctx, batch); err != nil {
-		return err
+		log.Printf("[scheduler] step error (failing %d sequence(s)): %v", len(batch), err)
+		for _, seq := range batch {
+			if seq.State() != StateFinished {
+				seq.SetState(StateFinished)
+				seq.Close()
+			}
+		}
+		return nil
 	}
 
 	return nil
@@ -197,7 +207,7 @@ func (s *Scheduler) step(ctx context.Context) error {
 func (s *Scheduler) collectReady() []*Sequence {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	
+
 	if len(s.sequences) == 0 {
 		return nil
 	}
@@ -209,6 +219,8 @@ func (s *Scheduler) collectReady() []*Sequence {
 			ready = append(ready, seq)
 		}
 	}
+	// Deterministic FIFO order by sequence ID (map iteration is randomized).
+	sort.Slice(ready, func(i, j int) bool { return ready[i].ID() < ready[j].ID() })
 	return ready
 }
 
@@ -217,16 +229,22 @@ func (s *Scheduler) formBatches(ready []*Sequence) []*Sequence {
 	if len(ready) == 0 {
 		return nil
 	}
-	
-	// Prioritize: 
-	// 1. Sequences that need prefill (StatePending with prompt)
-	// 2. Decoding sequences
-	
-	// Simple FIFO/Round-robin for now
+
+	// Single-sequence GPUKVCache serialization: never mix two sequences into one
+	// single-sequence GPUKVCache or reset the cache while an in-flight sequence is decoding.
+	if s.runtime != nil && s.runtime.GPUKVCache() != nil {
+		for _, seq := range ready {
+			if seq.State() == StateDecoding || seq.State() == StatePrefill {
+				return []*Sequence{seq}
+			}
+		}
+		return []*Sequence{ready[0]}
+	}
+
 	if len(ready) <= s.config.MaxBatchSize {
 		return ready
 	}
-	
+
 	return ready[:s.config.MaxBatchSize]
 }
 
@@ -625,8 +643,11 @@ func (s *Scheduler) runGPUPrefill(seq *Sequence) error {
 		return nil
 	}
 
-	// Reset GPU KV cache for new sequence
+	// Admission check & reset GPU KV cache for new sequence
 	if cache := s.runtime.GPUKVCache(); cache != nil {
+		if len(promptTokens) > cache.MaxSeqLen() {
+			return fmt.Errorf("prompt length %d exceeds GPU KV cache capacity %d", len(promptTokens), cache.MaxSeqLen())
+		}
 		cache.Reset()
 	}
 
@@ -765,9 +786,18 @@ func (s *Scheduler) RemoveSequence(id SequenceID) {
 	}
 }
 
-// SequenceCount returns the number of active sequences.
+// SequenceCount returns the number of active (non-finished) sequences.
 func (s *Scheduler) SequenceCount() int {
-	return len(s.sequences)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	active := 0
+	for _, seq := range s.sequences {
+		switch seq.State() {
+		case StatePending, StatePrefill, StateDecoding:
+			active++
+		}
+	}
+	return active
 }
 
 // GetSequences returns all active sequences. Used for testing.

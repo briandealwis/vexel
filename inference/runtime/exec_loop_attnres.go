@@ -30,6 +30,8 @@ func (m *ModelRuntime) DecodeLoopAttnResWithAux(tokens []int, pos int, greedy bo
 func (m *ModelRuntime) VerifyLoopAttnResSpeculativeGreedy(tokens []int, pos int, auxOut tensor.DevicePtr) ([]int, error) {
 	if len(tokens) > 1 && m.gpuCache != nil {
 		m.gpuCache.EnableSpeculativeCheckpoints(len(tokens))
+		m.gpuCache.SetCheckpointActive(true)
+		defer m.gpuCache.SetCheckpointActive(false)
 	}
 	_, _, greedyRows, err := m.runLoopAttnResForward(tokens, pos, true, true, len(tokens) > 1, auxOut)
 	return greedyRows, err
@@ -45,6 +47,9 @@ func (m *ModelRuntime) runLoopAttnResForward(tokens []int, pos int, greedy bool,
 	}
 	if m.gpuCache == nil {
 		return tensor.Tensor{}, 0, nil, fmt.Errorf("GPU KV cache not initialized")
+	}
+	if err := m.gpuCache.ValidateCapacity(pos, seqLen); err != nil {
+		return tensor.Tensor{}, 0, nil, err
 	}
 	type attnResMoEOps interface {
 		backend.NormOps

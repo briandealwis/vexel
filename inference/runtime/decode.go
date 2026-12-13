@@ -461,6 +461,9 @@ func (m *ModelRuntime) decodeWithGPUKV(tokens []int, pos int, greedy bool) (tens
 	if m.gpuCache == nil {
 		return tensor.Tensor{}, 0, fmt.Errorf("GPU KV cache not initialized")
 	}
+	if err := m.gpuCache.ValidateCapacity(pos, len(tokens)); err != nil {
+		return tensor.Tensor{}, 0, err
+	}
 
 	// Timing instrumentation
 	var tStart time.Time
@@ -691,6 +694,9 @@ func (m *ModelRuntime) DecodeEarlyExit(tokens []int, pos int, maxLayers int) (te
 	}
 	if m.gpuCache == nil {
 		return tensor.Tensor{}, fmt.Errorf("GPU KV cache not initialized")
+	}
+	if err := m.gpuCache.ValidateCapacity(pos, len(tokens)); err != nil {
+		return tensor.Tensor{}, err
 	}
 	if maxLayers <= 0 || maxLayers > len(m.layers) {
 		maxLayers = len(m.layers)
@@ -1103,6 +1109,17 @@ func (m *ModelRuntime) VerifySpeculative(tokens []int, pos int) (tensor.Tensor, 
 	if m.gpuCache == nil {
 		return tensor.Tensor{}, fmt.Errorf("GPU KV cache not initialized")
 	}
+	if err := m.gpuCache.ValidateCapacity(pos, seqLen); err != nil {
+		return tensor.Tensor{}, err
+	}
+	if m.gpuCache.HasRecurrentState() {
+		if m.gpuCache.HasSSMState() && !m.gpuCache.UseFP16SSM() {
+			return tensor.Tensor{}, fmt.Errorf("VerifySpeculative requires FP16 SSM checkpointing on hybrid recurrent models")
+		}
+		m.gpuCache.EnableSpeculativeCheckpoints(seqLen)
+		m.gpuCache.SetCheckpointActive(true)
+		defer m.gpuCache.SetCheckpointActive(false)
+	}
 
 	// Reset buffer pool if the backend supports it
 	if pooler, ok := m.backend.(interface{ ResetPool() }); ok {
@@ -1213,6 +1230,12 @@ func (m *ModelRuntime) VerifySpeculativeGreedy(tokens []int, pos int) ([]int, er
 	}
 	if m.gpuCache == nil {
 		return nil, fmt.Errorf("GPU KV cache not initialized")
+	}
+	if err := m.gpuCache.ValidateCapacity(pos, seqLen); err != nil {
+		return nil, err
+	}
+	if m.gpuCache.HasSSMState() && !m.gpuCache.UseFP16SSM() {
+		return nil, fmt.Errorf("VerifySpeculativeGreedy requires FP16 SSM checkpointing on hybrid recurrent models")
 	}
 	if m.ctx == nil {
 		return nil, fmt.Errorf("inference context not initialized")
