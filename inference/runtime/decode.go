@@ -479,8 +479,14 @@ func (m *ModelRuntime) forwardStandardGPU(req ForwardRequest) (ForwardResult, er
 	if m.gpuCache == nil {
 		return ForwardResult{}, fmt.Errorf("GPU KV cache not initialized")
 	}
-	if err := m.gpuCache.ValidateCapacity(pos, seqLen); err != nil {
-		return ForwardResult{}, err
+	if req.MaxLayers > 0 && req.MaxLayers < len(m.layers) {
+		if err := m.gpuCache.ValidateCapacity(pos, seqLen); err != nil {
+			return ForwardResult{}, err
+		}
+	} else {
+		if err := m.gpuCache.ValidateAppend(pos, seqLen); err != nil {
+			return ForwardResult{}, err
+		}
 	}
 
 	if req.RecordCkpt && m.gpuCache.HasRecurrentState() {

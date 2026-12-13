@@ -25,6 +25,9 @@ const (
 
 // GPUKVCache is a simple contiguous KV cache that lives entirely on GPU.
 // For single-sequence inference, this is more efficient than paging through CPU.
+// Architecture-specific recurrent states (DeltaNet SSM, PLE dilated conv, ShortConv,
+// or custom modules) attach via RegisterRecurrentState so Reset, Truncate,
+// speculative checkpointing, and Free stay uniform and extensible.
 type GPUKVCache struct {
 	mu sync.Mutex
 
@@ -41,35 +44,16 @@ type GPUKVCache struct {
 	kBuffers []tensor.DevicePtr
 	vBuffers []tensor.DevicePtr
 
-	// Optional per-layer SSM / Gated DeltaNet recurrent states (hybrid models like Qwen 3.5 / Qwen 4).
-	// convStates[i]: [convKernel-1, qkvDim] F32 (rolling causal conv1d history)
-	// ssmStates[i]:  [numVHeads, headVDim, headKDim] F16 (when useFP16SSM) or F32
-	convStates     []tensor.DevicePtr
-	ssmStates      []tensor.DevicePtr
-	convStateBytes int
-	ssmStateBytes  int
-	useFP16SSM     bool
+	// Pluggable recurrent/convolutional state modules attached to this cache.
+	recurrentStates []RecurrentState
+	deltanet        *deltanetRecurrentState
+	ple             *pleRecurrentState
+	shortConv       *shortConvRecurrentState
 
-	// Optional per-step DeltaNet checkpoint buffers for zero-replay speculative rollback.
-	// Lazy-allocated only when EnableSpeculativeCheckpoints is called.
-	convCkpts   []tensor.DevicePtr
-	ssmCkpts    []tensor.DevicePtr
+	// Speculative rollback checkpoint coordination across all registered RecurrentStates.
 	ckptMaxM    int
 	ckptActive  bool
 	ckptWritten bool // true only when checkpoints were written since last Reset/Commit
-
-	// Optional PLE (Per-Layer N-gram Embedding) dilated causal conv1d state & token history (Qwen 4).
-	pleConvStates     []tensor.DevicePtr
-	pleConvCkpts      []tensor.DevicePtr
-	pleConvStateBytes int
-	pleTokenHistory   []int // full sequence of token IDs seen so far (for n-gram lookback)
-
-	// Optional Inkling 2 per-virtual-slot short-conv rolling history (K, V, attn_post, mlp_post).
-	shortConvStates      []tensor.DevicePtr
-	shortConvCkpts       []tensor.DevicePtr
-	shortConvStateBytes  int
-	shortConvKBytes      int
-	shortConvHiddenBytes int
 
 	// Current sequence length (same for all layers in single-sequence case)
 	seqLen int
@@ -161,6 +145,37 @@ func allocPermanentBuf(b backend.Backend, bytes int) tensor.DevicePtr {
 	return b.Alloc(bytes)
 }
 
+// RegisterRecurrentState attaches a RecurrentState module to this cache so it participates
+// in Reset, Truncate, speculative checkpointing, and Free. If speculative checkpoints are
+// already enabled on this cache, EnsureCheckpoints is called immediately on rs.
+func (c *GPUKVCache) RegisterRecurrentState(rs RecurrentState) {
+	if rs == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.registerRecurrentStateLocked(nil, rs)
+}
+
+func (c *GPUKVCache) registerRecurrentStateLocked(prev, next RecurrentState) {
+	if prev != nil {
+		prev.Free(c.backend)
+		for i, existing := range c.recurrentStates {
+			if existing == prev {
+				c.recurrentStates[i] = next
+				if c.ckptMaxM > 0 {
+					next.EnsureCheckpoints(c.backend, c.ckptMaxM)
+				}
+				return
+			}
+		}
+	}
+	c.recurrentStates = append(c.recurrentStates, next)
+	if c.ckptMaxM > 0 {
+		next.EnsureCheckpoints(c.backend, c.ckptMaxM)
+	}
+}
+
 // InitSSMState allocates and zeroes per-layer Gated DeltaNet / SSM recurrent state
 // buffers for all linear-attention layers in a hybrid model.
 func (c *GPUKVCache) InitSSMState(cfg ModelConfig) {
@@ -169,93 +184,42 @@ func (c *GPUKVCache) InitSSMState(cfg ModelConfig) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	keyDim := cfg.SSMGroupCount * cfg.SSMStateSize
-	valDim := cfg.SSMInnerSize
-	qkvDim := 2*keyDim + valDim
-	histLen := cfg.SSMConvKernel - 1
-	if histLen < 0 {
-		histLen = 0
+	st := newDeltaNetRecurrentState(c.backend, c.numLayers, c.useFP16, cfg)
+	prev := c.deltanet
+	c.deltanet = st
+	if prev != nil {
+		c.registerRecurrentStateLocked(prev, st)
+	} else {
+		c.registerRecurrentStateLocked(nil, st)
 	}
-	headVDim := cfg.SSMInnerSize / cfg.SSMTimeStepRank
-
-	// Use FP16 ssmState when FP16 KV cache is enabled and the backend supports FP16-state DeltaNet.
-	// Halves ssmState DRAM traffic per token (36 MB -> 18 MB on Qwen3.5-0.8B) with FP32 compute.
-	type f16SSMBackend interface {
-		GatedDeltaNetF16State(qkv, alpha, beta, dtBias, ssmA, ssmStateF16, out tensor.DevicePtr,
-			seqLen, numKHeads, numVHeads, headKDim, headVDim int, eps float32)
-	}
-	elemBytes := 4
-	if c.useFP16 {
-		if _, ok := c.backend.(f16SSMBackend); ok {
-			c.useFP16SSM = true
-			elemBytes = 2
-		}
-	}
-
-	c.convStateBytes = histLen * qkvDim * 4
-	c.ssmStateBytes = cfg.SSMTimeStepRank * headVDim * cfg.SSMStateSize * elemBytes
-	c.convStates = make([]tensor.DevicePtr, c.numLayers)
-	c.ssmStates = make([]tensor.DevicePtr, c.numLayers)
-
-	var convZeros, ssmZeros []byte
-	if c.convStateBytes > 0 {
-		convZeros = make([]byte, c.convStateBytes)
-	}
-	if c.ssmStateBytes > 0 {
-		ssmZeros = make([]byte, c.ssmStateBytes)
-	}
-
-	for i := 0; i < c.numLayers; i++ {
-		if !cfg.IsLinearAttnLayer(i) {
-			continue
-		}
-		if c.convStateBytes > 0 {
-			c.convStates[i] = allocPermanentBuf(c.backend, c.convStateBytes)
-			c.backend.ToDevice(c.convStates[i], convZeros)
-		}
-		if c.ssmStateBytes > 0 {
-			c.ssmStates[i] = allocPermanentBuf(c.backend, c.ssmStateBytes)
-			c.backend.ToDevice(c.ssmStates[i], ssmZeros)
-		}
-	}
-	c.backend.Sync()
 }
 
 // UseFP16SSMState returns true if Gated DeltaNet recurrent ssmStates are stored as FP16.
 func (c *GPUKVCache) UseFP16SSMState() bool {
-	return c.useFP16SSM
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.deltanet != nil && c.deltanet.useFP16SSM
 }
 
 // InitPLEState allocates and zeroes the dilated causal conv1d history buffer(s)
-// for PLE layers (Qwen 4 layer 1: hist = (convKernel - 1) * ngramSize = 9, channels = hc * hidden).
+// for PLE layers (e.g. hist = (convKernel - 1) * ngramSize, channels = hc * hidden).
 func (c *GPUKVCache) InitPLEState(cfg ModelConfig) {
 	if !cfg.HasPLE() {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	hc := cfg.HyperConnectionCount
-	if hc < 1 {
-		hc = 1
-	}
-	hist := (cfg.PLEConvKernel - 1) * cfg.PLENgramSize
-	if hist <= 0 {
+	st := newPLERecurrentState(c.backend, c.numLayers, cfg)
+	if st == nil {
 		return
 	}
-	channels := hc * cfg.HiddenSize
-	c.pleConvStateBytes = hist * channels * 4
-	c.pleConvStates = make([]tensor.DevicePtr, c.numLayers)
-	zeros := make([]byte, c.pleConvStateBytes)
-	for _, il := range cfg.PLELayers {
-		if il >= 0 && il < c.numLayers {
-			c.pleConvStates[il] = allocPermanentBuf(c.backend, c.pleConvStateBytes)
-			c.backend.ToDevice(c.pleConvStates[il], zeros)
-		}
+	prev := c.ple
+	c.ple = st
+	if prev != nil {
+		c.registerRecurrentStateLocked(prev, st)
+	} else {
+		c.registerRecurrentStateLocked(nil, st)
 	}
-	c.pleTokenHistory = c.pleTokenHistory[:0]
-	c.backend.Sync()
 }
 
 // InitShortConvState allocates and zeroes the 4 short-conv rolling history sub-buffers
@@ -266,23 +230,17 @@ func (c *GPUKVCache) InitShortConvState(cfg ModelConfig) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	hist := cfg.LoopAttnRes.SConvKernelSize - 1
-	if hist <= 0 {
+	st := newShortConvRecurrentState(c.backend, c.numLayers, cfg)
+	if st == nil {
 		return
 	}
-	kvDim := cfg.NumKeyValueHeads * cfg.EffectiveHeadDim()
-	c.shortConvKBytes = hist * kvDim * 4
-	c.shortConvHiddenBytes = hist * cfg.HiddenSize * 4
-	c.shortConvStateBytes = 2*c.shortConvKBytes + 2*c.shortConvHiddenBytes
-
-	c.shortConvStates = make([]tensor.DevicePtr, c.numLayers)
-	zeros := make([]byte, c.shortConvStateBytes)
-	for i := 0; i < c.numLayers; i++ {
-		c.shortConvStates[i] = allocPermanentBuf(c.backend, c.shortConvStateBytes)
-		c.backend.ToDevice(c.shortConvStates[i], zeros)
+	prev := c.shortConv
+	c.shortConv = st
+	if prev != nil {
+		c.registerRecurrentStateLocked(prev, st)
+	} else {
+		c.registerRecurrentStateLocked(nil, st)
 	}
-	c.backend.Sync()
 }
 
 // GetShortConvStates returns the 4 short-conv rolling state DevicePtrs (K, V, attnPost, mlpPost)
@@ -290,14 +248,15 @@ func (c *GPUKVCache) InitShortConvState(cfg ModelConfig) {
 func (c *GPUKVCache) GetShortConvStates(slotIdx int) (kSt, vSt, attnSt, mlpSt tensor.DevicePtr) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if slotIdx < 0 || slotIdx >= len(c.shortConvStates) || c.shortConvStates[slotIdx].IsNil() {
+	sc := c.shortConv
+	if sc == nil || slotIdx < 0 || slotIdx >= len(sc.states) || sc.states[slotIdx].IsNil() {
 		return tensor.DevicePtr{}, tensor.DevicePtr{}, tensor.DevicePtr{}, tensor.DevicePtr{}
 	}
-	base := c.shortConvStates[slotIdx]
+	base := sc.states[slotIdx]
 	kSt = base
-	vSt = tensor.DevicePtrOffset(base, uintptr(c.shortConvKBytes))
-	attnSt = tensor.DevicePtrOffset(base, uintptr(2*c.shortConvKBytes))
-	mlpSt = tensor.DevicePtrOffset(base, uintptr(2*c.shortConvKBytes+c.shortConvHiddenBytes))
+	vSt = tensor.DevicePtrOffset(base, uintptr(sc.kBytes))
+	attnSt = tensor.DevicePtrOffset(base, uintptr(2*sc.kBytes))
+	mlpSt = tensor.DevicePtrOffset(base, uintptr(2*sc.kBytes+sc.hiddenBytes))
 	return kSt, vSt, attnSt, mlpSt
 }
 
@@ -306,23 +265,24 @@ func (c *GPUKVCache) GetShortConvStates(slotIdx int) (kSt, vSt, attnSt, mlpSt te
 func (c *GPUKVCache) GetShortConvCheckpoints(slotIdx int) (kCkpt, vCkpt, attnCkpt, mlpCkpt tensor.DevicePtr, stepFloats int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if slotIdx < 0 || slotIdx >= len(c.shortConvCkpts) || c.shortConvCkpts[slotIdx].IsNil() || c.shortConvStateBytes <= 0 {
+	sc := c.shortConv
+	if sc == nil || slotIdx < 0 || slotIdx >= len(sc.ckpts) || sc.ckpts[slotIdx].IsNil() || sc.stateBytes <= 0 {
 		return tensor.DevicePtr{}, tensor.DevicePtr{}, tensor.DevicePtr{}, tensor.DevicePtr{}, 0
 	}
-	base := c.shortConvCkpts[slotIdx]
+	base := sc.ckpts[slotIdx]
 	kCkpt = base
-	vCkpt = tensor.DevicePtrOffset(base, uintptr(c.shortConvKBytes))
-	attnCkpt = tensor.DevicePtrOffset(base, uintptr(2*c.shortConvKBytes))
-	mlpCkpt = tensor.DevicePtrOffset(base, uintptr(2*c.shortConvKBytes+c.shortConvHiddenBytes))
-	return kCkpt, vCkpt, attnCkpt, mlpCkpt, c.shortConvStateBytes / 4
+	vCkpt = tensor.DevicePtrOffset(base, uintptr(sc.kBytes))
+	attnCkpt = tensor.DevicePtrOffset(base, uintptr(2*sc.kBytes))
+	mlpCkpt = tensor.DevicePtrOffset(base, uintptr(2*sc.kBytes+sc.hiddenBytes))
+	return kCkpt, vCkpt, attnCkpt, mlpCkpt, sc.stateBytes / 4
 }
 
 // GetPLEConvState returns the dilated causal conv1d state buffer for layerIdx.
 func (c *GPUKVCache) GetPLEConvState(layerIdx int) tensor.DevicePtr {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if layerIdx >= 0 && layerIdx < len(c.pleConvStates) {
-		return c.pleConvStates[layerIdx]
+	if c.ple != nil && layerIdx >= 0 && layerIdx < len(c.ple.convStates) {
+		return c.ple.convStates[layerIdx]
 	}
 	return tensor.DevicePtr{}
 }
@@ -331,19 +291,20 @@ func (c *GPUKVCache) GetPLEConvState(layerIdx int) tensor.DevicePtr {
 func (c *GPUKVCache) PLEPrevTokensAt(pos, nPrev int) []int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if pos <= 0 || nPrev <= 0 || len(c.pleTokenHistory) == 0 {
+	if c.ple == nil || pos <= 0 || nPrev <= 0 || len(c.ple.tokenHistory) == 0 {
 		return nil
 	}
+	hist := c.ple.tokenHistory
 	end := pos
-	if end > len(c.pleTokenHistory) {
-		end = len(c.pleTokenHistory)
+	if end > len(hist) {
+		end = len(hist)
 	}
 	start := end - nPrev
 	if start < 0 {
 		start = 0
 	}
 	out := make([]int, end-start)
-	copy(out, c.pleTokenHistory[start:end])
+	copy(out, hist[start:end])
 	return out
 }
 
@@ -351,31 +312,37 @@ func (c *GPUKVCache) PLEPrevTokensAt(pos, nPrev int) []int {
 func (c *GPUKVCache) RecordPLETokens(pos int, tokens []int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.ple == nil {
+		return
+	}
 	if pos < 0 {
 		pos = 0
 	}
 	need := pos + len(tokens)
-	if len(c.pleTokenHistory) < need {
+	if len(c.ple.tokenHistory) < need {
 		grown := make([]int, need)
-		copy(grown, c.pleTokenHistory)
-		for i := len(c.pleTokenHistory); i < pos; i++ {
+		copy(grown, c.ple.tokenHistory)
+		for i := len(c.ple.tokenHistory); i < pos; i++ {
 			grown[i] = -1
 		}
-		c.pleTokenHistory = grown
+		c.ple.tokenHistory = grown
 	}
-	copy(c.pleTokenHistory[pos:], tokens)
-	c.pleTokenHistory = c.pleTokenHistory[:need]
+	copy(c.ple.tokenHistory[pos:], tokens)
+	c.ple.tokenHistory = c.ple.tokenHistory[:need]
 }
 
 // GetSSMState returns the conv1d rolling history and recurrent state matrix for layerIdx.
 func (c *GPUKVCache) GetSSMState(layerIdx int) (convState, ssmState tensor.DevicePtr) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if layerIdx >= 0 && layerIdx < len(c.convStates) {
-		convState = c.convStates[layerIdx]
+	if c.deltanet == nil {
+		return tensor.DevicePtr{}, tensor.DevicePtr{}
 	}
-	if layerIdx >= 0 && layerIdx < len(c.ssmStates) {
-		ssmState = c.ssmStates[layerIdx]
+	if layerIdx >= 0 && layerIdx < len(c.deltanet.convStates) {
+		convState = c.deltanet.convStates[layerIdx]
+	}
+	if layerIdx >= 0 && layerIdx < len(c.deltanet.ssmStates) {
+		ssmState = c.deltanet.ssmStates[layerIdx]
 	}
 	return convState, ssmState
 }
@@ -410,7 +377,25 @@ func (c *GPUKVCache) ValidateCapacity(pos, newTokens int) error {
 	return nil
 }
 
-// Reset clears the cache (and any SSM recurrent state) for a new sequence.
+// ValidateAppend checks both capacity bounds AND the strict single-sequence position
+// invariant (pos == c.seqLen) so caller RoPE positions can never silently drift from
+// the cache's internal append cursor.
+func (c *GPUKVCache) ValidateAppend(pos, newTokens int) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if pos < 0 || newTokens < 0 {
+		return fmt.Errorf("GPUKVCache invalid range: pos=%d newTokens=%d", pos, newTokens)
+	}
+	if pos != c.seqLen {
+		return fmt.Errorf("GPUKVCache position mismatch: pos=%d != cache.seqLen=%d (call Reset or Truncate before rewinding)", pos, c.seqLen)
+	}
+	if pos+newTokens > c.maxSeqLen {
+		return fmt.Errorf("GPUKVCache capacity exceeded: pos=%d + newTokens=%d > maxSeqLen=%d", pos, newTokens, c.maxSeqLen)
+	}
+	return nil
+}
+
+// Reset clears the cache and all registered RecurrentState modules for a new sequence.
 func (c *GPUKVCache) Reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -418,46 +403,13 @@ func (c *GPUKVCache) Reset() {
 	c.ckptActive = false
 	c.ckptWritten = false
 
-	if len(c.convStates) > 0 || len(c.ssmStates) > 0 {
+	if len(c.recurrentStates) > 0 {
 		// Wait for any pending GPU work before zeroing recurrent state buffers.
 		c.backend.Sync()
-		var convZeros, ssmZeros []byte
-		if c.convStateBytes > 0 {
-			convZeros = make([]byte, c.convStateBytes)
-		}
-		if c.ssmStateBytes > 0 {
-			ssmZeros = make([]byte, c.ssmStateBytes)
-		}
-		for i := range c.convStates {
-			if !c.convStates[i].IsNil() && len(convZeros) > 0 {
-				c.backend.ToDevice(c.convStates[i], convZeros)
-			}
-		}
-		for i := range c.ssmStates {
-			if !c.ssmStates[i].IsNil() && len(ssmZeros) > 0 {
-				c.backend.ToDevice(c.ssmStates[i], ssmZeros)
-			}
+		for _, rs := range c.recurrentStates {
+			rs.Reset(c.backend)
 		}
 	}
-	if len(c.pleConvStates) > 0 && c.pleConvStateBytes > 0 {
-		c.backend.Sync()
-		pleZeros := make([]byte, c.pleConvStateBytes)
-		for i := range c.pleConvStates {
-			if !c.pleConvStates[i].IsNil() {
-				c.backend.ToDevice(c.pleConvStates[i], pleZeros)
-			}
-		}
-	}
-	if len(c.shortConvStates) > 0 && c.shortConvStateBytes > 0 {
-		c.backend.Sync()
-		inkZeros := make([]byte, c.shortConvStateBytes)
-		for i := range c.shortConvStates {
-			if !c.shortConvStates[i].IsNil() {
-				c.backend.ToDevice(c.shortConvStates[i], inkZeros)
-			}
-		}
-	}
-	c.pleTokenHistory = c.pleTokenHistory[:0]
 }
 
 // SeqLen returns the current sequence length.
@@ -489,10 +441,6 @@ func (c *GPUKVCache) KVHeadStride() int {
 	return c.maxSeqLen * c.headDim
 }
 
-// AppendKV appends new K/V data to the cache for a specific layer.
-// kPtr, vPtr should contain [newTokens, numKVHeads, headDim] data (input layout).
-// Cache stores data as [numKVHeads, maxSeqLen, headDim] for decode-friendly access.
-// For FP32 cache: expects FP32 input. For FP16 cache: expects FP16 input.
 // AppendKV appends new key/value pairs to the cache for the specified layer.
 // kPtr, vPtr: [newTokens, numKVHeads, headDim] (source data)
 // srcDType: data type of the source tensor (F32 or F16)
@@ -513,11 +461,6 @@ func (c *GPUKVCache) AppendKV(layerIdx int, kPtr, vPtr tensor.DevicePtr, srcDTyp
 	if c.useFP16 {
 		if fp16Ops, ok := c.backend.(backend.FP16Ops); ok {
 			if srcDType == tensor.Float32 {
-				// Convert F32 -> F16 and scatter
-				// Check if backend supports F32->F16 scatter (custom extension)
-				// Since we just added it to FP16Ops, we can use it?
-				// Wait, I added it to the Backend struct methods but did I add it to the interface definition?
-				// Yes, I added it to FP16Ops interface.
 				fp16Ops.ScatterKVF32ToF16(kPtr, c.kBuffers[layerIdx], newTokens, c.numKVHeads, c.headDim, c.maxSeqLen, c.seqLen)
 				fp16Ops.ScatterKVF32ToF16(vPtr, c.vBuffers[layerIdx], newTokens, c.numKVHeads, c.headDim, c.maxSeqLen, c.seqLen)
 			} else {
@@ -562,24 +505,17 @@ func (c *GPUKVCache) AppendKV(layerIdx int, kPtr, vPtr tensor.DevicePtr, srcDTyp
 
 	copier, hasCopier := c.backend.(backend.BufferCopier)
 	if !hasCopier {
-		// No copier available, can't append
 		return c.kBuffers[layerIdx], c.vBuffers[layerIdx], c.seqLen
 	}
 
-	// For each token t and head h:
-	//   src offset: t * numKVHeads * headDim + h * headDim
-	//   dst offset: h * maxSeqLen * headDim + (seqLen + t) * headDim
-
-	headSize := c.headDim * bytesPerElement           // bytes per head per position
-	srcHeadStride := c.numKVHeads * c.headDim         // elements between same head in different tokens
-	dstHeadStride := c.maxSeqLen * c.headDim          // elements between heads in cache (in elements)
+	headSize := c.headDim * bytesPerElement
+	srcHeadStride := c.numKVHeads * c.headDim
+	dstHeadStride := c.maxSeqLen * c.headDim
 	dstHeadStrideBytes := dstHeadStride * bytesPerElement
 
 	for t := 0; t < newTokens; t++ {
 		for h := 0; h < c.numKVHeads; h++ {
-			// Source: token t, head h
 			srcOffset := (t*srcHeadStride + h*c.headDim) * bytesPerElement
-			// Dest: head h, position (seqLen + t)
 			dstOffset := h*dstHeadStrideBytes + (c.seqLen+t)*headSize
 
 			copier.CopyBufferBatched(kPtr, srcOffset, c.kBuffers[layerIdx], dstOffset, headSize)
@@ -587,15 +523,10 @@ func (c *GPUKVCache) AppendKV(layerIdx int, kPtr, vPtr tensor.DevicePtr, srcDTyp
 		}
 	}
 
-	// Calculate the sequence length including the new tokens BEFORE updating
 	fullSeqLen = c.seqLen + newTokens
-
-	// Update sequence length (only after last layer to maintain consistency)
 	if layerIdx == c.numLayers-1 {
 		c.seqLen += newTokens
 	}
-
-	// Return full buffers and the sequence length including new tokens
 	return c.kBuffers[layerIdx], c.vBuffers[layerIdx], fullSeqLen
 }
 
@@ -625,9 +556,8 @@ func (c *GPUKVCache) ReserveKV(layerIdx int, newTokens int) (dstK, dstV tensor.D
 	return c.kBuffers[layerIdx], c.vBuffers[layerIdx], seqPos, fullSeqLen, maxSeqLen
 }
 
-// Truncate rolls back the KV cache to a specific sequence length.
-// This is used for speculative decoding when draft tokens are rejected.
-// The cache buffers are not cleared - we just update the sequence pointer.
+// Truncate rolls back the KV cache to a specific sequence length and notifies
+// all registered RecurrentState modules.
 func (c *GPUKVCache) Truncate(newSeqLen int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -639,62 +569,22 @@ func (c *GPUKVCache) Truncate(newSeqLen int) {
 		newSeqLen = c.seqLen
 	}
 	c.seqLen = newSeqLen
-	if len(c.pleTokenHistory) > newSeqLen {
-		c.pleTokenHistory = c.pleTokenHistory[:newSeqLen]
+	for _, rs := range c.recurrentStates {
+		rs.Truncate(newSeqLen)
 	}
 }
 
-// EnableSpeculativeCheckpoints lazily allocates per-step DeltaNet checkpoint buffers
-// capable of storing up to maxM steps so speculative verification can roll back in O(1) GPU copy.
-// No-op for pure attention models (no DeltaNet states).
+// EnableSpeculativeCheckpoints lazily allocates per-step checkpoint buffers across all
+// registered RecurrentState modules capable of storing up to maxM steps so speculative
+// verification can roll back in O(1) GPU copy. No-op for pure attention models.
 func (c *GPUKVCache) EnableSpeculativeCheckpoints(maxM int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if (len(c.ssmStates) == 0 && len(c.pleConvStates) == 0 && len(c.shortConvStates) == 0) || maxM <= c.ckptMaxM {
+	if len(c.recurrentStates) == 0 || maxM <= c.ckptMaxM {
 		return
 	}
-	// Allocate permanent buffers (not pool-recycled) so ResetPool() cannot alias checkpoints.
-	allocPerm := func(bytes int) tensor.DevicePtr {
-		return allocPermanentBuf(c.backend, bytes)
-	}
-	// Free any smaller prior checkpoint buffers
-	for i := range c.convCkpts {
-		if !c.convCkpts[i].IsNil() {
-			c.backend.Free(c.convCkpts[i])
-		}
-	}
-	for i := range c.ssmCkpts {
-		if !c.ssmCkpts[i].IsNil() {
-			c.backend.Free(c.ssmCkpts[i])
-		}
-	}
-	for i := range c.pleConvCkpts {
-		if !c.pleConvCkpts[i].IsNil() {
-			c.backend.Free(c.pleConvCkpts[i])
-		}
-	}
-	for i := range c.shortConvCkpts {
-		if !c.shortConvCkpts[i].IsNil() {
-			c.backend.Free(c.shortConvCkpts[i])
-		}
-	}
-	c.convCkpts = make([]tensor.DevicePtr, c.numLayers)
-	c.ssmCkpts = make([]tensor.DevicePtr, c.numLayers)
-	c.pleConvCkpts = make([]tensor.DevicePtr, c.numLayers)
-	c.shortConvCkpts = make([]tensor.DevicePtr, c.numLayers)
-	for i := 0; i < c.numLayers; i++ {
-		if i < len(c.convStates) && !c.convStates[i].IsNil() && c.convStateBytes > 0 {
-			c.convCkpts[i] = allocPerm(maxM * c.convStateBytes)
-		}
-		if i < len(c.ssmStates) && !c.ssmStates[i].IsNil() && c.ssmStateBytes > 0 {
-			c.ssmCkpts[i] = allocPerm(maxM * c.ssmStateBytes)
-		}
-		if i < len(c.pleConvStates) && !c.pleConvStates[i].IsNil() && c.pleConvStateBytes > 0 {
-			c.pleConvCkpts[i] = allocPerm(maxM * c.pleConvStateBytes)
-		}
-		if i < len(c.shortConvStates) && !c.shortConvStates[i].IsNil() && c.shortConvStateBytes > 0 {
-			c.shortConvCkpts[i] = allocPerm(maxM * c.shortConvStateBytes)
-		}
+	for _, rs := range c.recurrentStates {
+		rs.EnsureCheckpoints(c.backend, maxM)
 	}
 	c.ckptMaxM = maxM
 }
@@ -709,7 +599,7 @@ func (c *GPUKVCache) SetCheckpointActive(active bool) {
 	}
 }
 
-// IsCheckpointActive reports whether DeltaNet checkpoint recording is currently enabled.
+// IsCheckpointActive reports whether recurrent checkpoint recording is currently enabled.
 func (c *GPUKVCache) IsCheckpointActive() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -720,11 +610,14 @@ func (c *GPUKVCache) IsCheckpointActive() bool {
 func (c *GPUKVCache) DeltaNetCheckpoints(layerIdx int) (convCkpt, ssmCkpt tensor.DevicePtr) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if layerIdx < len(c.convCkpts) {
-		convCkpt = c.convCkpts[layerIdx]
+	if c.deltanet == nil {
+		return tensor.DevicePtr{}, tensor.DevicePtr{}
 	}
-	if layerIdx < len(c.ssmCkpts) {
-		ssmCkpt = c.ssmCkpts[layerIdx]
+	if layerIdx >= 0 && layerIdx < len(c.deltanet.convCkpts) {
+		convCkpt = c.deltanet.convCkpts[layerIdx]
+	}
+	if layerIdx >= 0 && layerIdx < len(c.deltanet.ssmCkpts) {
+		ssmCkpt = c.deltanet.ssmCkpts[layerIdx]
 	}
 	return convCkpt, ssmCkpt
 }
@@ -733,8 +626,8 @@ func (c *GPUKVCache) DeltaNetCheckpoints(layerIdx int) (convCkpt, ssmCkpt tensor
 func (c *GPUKVCache) PLEConvCheckpoint(layerIdx int) tensor.DevicePtr {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if layerIdx >= 0 && layerIdx < len(c.pleConvCkpts) {
-		return c.pleConvCkpts[layerIdx]
+	if c.ple != nil && layerIdx >= 0 && layerIdx < len(c.ple.convCkpts) {
+		return c.ple.convCkpts[layerIdx]
 	}
 	return tensor.DevicePtr{}
 }
@@ -743,36 +636,33 @@ func (c *GPUKVCache) PLEConvCheckpoint(layerIdx int) tensor.DevicePtr {
 func (c *GPUKVCache) HasSSMState() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.ssmStates) > 0
+	return c.deltanet != nil && len(c.deltanet.ssmStates) > 0
 }
 
 // UseFP16SSM reports whether DeltaNet SSM state uses FP16 storage (which supports GPU checkpointing).
 func (c *GPUKVCache) UseFP16SSM() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.useFP16SSM
+	return c.deltanet != nil && c.deltanet.useFP16SSM
 }
 
-// HasRecurrentState returns true if this cache holds DeltaNet SSM, PLE conv, or ShortConv state.
+// HasRecurrentState returns true if this cache holds any registered RecurrentState module.
 func (c *GPUKVCache) HasRecurrentState() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.ssmStates) > 0 || len(c.pleConvStates) > 0 || len(c.shortConvStates) > 0
+	return len(c.recurrentStates) > 0
 }
 
-// SaveRecurrentCheckpoint snapshots the current live DeltaNet/PLE/ShortConv recurrent states into
-// checkpoint slot `slot` (0 <= slot < ckptMaxM). Used by hybrid draft models during
+// SaveRecurrentCheckpoint snapshots live state of all registered RecurrentState modules
+// into checkpoint slot `slot` (0 <= slot < ckptMaxM). Used by hybrid draft models during
 // multi-step single-token drafting so partial rejections roll back recurrent state cleanly.
 func (c *GPUKVCache) SaveRecurrentCheckpoint(slot int) {
 	c.mu.Lock()
-	canSave := slot >= 0 && slot < c.ckptMaxM && (len(c.ssmStates) > 0 || len(c.pleConvStates) > 0 || len(c.shortConvStates) > 0)
+	canSave := slot >= 0 && slot < c.ckptMaxM && len(c.recurrentStates) > 0
 	if canSave {
 		c.ckptWritten = true
 	}
-	convBytes := c.convStateBytes
-	ssmBytes := c.ssmStateBytes
-	pleBytes := c.pleConvStateBytes
-	shortBytes := c.shortConvStateBytes
+	modules := append([]RecurrentState(nil), c.recurrentStates...)
 	c.mu.Unlock()
 
 	if !canSave {
@@ -783,19 +673,8 @@ func (c *GPUKVCache) SaveRecurrentCheckpoint(slot int) {
 		if hasBatcher {
 			batcher.BeginBatch()
 		}
-		for i := 0; i < c.numLayers; i++ {
-			if i < len(c.convStates) && !c.convStates[i].IsNil() && i < len(c.convCkpts) && !c.convCkpts[i].IsNil() && convBytes > 0 {
-				copier.CopyBuffer(c.convStates[i], 0, c.convCkpts[i], slot*convBytes, convBytes)
-			}
-			if i < len(c.ssmStates) && !c.ssmStates[i].IsNil() && i < len(c.ssmCkpts) && !c.ssmCkpts[i].IsNil() && ssmBytes > 0 {
-				copier.CopyBuffer(c.ssmStates[i], 0, c.ssmCkpts[i], slot*ssmBytes, ssmBytes)
-			}
-			if i < len(c.pleConvStates) && !c.pleConvStates[i].IsNil() && i < len(c.pleConvCkpts) && !c.pleConvCkpts[i].IsNil() && pleBytes > 0 {
-				copier.CopyBuffer(c.pleConvStates[i], 0, c.pleConvCkpts[i], slot*pleBytes, pleBytes)
-			}
-			if i < len(c.shortConvStates) && !c.shortConvStates[i].IsNil() && i < len(c.shortConvCkpts) && !c.shortConvCkpts[i].IsNil() && shortBytes > 0 {
-				copier.CopyBuffer(c.shortConvStates[i], 0, c.shortConvCkpts[i], slot*shortBytes, shortBytes)
-			}
+		for _, rs := range modules {
+			rs.SaveCheckpoint(copier, slot)
 		}
 		if hasBatcher {
 			batcher.EndBatch()
@@ -803,18 +682,14 @@ func (c *GPUKVCache) SaveRecurrentCheckpoint(slot int) {
 	}
 }
 
-// CommitSpeculativeCheckpoint restores DeltaNet, PLE, and ShortConv recurrent states to step acceptedIdx
+// CommitSpeculativeCheckpoint restores all registered RecurrentState modules to step acceptedIdx
 // (0 <= acceptedIdx < totalM) when a draft was partially rejected, and truncates KV cache
 // to newSeqLen. When acceptedIdx == totalM-1, recurrent states are already exact (zero copy).
 func (c *GPUKVCache) CommitSpeculativeCheckpoint(acceptedIdx, totalM, newSeqLen int) {
 	c.mu.Lock()
-	needRestore := c.ckptWritten && acceptedIdx >= 0 && acceptedIdx < totalM-1 && c.ckptMaxM > acceptedIdx &&
-		(len(c.ssmStates) > 0 || len(c.pleConvStates) > 0 || len(c.shortConvStates) > 0)
+	needRestore := c.ckptWritten && acceptedIdx >= 0 && acceptedIdx < totalM-1 && c.ckptMaxM > acceptedIdx && len(c.recurrentStates) > 0
 	c.ckptWritten = false
-	convBytes := c.convStateBytes
-	ssmBytes := c.ssmStateBytes
-	pleBytes := c.pleConvStateBytes
-	inkBytes := c.shortConvStateBytes
+	modules := append([]RecurrentState(nil), c.recurrentStates...)
 	c.mu.Unlock()
 
 	if needRestore {
@@ -823,19 +698,8 @@ func (c *GPUKVCache) CommitSpeculativeCheckpoint(acceptedIdx, totalM, newSeqLen 
 			if hasBatcher {
 				batcher.BeginBatch()
 			}
-			for i := 0; i < c.numLayers; i++ {
-				if i < len(c.convStates) && !c.convStates[i].IsNil() && i < len(c.convCkpts) && !c.convCkpts[i].IsNil() && convBytes > 0 {
-					copier.CopyBuffer(c.convCkpts[i], acceptedIdx*convBytes, c.convStates[i], 0, convBytes)
-				}
-				if i < len(c.ssmStates) && !c.ssmStates[i].IsNil() && i < len(c.ssmCkpts) && !c.ssmCkpts[i].IsNil() && ssmBytes > 0 {
-					copier.CopyBuffer(c.ssmCkpts[i], acceptedIdx*ssmBytes, c.ssmStates[i], 0, ssmBytes)
-				}
-				if i < len(c.pleConvStates) && !c.pleConvStates[i].IsNil() && i < len(c.pleConvCkpts) && !c.pleConvCkpts[i].IsNil() && pleBytes > 0 {
-					copier.CopyBuffer(c.pleConvCkpts[i], acceptedIdx*pleBytes, c.pleConvStates[i], 0, pleBytes)
-				}
-				if i < len(c.shortConvStates) && !c.shortConvStates[i].IsNil() && i < len(c.shortConvCkpts) && !c.shortConvCkpts[i].IsNil() && inkBytes > 0 {
-					copier.CopyBuffer(c.shortConvCkpts[i], acceptedIdx*inkBytes, c.shortConvStates[i], 0, inkBytes)
-				}
+			for _, rs := range modules {
+				rs.RestoreCheckpoint(copier, acceptedIdx)
 			}
 			if hasBatcher {
 				batcher.EndBatch()
@@ -845,50 +709,19 @@ func (c *GPUKVCache) CommitSpeculativeCheckpoint(acceptedIdx, totalM, newSeqLen 
 	c.Truncate(newSeqLen)
 }
 
-// Free releases all GPU buffers.
+// Free releases all GPU buffers owned by this cache and its registered RecurrentState modules.
 func (c *GPUKVCache) Free() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	for i := 0; i < c.numLayers; i++ {
-		c.backend.Free(c.kBuffers[i])
-		c.backend.Free(c.vBuffers[i])
-	}
-	for i := range c.convStates {
-		if !c.convStates[i].IsNil() {
-			c.backend.Free(c.convStates[i])
+		if !c.kBuffers[i].IsNil() {
+			c.backend.Free(c.kBuffers[i])
+		}
+		if !c.vBuffers[i].IsNil() {
+			c.backend.Free(c.vBuffers[i])
 		}
 	}
-	for i := range c.ssmStates {
-		if !c.ssmStates[i].IsNil() {
-			c.backend.Free(c.ssmStates[i])
-		}
-	}
-	for i := range c.convCkpts {
-		if !c.convCkpts[i].IsNil() {
-			c.backend.Free(c.convCkpts[i])
-		}
-	}
-	for i := range c.ssmCkpts {
-		if !c.ssmCkpts[i].IsNil() {
-			c.backend.Free(c.ssmCkpts[i])
-		}
-	}
-	for i := range c.pleConvStates {
-		if !c.pleConvStates[i].IsNil() {
-			c.backend.Free(c.pleConvStates[i])
-		}
-	}
-	for i := range c.pleConvCkpts {
-		if !c.pleConvCkpts[i].IsNil() {
-			c.backend.Free(c.pleConvCkpts[i])
-		}
-	}
-	for i := range c.shortConvStates {
-		if !c.shortConvStates[i].IsNil() {
-			c.backend.Free(c.shortConvStates[i])
-		}
-	}
-	for i := range c.shortConvCkpts {
-		if !c.shortConvCkpts[i].IsNil() {
-			c.backend.Free(c.shortConvCkpts[i])
-		}
+	for _, rs := range c.recurrentStates {
+		rs.Free(c.backend)
 	}
 }

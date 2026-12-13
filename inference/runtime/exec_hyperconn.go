@@ -99,7 +99,7 @@ func (m *ModelRuntime) runHyperConnWithGPUKV(tokens []int, pos int, greedy, allP
 	if m.gpuCache == nil {
 		return tensor.Tensor{}, 0, nil, fmt.Errorf("GPU KV cache not initialized")
 	}
-	if err := m.gpuCache.ValidateCapacity(pos, seqLen); err != nil {
+	if err := m.gpuCache.ValidateAppend(pos, seqLen); err != nil {
 		return tensor.Tensor{}, 0, nil, err
 	}
 
