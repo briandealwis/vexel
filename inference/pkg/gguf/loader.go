@@ -47,6 +47,10 @@ var SupportedArchitectures = map[string]bool{
 	"qwen2":    true, // Qwen 2 is LLaMA-compatible
 	"qwen35":   true, // Qwen 3.5 (hybrid Attention/SSM)
 	"qwen4exp": true, // Qwen 4 (hybrid DeltaNet/QSA, MoE, Hyper-Connections, PLE)
+	"gemma":    true, // Gemma 1
+	"gemma2":   true, // Gemma 2 (alternating SWA, post-norms, logit soft-cap)
+	"gemma3":   true, // Gemma 3 / FunctionGemma (5:1 SWA, QK-norm, dual RoPE theta)
+	"gemma4":   true, // Gemma 4 (E2B, 26B-A4B MoE, 31B Dense)
 	"phi":      true, // Phi-2/3 (LayerNorm, GELU MLP, combined QKV)
 	"phi2":     true, // Some Phi-2 models use this identifier
 	"phi3":     true, // Phi-3 identifier

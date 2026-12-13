@@ -329,21 +329,35 @@ type File struct {
 	Shards     []ShardInfo
 
 	// Cached model config values
-	Architecture          string
-	NumLayers             int
-	HiddenSize            int
-	NumHeads              int
-	NumKVHeads            int
-	KeyLength             int     // Explicit key head dim (0 = HiddenSize / NumHeads)
-	ValueLength           int     // Explicit value head dim (0 = HiddenSize / NumHeads)
-	VocabSize             int
-	IntermediateSize      int
-	ContextLength         int
-	RoPETheta             float32
-	RoPEDimCount          int     // Dimensions for RoPE (0 = full headDim). For partial RoPE like Phi-2/Qwen3.5.
-	RMSNormEPS            float32 // LayerNorm/RMSNorm epsilon (0 = use default)
-	SlidingWindow         int     // Sliding window size
-	FullAttentionInterval int     // Hybrid models (Qwen3.5/Qwen4): interval of full-attention layers (0 = all full attention)
+	Architecture             string
+	NumLayers                int
+	HiddenSize               int
+	NumHeads                 int
+	NumKVHeads               int
+	NumKVHeadsPerLayer       []int   // Per-layer KV head counts (e.g. Gemma 4: [8,8,8,8,8,2,...])
+	KeyLength                int     // Explicit key head dim (0 = HiddenSize / NumHeads)
+	ValueLength              int     // Explicit value head dim (0 = HiddenSize / NumHeads)
+	KeyLengthSWA             int     // Sliding-window attention key head dim (Gemma 4: 256 vs global 512)
+	ValueLengthSWA           int     // Sliding-window attention value head dim
+	VocabSize                int
+	IntermediateSize         int
+	IntermediateSizePerLayer []int   // Per-layer FFN intermediate sizes (e.g. Gemma 4 E2B double-wide MLP)
+	ContextLength            int
+	RoPETheta                float32
+	RoPEThetaSWA             float32 // Local/SWA RoPE freq base (e.g. Gemma 3/4: 10000 vs global 1000000)
+	RoPEDimCount             int     // Dimensions for RoPE (0 = full headDim). For partial RoPE like Phi-2/Qwen3.5.
+	RoPEDimCountSWA          int     // RoPE dimensions on SWA layers
+	RMSNormEPS               float32 // LayerNorm/RMSNorm epsilon (0 = use default)
+	SlidingWindow            int     // Sliding window size
+	SlidingWindowPattern     []bool  // Explicit per-layer SWA mask (true = SWA, false = global)
+	SharedKVLayers           int     // Trailing layers that share KV cache from earlier layers (Gemma 4 E2B/E4B)
+	FinalLogitSoftCap        float32 // Final logit soft-cap (e.g. Gemma 2/4: 30.0)
+	AttnLogitSoftCap         float32 // Attention logit soft-cap (e.g. Gemma 2: 50.0)
+	EmbeddingLengthOut       int     // Optional output embedding dim (e.g. EmbeddingGemma 2: 768)
+	NonCausal                bool    // True when attention.causal == false (EmbeddingGemma 2, DiffusionGemma)
+	PoolingType              int     // Embedding pooling type (1 = mean)
+	DiffusionCanvasLength    int     // Discrete diffusion canvas length (DiffusionGemma: 256)
+	FullAttentionInterval    int     // Hybrid models (Qwen3.5/Qwen4): interval of full-attention layers (0 = all full attention)
 	SSMConvKernel         int     // Linear attention / SSM conv1d kernel size
 	SSMStateSize          int     // Linear attention / SSM state size (head_k_dim)
 	SSMGroupCount         int     // Linear attention / SSM key head group count (num_k_heads)
@@ -881,7 +895,16 @@ func (f *File) extractModelConfig() {
 		f.NumHeads = int(v.AsUint32())
 	}
 	if v, ok := f.Metadata[prefix+"attention.head_count_kv"]; ok {
-		f.NumKVHeads = int(v.AsUint32())
+		if v.Type == MetaTypeArray {
+			f.NumKVHeadsPerLayer = v.AsIntSlice()
+			for _, h := range f.NumKVHeadsPerLayer {
+				if h > f.NumKVHeads {
+					f.NumKVHeads = h
+				}
+			}
+		} else {
+			f.NumKVHeads = int(v.AsUint32())
+		}
 	} else {
 		f.NumKVHeads = f.NumHeads // Default to MHA
 	}
@@ -891,13 +914,28 @@ func (f *File) extractModelConfig() {
 	if v, ok := f.Metadata[prefix+"attention.value_length"]; ok {
 		f.ValueLength = int(v.AsUint32())
 	}
+	if v, ok := f.Metadata[prefix+"attention.key_length_swa"]; ok {
+		f.KeyLengthSWA = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"attention.value_length_swa"]; ok {
+		f.ValueLengthSWA = int(v.AsUint32())
+	}
 	if v, ok := f.Metadata[prefix+"attention.layer_norm_rms_epsilon"]; ok {
 		f.RMSNormEPS = v.AsFloat32()
 	} else if v, ok := f.Metadata[prefix+"attention.layer_norm_epsilon"]; ok {
 		f.RMSNormEPS = v.AsFloat32()
 	}
 	if v, ok := f.Metadata[prefix+"feed_forward_length"]; ok {
-		f.IntermediateSize = int(v.AsUint32())
+		if v.Type == MetaTypeArray {
+			f.IntermediateSizePerLayer = v.AsIntSlice()
+			for _, sz := range f.IntermediateSizePerLayer {
+				if sz > f.IntermediateSize {
+					f.IntermediateSize = sz
+				}
+			}
+		} else {
+			f.IntermediateSize = int(v.AsUint32())
+		}
 	}
 	if v, ok := f.Metadata[prefix+"context_length"]; ok {
 		f.ContextLength = int(v.AsUint32())
@@ -907,13 +945,43 @@ func (f *File) extractModelConfig() {
 	} else {
 		f.RoPETheta = 10000.0 // Default
 	}
+	if v, ok := f.Metadata[prefix+"rope.freq_base_swa"]; ok {
+		f.RoPEThetaSWA = v.AsFloat32()
+	}
 	// RoPE dimension count (for partial rotary like Phi-2/Qwen3.5)
 	// 0 means full head dimension (default for LLaMA-style)
 	if v, ok := f.Metadata[prefix+"rope.dimension_count"]; ok {
 		f.RoPEDimCount = int(v.AsUint32())
 	}
+	if v, ok := f.Metadata[prefix+"rope.dimension_count_swa"]; ok {
+		f.RoPEDimCountSWA = int(v.AsUint32())
+	}
 	if v, ok := f.Metadata[prefix+"attention.sliding_window"]; ok {
 		f.SlidingWindow = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"attention.sliding_window_pattern"]; ok {
+		f.SlidingWindowPattern = v.AsBoolSlice()
+	}
+	if v, ok := f.Metadata[prefix+"attention.shared_kv_layers"]; ok {
+		f.SharedKVLayers = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"final_logit_softcapping"]; ok {
+		f.FinalLogitSoftCap = v.AsFloat32()
+	}
+	if v, ok := f.Metadata[prefix+"attn_logit_softcapping"]; ok {
+		f.AttnLogitSoftCap = v.AsFloat32()
+	}
+	if v, ok := f.Metadata[prefix+"embedding_length_out"]; ok {
+		f.EmbeddingLengthOut = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata[prefix+"attention.causal"]; ok && v.Type == MetaTypeBool {
+		f.NonCausal = !v.Bool
+	}
+	if v, ok := f.Metadata[prefix+"pooling_type"]; ok {
+		f.PoolingType = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata["diffusion.canvas_length"]; ok {
+		f.DiffusionCanvasLength = int(v.AsUint32())
 	}
 	if v, ok := f.Metadata[prefix+"full_attention_interval"]; ok {
 		f.FullAttentionInterval = int(v.AsUint32())
@@ -1106,21 +1174,35 @@ func (f *File) PrintSummary() {
 // ModelConfigValues returns the extracted model configuration values.
 // This can be used to initialize a runtime.ModelConfig.
 type ModelConfigValues struct {
-	Architecture          string
-	NumLayers             int
-	HiddenSize            int
-	IntermediateSize      int
-	NumHeads              int
-	NumKVHeads            int
-	KeyLength             int     // Explicit key head dim (0 = HiddenSize / NumHeads)
-	ValueLength           int     // Explicit value head dim (0 = HiddenSize / NumHeads)
-	VocabSize             int
-	ContextLength         int
-	RoPETheta             float32
-	RoPEDimCount          int     // Dimensions for RoPE (0 = full headDim)
-	RMSNormEPS            float32 // Norm epsilon (0 = use default)
-	SlidingWindow         int     // Sliding window size
-	FullAttentionInterval int     // Hybrid models: interval of full-attention layers
+	Architecture             string
+	NumLayers                int
+	HiddenSize               int
+	IntermediateSize         int
+	IntermediateSizePerLayer []int
+	NumHeads                 int
+	NumKVHeads               int
+	NumKVHeadsPerLayer       []int
+	KeyLength                int     // Explicit key head dim (0 = HiddenSize / NumHeads)
+	ValueLength              int     // Explicit value head dim (0 = HiddenSize / NumHeads)
+	KeyLengthSWA             int     // Sliding-window attention key head dim
+	ValueLengthSWA           int     // Sliding-window attention value head dim
+	VocabSize                int
+	ContextLength            int
+	RoPETheta                float32
+	RoPEThetaSWA             float32
+	RoPEDimCount             int     // Dimensions for RoPE (0 = full headDim)
+	RoPEDimCountSWA          int     // Dimensions for RoPE on SWA layers
+	RMSNormEPS               float32 // Norm epsilon (0 = use default)
+	SlidingWindow            int     // Sliding window size
+	SlidingWindowPattern     []bool  // Explicit per-layer SWA mask
+	SharedKVLayers           int     // Trailing KV-sharing layers
+	FinalLogitSoftCap        float32 // Final logit soft-cap
+	AttnLogitSoftCap         float32 // Attention logit soft-cap
+	EmbeddingLengthOut       int     // Output embedding dim (for embedding models)
+	NonCausal                bool    // Bidirectional attention flag
+	PoolingType              int     // Embedding pooling type
+	DiffusionCanvasLength    int     // Discrete diffusion canvas length
+	FullAttentionInterval    int     // Hybrid models: interval of full-attention layers
 	SSMConvKernel         int     // Linear attention / SSM conv1d kernel size
 	SSMStateSize          int     // Linear attention / SSM state size (head_k_dim)
 	SSMGroupCount         int     // Linear attention / SSM key head count
@@ -1158,16 +1240,30 @@ func (f *File) GetModelConfig() ModelConfigValues {
 		NumLayers:                     f.NumLayers,
 		HiddenSize:                    f.HiddenSize,
 		IntermediateSize:              f.IntermediateSize,
+		IntermediateSizePerLayer:      f.IntermediateSizePerLayer,
 		NumHeads:                      f.NumHeads,
 		NumKVHeads:                    f.NumKVHeads,
+		NumKVHeadsPerLayer:            f.NumKVHeadsPerLayer,
 		KeyLength:                     f.KeyLength,
 		ValueLength:                   f.ValueLength,
+		KeyLengthSWA:                  f.KeyLengthSWA,
+		ValueLengthSWA:                f.ValueLengthSWA,
 		VocabSize:                     f.VocabSize,
 		ContextLength:                 f.ContextLength,
 		RoPETheta:                     f.RoPETheta,
+		RoPEThetaSWA:                  f.RoPEThetaSWA,
 		RoPEDimCount:                  f.RoPEDimCount,
+		RoPEDimCountSWA:               f.RoPEDimCountSWA,
 		RMSNormEPS:                    f.RMSNormEPS,
 		SlidingWindow:                 f.SlidingWindow,
+		SlidingWindowPattern:          f.SlidingWindowPattern,
+		SharedKVLayers:                f.SharedKVLayers,
+		FinalLogitSoftCap:             f.FinalLogitSoftCap,
+		AttnLogitSoftCap:              f.AttnLogitSoftCap,
+		EmbeddingLengthOut:            f.EmbeddingLengthOut,
+		NonCausal:                     f.NonCausal,
+		PoolingType:                   f.PoolingType,
+		DiffusionCanvasLength:         f.DiffusionCanvasLength,
 		FullAttentionInterval:         f.FullAttentionInterval,
 		SSMConvKernel:                 f.SSMConvKernel,
 		SSMStateSize:                  f.SSMStateSize,
@@ -1200,16 +1296,20 @@ func (f *File) GetModelConfig() ModelConfigValues {
 
 // TokenizerConfigValues holds extracted tokenizer metadata.
 type TokenizerConfigValues struct {
-	Model          string
-	Tokens         []string
-	Scores         []float32
-	TokenTypes     []int32
-	BOSID          int
-	EOSID          int
-	UnknownID      int
-	SeparatorID    int
-	PaddingID      int
-	HuggingFaceJSON string
+	Model             string
+	Tokens            []string
+	Scores            []float32
+	TokenTypes        []int32
+	BOSID             int
+	EOSID             int
+	UnknownID         int
+	SeparatorID       int
+	PaddingID         int
+	AddBOS            bool
+	HasAddBOS         bool
+	AddSpacePrefix    bool
+	HasAddSpacePrefix bool
+	HuggingFaceJSON   string
 }
 
 // GetTokenizerConfig returns the extracted tokenizer configuration.
@@ -1278,6 +1378,14 @@ func (f *File) GetTokenizerConfig() TokenizerConfigValues {
 	}
 	if v, ok := f.Metadata["tokenizer.ggml.padding_token_id"]; ok {
 		cfg.PaddingID = int(v.AsUint32())
+	}
+	if v, ok := f.Metadata["tokenizer.ggml.add_bos_token"]; ok && v.Type == MetaTypeBool {
+		cfg.AddBOS = v.Bool
+		cfg.HasAddBOS = true
+	}
+	if v, ok := f.Metadata["tokenizer.ggml.add_space_prefix"]; ok && v.Type == MetaTypeBool {
+		cfg.AddSpacePrefix = v.Bool
+		cfg.HasAddSpacePrefix = true
 	}
 
 	if v, ok := f.Metadata["tokenizer.huggingface.json"]; ok {

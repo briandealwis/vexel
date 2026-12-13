@@ -228,9 +228,10 @@ type BlockRuntime struct {
 	RoPETheta         float64
 	RoPEDim           int  // Dimensions to rotate (0 = full headDim). For partial RoPE like Phi-2.
 	RoPENeox          bool // NEOX-style RoPE (split pairs: i, i+dim/2) vs LLaMA-style (interleaved: 2i, 2i+1)
-	SlidingWindow       int                // Window size for sliding window attention (0 = infinite/full context)
-	AttentionWindowType AttentionWindowType // Window pattern: Global, Sliding, or Alternating
-	RMSNormEPS        float64
+	SlidingWindow        int                 // Window size for sliding window attention (0 = infinite/full context)
+	AttentionWindowType  AttentionWindowType // Window pattern: Global, Sliding, or Alternating
+	SlidingWindowPattern []bool              // Optional explicit per-layer SWA mask (true = SWA, false = global)
+	RMSNormEPS           float64
 
 	// Architecture-specific config
 	NormType         NormType // RMSNorm (LLaMA) vs LayerNorm (Phi)
@@ -415,9 +416,10 @@ func NewBlockRuntime(b backend.Backend, config ModelConfig) *BlockRuntime {
 		RoPETheta:           config.RoPETheta,
 		RoPEDim:             config.RoPEDim,  // 0 = full headDim (LLaMA), otherwise partial (Phi-2/Qwen3.5)
 		RoPENeox:            config.RoPENeox, // NEOX-style (Phi/Qwen3.5) vs LLaMA-style RoPE
-		SlidingWindow:       config.SlidingWindow,
-		AttentionWindowType: config.AttentionWindowType,
-		RMSNormEPS:          config.RMSNormEPS,
+		SlidingWindow:        config.SlidingWindow,
+		AttentionWindowType:  config.AttentionWindowType,
+		SlidingWindowPattern: config.SlidingWindowPattern,
+		RMSNormEPS:           config.RMSNormEPS,
 		NormType:            config.NormType,
 		MLPType:             config.MLPType,
 		HasBias:             config.HasBias,
@@ -510,6 +512,9 @@ func (b *BlockRuntime) attnScale() float32 {
 func (b *BlockRuntime) useSlidingWindow(layerIdx int) bool {
 	if b.SlidingWindow <= 0 {
 		return false // No window configured
+	}
+	if len(b.SlidingWindowPattern) > layerIdx && layerIdx >= 0 {
+		return b.SlidingWindowPattern[layerIdx]
 	}
 	switch b.AttentionWindowType {
 	case WindowSliding:
@@ -1089,7 +1094,7 @@ func (b *BlockRuntime) ExecuteWithPagedKV(x, scratch tensor.Tensor, pagedCache *
 	}
 	// No sync - operations serialized in command queue
 
-	// 9. Post-FFN norm (Gemma 2): norm after MLP, before residual
+	// 9. Post-FFN norm (Gemma 2 / Gemma 3): norm after MLP, before residual
 	if b.HasPostNorms && !b.PostFFNNorm.DevicePtr().IsNil() {
 		b.backend.RMSNorm(normOutPtr, b.PostFFNNorm.DevicePtr(), normOutPtr, seqLen, hiddenSize, float32(b.RMSNormEPS))
 	}
@@ -2794,8 +2799,9 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 	// Debug harness: capture MLP output
 	capture("mlp", "mlpOut", normOutPtr, seqLen*hiddenSize)
 
-	// 9. Post-FFN norm (Gemma 2): norm after MLP, before residual
+	// 9. Post-FFN norm (Gemma 2 / Gemma 3): norm after MLP, before residual
 	if b.HasPostNorms && !b.PostFFNNorm.DevicePtr().IsNil() {
+		barrier()
 		b.backend.RMSNorm(normOutPtr, b.PostFFNNorm.DevicePtr(), normOutPtr, seqLen, hiddenSize, float32(b.RMSNormEPS))
 	}
 

@@ -109,13 +109,24 @@ type ModelConfig struct {
 	SlidingWindow       int                // Sliding window size for attention (0 = infinite/full context)
 	AttentionWindowType AttentionWindowType // Window pattern: Global (default), Sliding (all layers), Alternating (even=global, odd=sliding)
 
-	// Gemma / Gemma 2 settings
-	EmbedScale            float32   // Embedding scale multiplier (0 or 1 = none; sqrt(HiddenSize) for Gemma/Gemma 2)
-	QueryPreAttnScalar    float32   // Explicit attention scale denominator (0 = HeadDim; e.g. 256 or 144 for Gemma 2)
-	AttentionLogitSoftCap float32   // Attention logit soft-capping value (0 = disabled, typically 50.0 for Gemma 2)
-	FinalLogitSoftCap     float32   // Final output logit soft-capping value (0 = disabled, typically 30.0 for Gemma 2)
-	HasPostNorms          bool      // Apply RMSNorm after attention and MLP (before residual). Gemma 2 only.
-	RoPEFreqScales        []float32 // Per-dimension inverse frequency values for learned/scaled RoPE (nil = use theta-based)
+	// Gemma / Dual-Geometry Attention settings (Gemma 1/2/3/4)
+	EmbedScale               float32   // Embedding scale multiplier (0 or 1 = none; sqrt(HiddenSize) for Gemma 1-4)
+	QueryPreAttnScalar       float32   // Explicit attention scale denominator (0 = HeadDim; 1.0 when V-norm / Q-norm handles scaling)
+	AttentionLogitSoftCap    float32   // Attention logit soft-capping value (0 = disabled, typically 50.0 for Gemma 2)
+	FinalLogitSoftCap        float32   // Final output logit soft-capping value (0 = disabled, typically 30.0 for Gemma 2/4)
+	HasPostNorms             bool      // Apply RMSNorm after attention and MLP (before residual)
+	RoPEFreqScales           []float32 // Per-dimension inverse frequency values for learned/scaled RoPE (nil = use theta-based)
+	RoPEThetaSWA             float64   // Local/SWA RoPE freq base (e.g. Gemma 3/4: 10000 vs global 1000000)
+	HeadDimSWA               int       // SWA head dim when different from global HeadDim (Gemma 4: 256 vs 512)
+	RoPEDimSWA               int       // SWA RoPE dim
+	SlidingWindowPattern     []bool    // Explicit per-layer SWA mask (true = SWA, false = global)
+	NumKVHeadsPerLayer       []int     // Per-layer KV head counts (Gemma 4: [8,8,8,8,8,2,...])
+	IntermediateSizePerLayer []int     // Per-layer FFN intermediate sizes (Gemma 4 E2B double-wide MLP)
+	SharedKVLayers           int       // Trailing layers sharing KV cache from earlier layers (Gemma 4 E2B/E4B)
+	NonCausal                bool      // Bidirectional attention (EmbeddingGemma 2 / DiffusionGemma)
+	EmbeddingLengthOut       int       // Output embedding dimension (EmbeddingGemma 2: 768)
+	PoolingType              int       // Embedding pooling type (1 = mean)
+	DiffusionCanvasLength    int       // Discrete diffusion canvas length (DiffusionGemma: 256)
 
 	// Hybrid full-attention + Gated DeltaNet / SSM settings (Qwen 3.5 / Qwen 4)
 	FullAttentionInterval int    // Full attention every Nth layer (1-indexed: (layer+1)%N == 0); 0 = all full attention
@@ -219,6 +230,82 @@ func (c ModelConfig) IsPLELayer(layerIdx int) bool {
 		}
 	}
 	return false
+}
+
+// HasDualAttn returns true for dual-geometry attention models (e.g., Gemma 4
+// with distinct SWA/global head dims, V-norm, optional KV sharing, parallel MoE, and PLE).
+func (c ModelConfig) HasDualAttn() bool {
+	return c.Architecture == "gemma4"
+}
+
+// HasPerLayerInput returns true when the model uses per-layer token+model input
+// embeddings (Gemma 4 E2B/E4B, EmbeddingGemma 2) rather than Qwen 4 n-gram PLE.
+func (c ModelConfig) HasPerLayerInput() bool {
+	return c.PLEEmbedDim > 0 && !c.HasPLE()
+}
+
+// IsSWALayer reports whether layerIdx uses sliding-window attention.
+func (c ModelConfig) IsSWALayer(layerIdx int) bool {
+	if len(c.SlidingWindowPattern) > layerIdx && layerIdx >= 0 {
+		return c.SlidingWindowPattern[layerIdx]
+	}
+	if c.SlidingWindow <= 0 {
+		return false
+	}
+	switch c.AttentionWindowType {
+	case WindowSliding:
+		return true
+	case WindowAlternating:
+		return layerIdx%2 == 0
+	default:
+		return false
+	}
+}
+
+// LayerHeadDim returns the attention head dimension for layerIdx.
+func (c ModelConfig) LayerHeadDim(layerIdx int) int {
+	if c.HeadDimSWA > 0 && c.IsSWALayer(layerIdx) {
+		return c.HeadDimSWA
+	}
+	return c.EffectiveHeadDim()
+}
+
+// LayerNumKVHeads returns the number of KV heads for layerIdx.
+func (c ModelConfig) LayerNumKVHeads(layerIdx int) int {
+	if len(c.NumKVHeadsPerLayer) > layerIdx && layerIdx >= 0 && c.NumKVHeadsPerLayer[layerIdx] > 0 {
+		return c.NumKVHeadsPerLayer[layerIdx]
+	}
+	return c.NumKeyValueHeads
+}
+
+// LayerIntermediateSize returns the dense FFN intermediate size for layerIdx.
+func (c ModelConfig) LayerIntermediateSize(layerIdx int) int {
+	if len(c.IntermediateSizePerLayer) > layerIdx && layerIdx >= 0 && c.IntermediateSizePerLayer[layerIdx] > 0 {
+		return c.IntermediateSizePerLayer[layerIdx]
+	}
+	return c.IntermediateSize
+}
+
+// LayerKVSource returns the layer index whose KV cache layerIdx reads from.
+// For non-shared layers this equals layerIdx; for trailing KV-shared layers
+// (Gemma 4 E2B/E4B) it points to the last non-shared layer of the same SWA type.
+func (c ModelConfig) LayerKVSource(layerIdx int) int {
+	if c.SharedKVLayers <= 0 {
+		return layerIdx
+	}
+	kvFromStart := c.NumHiddenLayers - c.SharedKVLayers
+	if layerIdx < kvFromStart || kvFromStart < 2 {
+		return layerIdx
+	}
+	if c.IsSWALayer(layerIdx) {
+		return kvFromStart - 2
+	}
+	return kvFromStart - 1
+}
+
+// LayerHasOwnKV reports whether layerIdx computes and stores its own K/V tensors.
+func (c ModelConfig) LayerHasOwnKV(layerIdx int) bool {
+	return c.LayerKVSource(layerIdx) == layerIdx
 }
 
 // MemoryPlan holds the estimated memory usage breakdown.
@@ -583,14 +670,15 @@ func ModelConfigFromGGUF(g gguf.ModelConfigValues) ModelConfig {
 		normType = NormRMSNorm
 		mlpType = MLPGeGLU
 		hasBias = false
+		ropeNeox = true // All Gemma models use NEOX-style RoPE (split-half pairs, matching llama.cpp)
 		if g.HiddenSize > 0 {
 			embedScale = float32(math.Sqrt(float64(g.HiddenSize)))
 		}
-		// Gemma 1 uses LLaMA-style RoPE (interleaved pairs)
 	case "gemma2":
 		normType = NormRMSNorm
 		mlpType = MLPGeGLU
 		hasBias = false
+		ropeNeox = true
 		if g.HiddenSize > 0 {
 			embedScale = float32(math.Sqrt(float64(g.HiddenSize)))
 		}
@@ -598,7 +686,33 @@ func ModelConfigFromGGUF(g gguf.ModelConfigValues) ModelConfig {
 		finalLogitSoftCap = 30.0           // Gemma 2 final logit soft-cap default
 		attnWindowType = WindowAlternating // Even layers=sliding window, odd layers=global (HF/llama.cpp)
 		hasPostNorms = true                // Gemma 2 applies RMSNorm after attn and MLP
-		// Gemma 2 uses LLaMA-style RoPE (interleaved pairs)
+	case "gemma3":
+		normType = NormRMSNorm
+		mlpType = MLPGeGLU
+		hasBias = false
+		ropeNeox = true
+		hasPostNorms = true
+		if g.HiddenSize > 0 {
+			embedScale = float32(math.Sqrt(float64(g.HiddenSize)))
+		}
+		if g.FinalLogitSoftCap > 0 {
+			finalLogitSoftCap = g.FinalLogitSoftCap
+		}
+		if g.AttnLogitSoftCap > 0 {
+			attnLogitSoftCap = g.AttnLogitSoftCap
+		}
+	case "gemma4":
+		normType = NormRMSNorm
+		mlpType = MLPGeGLU
+		hasBias = false
+		ropeNeox = true
+		hasPostNorms = true
+		if g.HiddenSize > 0 {
+			embedScale = float32(math.Sqrt(float64(g.HiddenSize)))
+		}
+		if g.FinalLogitSoftCap > 0 {
+			finalLogitSoftCap = g.FinalLogitSoftCap
+		}
 	case "llama", "mistral", "qwen", "qwen2":
 		// Default LLaMA-family settings
 		normType = NormRMSNorm
@@ -630,19 +744,39 @@ func ModelConfigFromGGUF(g gguf.ModelConfigValues) ModelConfig {
 		intermediateSize = g.ExpertFeedForwardLength
 	}
 
+	slidingWindowPattern := g.SlidingWindowPattern
+	ropeThetaSWA := float64(g.RoPEThetaSWA)
+	if g.Architecture == "gemma3" && g.SlidingWindow > 0 {
+		// Gemma 3 uses 5:1 local-to-global SWA pattern (layers 5, 11, 17... are global)
+		// with local RoPE theta = 10000 and global RoPE theta = 1000000.
+		if len(slidingWindowPattern) == 0 && g.NumLayers > 0 {
+			slidingWindowPattern = make([]bool, g.NumLayers)
+			for i := 0; i < g.NumLayers; i++ {
+				slidingWindowPattern[i] = (i+1)%6 != 0
+			}
+		}
+		if ropeThetaSWA == 0 {
+			ropeThetaSWA = 10000.0
+		}
+	}
+
 	fmt.Printf("[CONFIG] Architecture=%s: NormType=%v, MLPType=%v, HasBias=%v, ParallelResidual=%v, RoPENeox=%v, HeadDim=%d, RoPEDim=%d, EPS=%g\n",
 		g.Architecture, normType, mlpType, hasBias, parallelResidual, ropeNeox, g.KeyLength, g.RoPEDimCount, rmsNormEPS)
 
 	return ModelConfig{
 		HiddenSize:                    g.HiddenSize,
 		IntermediateSize:              intermediateSize,
+		IntermediateSizePerLayer:      g.IntermediateSizePerLayer,
 		NumHiddenLayers:               g.NumLayers,
 		NumAttentionHeads:             g.NumHeads,
 		NumKeyValueHeads:              g.NumKVHeads,
+		NumKVHeadsPerLayer:            g.NumKVHeadsPerLayer,
 		HeadDim:                       g.KeyLength, // 0 falls back to HiddenSize / NumAttentionHeads via EffectiveHeadDim()
+		HeadDimSWA:                    g.KeyLengthSWA,
 		VocabSize:                     g.VocabSize,
 		MaxSeqLen:                     maxSeqLen,
 		RoPETheta:                     ropeTheta,
+		RoPEThetaSWA:                  ropeThetaSWA,
 		RMSNormEPS:                    rmsNormEPS,
 		DType:                         tensor.Float32, // We dequantize to F32 for CPU
 		NormType:                      normType,
@@ -650,13 +784,20 @@ func ModelConfigFromGGUF(g gguf.ModelConfigValues) ModelConfig {
 		HasBias:                       hasBias,
 		ParallelResidual:              parallelResidual,
 		RoPEDim:                       g.RoPEDimCount, // 0 = full headDim, otherwise partial RoPE
+		RoPEDimSWA:                    g.RoPEDimCountSWA,
 		RoPENeox:                      ropeNeox,       // NEOX-style (split) vs LLaMA-style (interleaved) RoPE
 		SlidingWindow:                 g.SlidingWindow,
+		SlidingWindowPattern:          slidingWindowPattern,
+		SharedKVLayers:                g.SharedKVLayers,
 		AttentionWindowType:           attnWindowType,
 		EmbedScale:                    embedScale,
 		AttentionLogitSoftCap:         attnLogitSoftCap,
 		FinalLogitSoftCap:             finalLogitSoftCap,
 		HasPostNorms:                  hasPostNorms,
+		NonCausal:                     g.NonCausal,
+		EmbeddingLengthOut:            g.EmbeddingLengthOut,
+		PoolingType:                   g.PoolingType,
+		DiffusionCanvasLength:         g.DiffusionCanvasLength,
 		FullAttentionInterval:         g.FullAttentionInterval,
 		RecurrentLayers:               g.RecurrentLayers,
 		SSMConvKernel:                 g.SSMConvKernel,

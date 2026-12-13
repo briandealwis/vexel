@@ -73,6 +73,9 @@ func NewModelRuntime(b backend.Backend, ctx *memory.InferenceContext, cache *kv.
 	for i := range layers {
 		layers[i] = NewBlockRuntime(b, config)
 		layers[i].IsPLE = config.IsPLELayer(i)
+		if config.IsSWALayer(i) && config.RoPEThetaSWA > 0 {
+			layers[i].RoPETheta = config.RoPEThetaSWA
+		}
 		if i < len(config.CompressRatios) {
 			layers[i].CompressRatio = config.CompressRatios[i]
 		}

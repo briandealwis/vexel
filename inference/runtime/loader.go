@@ -634,6 +634,18 @@ func (m *ModelRuntime) requiredTensorNames(loader *gguf.TensorLoader) []string {
 					names = append(names, prefix+"post_attention_layernorm.weight")
 				}
 			}
+			if m.config.HasPostNorms {
+				if has(gp + "post_attention_norm.weight") {
+					names = append(names, gp+"post_attention_norm.weight")
+				} else if has(gp + "attn_post_norm.weight") {
+					names = append(names, gp+"attn_post_norm.weight")
+				}
+				if has(gp + "post_ffw_norm.weight") {
+					names = append(names, gp+"post_ffw_norm.weight")
+				} else if has(gp + "ffn_post_norm.weight") {
+					names = append(names, gp+"ffn_post_norm.weight")
+				}
+			}
 		}
 
 		// 2. Token mixer: Gated DeltaNet / SSM vs Full / Combined-QKV Attention
@@ -1507,10 +1519,10 @@ func (m *ModelRuntime) mapTensor(name string, t tensor.Tensor) {
 	case "post_attention_layernorm.bias", "ffn_norm.bias":
 		layer.FFNNormBias = t
 
-	// Post-norm weights (Gemma 2): applied after attention/MLP, before residual
-	case "attn_post_norm.weight":
+	// Post-norm weights (Gemma 2 / Gemma 3 / Gemma 4): applied after attention/MLP, before residual
+	case "attn_post_norm.weight", "post_attention_norm.weight":
 		layer.PostAttnNorm = t
-	case "ffn_post_norm.weight":
+	case "ffn_post_norm.weight", "post_ffw_norm.weight":
 		layer.PostFFNNorm = t
 
 	// Qwen 4 (qwen4exp) merged DeltaNet weights

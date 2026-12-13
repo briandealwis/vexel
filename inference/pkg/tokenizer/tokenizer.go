@@ -19,9 +19,10 @@ type Tokenizer struct {
 	bos           int              // Beginning of sequence token
 	eos           int              // Primary end of sequence token
 	stopTokens    map[int]struct{} // Optional additional stop token IDs (e.g. <|eot_id|>, <|im_end|>)
-	addBos        bool             // Whether to add BOS token to prompts (false for Phi-2, GPT-2, Qwen2/3)
-	specialTokens []string // Special tokens to match before BPE (longest first)
-	useByteLevel  bool     // Whether to use ByteLevel BPE (spaces -> Ġ)
+	addBos         bool             // Whether to add BOS token to prompts (false for Phi-2, GPT-2, Qwen2/3)
+	noSpacePrefix  bool             // When true, don't prepend SentencePiece ▁ at start of input (Gemma 2/3/4)
+	specialTokens  []string         // Special tokens to match before BPE (longest first)
+	useByteLevel   bool             // Whether to use ByteLevel BPE (spaces -> Ġ)
 }
 
 // Load loads a tokenizer from a file (tokenizer.json).
@@ -42,6 +43,7 @@ type Config struct {
 	BOS           int
 	EOS           int
 	AddBOS        bool
+	NoSpacePrefix bool
 	SpecialTokens []string
 	UseByteLevel  bool
 }
@@ -110,6 +112,7 @@ func New(cfg Config) *Tokenizer {
 		bos:           cfg.BOS,
 		eos:           cfg.EOS,
 		addBos:        cfg.AddBOS,
+		noSpacePrefix: cfg.NoSpacePrefix,
 		specialTokens: specialTokens,
 		useByteLevel:  cfg.UseByteLevel,
 	}
@@ -358,7 +361,7 @@ func (t *Tokenizer) encodeSegment(text string, atWordBoundary bool, isAbsoluteSt
 			}
 
 			startsWithNewline := len(remaining) > 0 && remaining[0] == '\n'
-			skipSpacePrefix := startsWithNewline || (isAbsoluteStart && startsWithSpecialChar)
+			skipSpacePrefix := t.noSpacePrefix || startsWithNewline || (isAbsoluteStart && startsWithSpecialChar)
 			if bestID < 0 && isStart && !hasLeadingSpace && !skipSpacePrefix {
 				prefixed := spaceChar + remaining
 				foundPrefixed := false

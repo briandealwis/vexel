@@ -47,7 +47,7 @@ func FromGGUF(gf *gguf.File) (*Tokenizer, error) {
 	case "gpt2":
 		addBos = false
 		useByteLevel = true
-	case "llama":
+	case "llama", "gemma4":
 		addBos = true
 		useByteLevel = false
 	case "phi2":
@@ -63,13 +63,33 @@ func FromGGUF(gf *gguf.File) (*Tokenizer, error) {
 		useByteLevel = true
 	}
 
-	return New(Config{
+	if cfg.HasAddBOS {
+		addBos = cfg.AddBOS
+	}
+	noSpacePrefix := cfg.HasAddSpacePrefix && !cfg.AddSpacePrefix
+
+	tok := New(Config{
 		Vocab:         vocab,
 		IDSlice:       cfg.Tokens,
 		BOS:           cfg.BOSID,
 		EOS:           cfg.EOSID,
 		AddBOS:        addBos,
+		NoSpacePrefix: noSpacePrefix,
 		SpecialTokens: specialTokens,
 		UseByteLevel:  useByteLevel,
-	}), nil
+	})
+
+	// Register additional turn-end stop tokens for Gemma 2/3/4 IT models if present.
+	if strings.HasPrefix(modelCfg.Architecture, "gemma") || modelCfg.Architecture == "diffusion-gemma" {
+		stops := []int{cfg.EOSID}
+		for _, s := range []string{"<end_of_turn>", "<turn|>"} {
+			if id, ok := vocab[s]; ok && id != cfg.EOSID {
+				stops = append(stops, id)
+			}
+		}
+		if len(stops) > 1 {
+			tok.SetStopTokens(stops)
+		}
+	}
+	return tok, nil
 }
