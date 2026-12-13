@@ -83,7 +83,7 @@ func TestSpeculativeConfigInSchedulerConfig(t *testing.T) {
 
 func TestSpeculativeSchedulerAdaptiveWiring(t *testing.T) {
 	t.Run("adaptive_initialized_from_spec_config", func(t *testing.T) {
-		// Construct a SpeculativeScheduler manually to verify adaptive field
+		// Construct a DraftModelSpeculator manually to verify adaptive field
 		specConfig := SpeculativeConfig{NumDraftTokens: 6}
 		adaptiveCfg := AdaptiveConfig{
 			InitialDraftTokens: specConfig.NumDraftTokens,
@@ -93,13 +93,13 @@ func TestSpeculativeSchedulerAdaptiveWiring(t *testing.T) {
 			IncreaseThreshold:  0.80,
 			DecreaseThreshold:  0.40,
 		}
-		ss := &SpeculativeScheduler{
+		ds := &DraftModelSpeculator{
 			specConfig: specConfig,
 			adaptive:   NewAdaptiveDraftLength(adaptiveCfg),
 		}
 
-		if ss.adaptive.NumDraftTokens() != 6 {
-			t.Errorf("adaptive initial = %d, want 6", ss.adaptive.NumDraftTokens())
+		if ds.adaptive.NumDraftTokens() != 6 {
+			t.Errorf("adaptive initial = %d, want 6", ds.adaptive.NumDraftTokens())
 		}
 	})
 

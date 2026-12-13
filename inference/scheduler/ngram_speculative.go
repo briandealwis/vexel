@@ -1,7 +1,7 @@
 package scheduler
 
 import (
-	"context"
+	"sync"
 	"time"
 
 	"vexel/inference/pkg/tokenizer"
@@ -87,103 +87,50 @@ func (d *NGramDrafter) Draft(history []int, limit int) []int {
 	return nil
 }
 
-// NGramSpeculativeScheduler wraps Scheduler with zero-extra-model prompt-lookup
-// and rolling n-gram speculative decoding. When no n-gram match exists, it falls
-// back directly to standard M=1 decode with zero overhead.
-type NGramSpeculativeScheduler struct {
-	*Scheduler
-
-	drafter     *NGramDrafter
-	specMetrics SpeculativeMetrics
+// NGramSpeculator implements Speculator using zero-extra-model prompt-lookup
+// and rolling n-gram matching. When no n-gram match exists, it returns
+// handled=false so Scheduler falls back to standard M=1 decode with zero overhead.
+type NGramSpeculator struct {
+	mu      sync.Mutex
+	drafter *NGramDrafter
+	metrics SpeculativeMetrics
 }
 
-// NewNGramSpeculativeScheduler creates a lossless n-gram speculative scheduler.
-func NewNGramSpeculativeScheduler(
-	target *runtime.ModelRuntime,
-	tok *tokenizer.Tokenizer,
-	config Config,
-	maxDraft int,
-) (*NGramSpeculativeScheduler, error) {
-	base, err := NewScheduler(target, tok, config)
-	if err != nil {
-		return nil, err
-	}
+var _ Speculator = (*NGramSpeculator)(nil)
+
+// NewNGramSpeculator creates a lossless n-gram prompt-lookup Speculator.
+func NewNGramSpeculator(maxDraft int) *NGramSpeculator {
 	if maxDraft <= 0 {
 		maxDraft = 6
 	}
-	return &NGramSpeculativeScheduler{
-		Scheduler: base,
-		drafter:   NewNGramDrafter(2, 4, maxDraft),
-	}, nil
-}
-
-// Run starts the n-gram speculative scheduler loop.
-func (ns *NGramSpeculativeScheduler) Run(ctx context.Context) error {
-	ticker := time.NewTicker(1 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ns.signal:
-			if err := ns.step(ctx); err != nil {
-				return err
-			}
-			if ns.SequenceCount() > 0 {
-				ns.wakeUp()
-			}
-		case <-ticker.C:
-			if ns.SequenceCount() > 0 {
-				if err := ns.step(ctx); err != nil {
-					return err
-				}
-			}
-		}
+	return &NGramSpeculator{
+		drafter: NewNGramDrafter(2, 4, maxDraft),
 	}
 }
 
-func (ns *NGramSpeculativeScheduler) step(ctx context.Context) error {
-	ready := ns.collectReady()
+func (ns *NGramSpeculator) Name() string { return "ngram_lookup" }
 
-	ns.mu.Lock()
-	ns.metrics.ActiveSequences = len(ns.sequences)
-	ns.mu.Unlock()
-
-	batch := ns.formBatches(ready)
-	if len(batch) == 0 {
-		return nil
-	}
-
-	// Use n-gram speculative decode for single-sequence greedy GPU KV cache path
-	if len(batch) == 1 && ns.runtime.GPUKVCache() != nil && ns.config.SamplerConfig.Temperature == 0 {
-		return ns.runNGramDecodeStep(ctx, batch)
-	}
-	return ns.runDecodeStep(ctx, batch)
+func (ns *NGramSpeculator) CanHandle(s *Scheduler) bool {
+	return s.config.SamplerConfig.Temperature == 0
 }
 
-func (ns *NGramSpeculativeScheduler) runNGramDecodeStep(ctx context.Context, batch []*Sequence) error {
-	seq := batch[0]
+func (ns *NGramSpeculator) Prefill(*Scheduler, *Sequence) (bool, error) {
+	// Standard GPU prefill handles everything; no auxiliary state needed.
+	return false, nil
+}
 
-	// Prefill first
-	if seq.State() == StatePending && len(seq.PromptTokens()) > 0 && !seq.IsPrefillComplete() {
-		return ns.runGPUPrefill(seq)
-	}
-	if seq.State() != StateDecoding && !(seq.State() == StatePending && seq.IsPrefillComplete()) {
-		return nil
-	}
-
+func (ns *NGramSpeculator) Step(s *Scheduler, seq *Sequence) (bool, error) {
 	inputToken, pos, hasMore := seq.NextInputToken()
 	if !hasMore {
-		return ns.runDecodeStep(ctx, batch)
+		return false, nil
 	}
 
 	// Respect remaining max-tokens budget
 	remaining := ns.drafter.maxDraft
-	if ns.config.MaxTokens > 0 {
-		remBudget := ns.config.MaxTokens - len(seq.GeneratedTokens()) - 1
+	if s.config.MaxTokens > 0 {
+		remBudget := s.config.MaxTokens - len(seq.GeneratedTokens()) - 1
 		if remBudget <= 0 {
-			return ns.runDecodeStep(ctx, batch)
+			return false, nil
 		}
 		if remaining > remBudget {
 			remaining = remBudget
@@ -199,11 +146,15 @@ func (ns *NGramSpeculativeScheduler) runNGramDecodeStep(ctx context.Context, bat
 
 	draftStart := time.Now()
 	draftTokens := ns.drafter.Draft(history, remaining)
-	ns.specMetrics.DraftTime += time.Since(draftStart)
+	draftDur := time.Since(draftStart)
+
+	ns.mu.Lock()
+	ns.metrics.DraftTime += draftDur
+	ns.mu.Unlock()
 
 	if len(draftTokens) == 0 {
 		// No n-gram match: fall back to standard M=1 decode (zero wasted verify cost)
-		return ns.runDecodeStep(ctx, batch)
+		return false, nil
 	}
 
 	verifyTokens := make([]int, 1+len(draftTokens))
@@ -211,15 +162,11 @@ func (ns *NGramSpeculativeScheduler) runNGramDecodeStep(ctx context.Context, bat
 	copy(verifyTokens[1:], draftTokens)
 
 	startTime := time.Now()
-	targetTokens, err := ns.runtime.VerifySpeculativeGreedy(verifyTokens, pos)
+	targetTokens, err := s.runtime.VerifySpeculativeGreedy(verifyTokens, pos)
 	if err != nil {
-		return ns.runDecodeStep(ctx, batch)
+		return false, nil
 	}
 	verifyDur := time.Since(startTime)
-
-	ns.specMetrics.VerificationSteps++
-	ns.specMetrics.DraftTokensGenerated += len(draftTokens)
-	ns.specMetrics.VerifyTime += verifyDur
 
 	numAccepted := 0
 	var finalToken int
@@ -240,40 +187,49 @@ func (ns *NGramSpeculativeScheduler) runNGramDecodeStep(ctx context.Context, bat
 	if matchedAll && len(draftTokens) < len(targetTokens) {
 		finalToken = targetTokens[len(draftTokens)]
 	}
-	ns.specMetrics.DraftTokensAccepted += numAccepted
 
-	// Commit KV cache + DeltaNet recurrent checkpoints cleanly in O(1) GPU copy
+	ns.mu.Lock()
+	ns.metrics.VerificationSteps++
+	ns.metrics.DraftTokensGenerated += len(draftTokens)
+	ns.metrics.DraftTokensAccepted += numAccepted
+	ns.metrics.VerifyTime += verifyDur
+	ns.mu.Unlock()
+
+	// Commit KV cache + recurrent checkpoints cleanly in O(1) GPU copy
 	newLen := pos + 1 + numAccepted
-	ns.runtime.CommitSpeculative(numAccepted, len(verifyTokens), newLen)
+	s.runtime.CommitSpeculative(numAccepted, len(verifyTokens), newLen)
 
 	acceptedTokens := make([]int, 0, numAccepted+1)
 	acceptedTokens = append(acceptedTokens, draftTokens[:numAccepted]...)
 	acceptedTokens = append(acceptedTokens, finalToken)
 
-	// Check stop tokens via ns.isStopToken
-
-	emitted := 0
-	for _, tokenID := range acceptedTokens {
-		seq.AdvancePosition()
-		if seq.State() == StatePending {
-			seq.SetState(StateDecoding)
-		}
-		emitted++
-		if ns.emitGeneratedToken(seq, tokenID) {
-			break
-		}
-	}
-
-	ns.mu.Lock()
-	ns.metrics.TotalTokens += emitted
-	ns.metrics.DecodeTokens += emitted
-	ns.metrics.DecodeTime += verifyDur
-	ns.mu.Unlock()
-
-	return nil
+	s.emitSpeculativeTokens(seq, acceptedTokens, verifyDur)
+	return true, nil
 }
 
-// SpecMetrics returns the current n-gram speculative decoding metrics.
-func (ns *NGramSpeculativeScheduler) SpecMetrics() SpeculativeMetrics {
-	return ns.specMetrics
+func (ns *NGramSpeculator) Metrics() SpeculativeMetrics {
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	return ns.metrics
+}
+
+// NGramSpeculativeScheduler is a convenience wrapper around Scheduler configured with
+// an NGramSpeculator. It inherits Scheduler.Run() directly.
+type NGramSpeculativeScheduler struct {
+	*Scheduler
+}
+
+// NewNGramSpeculativeScheduler creates a lossless n-gram speculative scheduler.
+func NewNGramSpeculativeScheduler(
+	target *runtime.ModelRuntime,
+	tok *tokenizer.Tokenizer,
+	config Config,
+	maxDraft int,
+) (*NGramSpeculativeScheduler, error) {
+	base, err := NewScheduler(target, tok, config)
+	if err != nil {
+		return nil, err
+	}
+	base.SetSpeculator(NewNGramSpeculator(maxDraft))
+	return &NGramSpeculativeScheduler{Scheduler: base}, nil
 }

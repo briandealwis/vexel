@@ -73,14 +73,15 @@ func (m SchedulerMetrics) AverageTTFT() time.Duration {
 //   - KV cache management (via PagedKVCache or simple GPU cache).
 //   - Metrics tracking (throughput, latency).
 type Scheduler struct {
-	mu        sync.RWMutex
-	runtime   *runtime.ModelRuntime
-	tokenizer *tokenizer.Tokenizer
-	sampler   *sampler.Sampler
-	config    Config
-	sequences map[SequenceID]*Sequence
-	metrics   SchedulerMetrics
-	signal    chan struct{} // Event channel to wake up the scheduler loop
+	mu         sync.RWMutex
+	runtime    *runtime.ModelRuntime
+	tokenizer  *tokenizer.Tokenizer
+	sampler    *sampler.Sampler
+	config     Config
+	sequences  map[SequenceID]*Sequence
+	metrics    SchedulerMetrics
+	speculator Speculator
+	signal     chan struct{} // Event channel to wake up the scheduler loop
 }
 
 // NewScheduler creates a new Scheduler instance.
@@ -108,6 +109,64 @@ func NewScheduler(rt *runtime.ModelRuntime, tok *tokenizer.Tokenizer, config Con
 		sequences: make(map[SequenceID]*Sequence),
 		signal:    make(chan struct{}, 1), // Buffered channel for non-blocking signals
 	}, nil
+}
+
+// SetSpeculator attaches a speculative decoding strategy to this scheduler.
+// Pass nil to disable speculation and revert to standard decoding.
+func (s *Scheduler) SetSpeculator(spec Speculator) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.speculator = spec
+}
+
+// HasSpeculator reports whether a speculative decoding strategy is attached.
+func (s *Scheduler) HasSpeculator() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.speculator != nil
+}
+
+// SpecMetrics returns metrics from the attached Speculator, or zero metrics if none.
+func (s *Scheduler) SpecMetrics() SpeculativeMetrics {
+	s.mu.RLock()
+	spec := s.speculator
+	s.mu.RUnlock()
+	if spec == nil {
+		return SpeculativeMetrics{}
+	}
+	return spec.Metrics()
+}
+
+// emitSpeculativeTokens advances seq, emits accepted+bonus tokens using Scheduler's
+// unified stop-token/TTFT/MaxTokens semantics, and updates decode throughput metrics.
+func (s *Scheduler) emitSpeculativeTokens(seq *Sequence, tokens []int, decodeDur time.Duration) (emitted int, finished bool) {
+	for _, tokenID := range tokens {
+		seq.AdvancePosition()
+		if seq.State() == StatePending {
+			seq.SetState(StateDecoding)
+		}
+		emitted++
+		if s.emitGeneratedToken(seq, tokenID) {
+			finished = true
+			break
+		}
+	}
+	s.mu.Lock()
+	s.metrics.TotalTokens += emitted
+	s.metrics.DecodeTokens += emitted
+	s.metrics.DecodeTime += decodeDur
+	s.mu.Unlock()
+	return emitted, finished
+}
+
+func (s *Scheduler) failBatch(batch []*Sequence, err error) {
+	log.Printf("[scheduler] step error (failing %d sequence(s)): %v", len(batch), err)
+	for _, seq := range batch {
+		if seq.State() != StateFinished {
+			seq.SetState(StateFinished)
+			seq.Close()
+		}
+	}
 }
 
 // wakeUp triggers the scheduler loop to run a step immediately.
@@ -224,16 +283,37 @@ func (s *Scheduler) step(ctx context.Context) error {
 		return nil
 	}
 
-	// 3. Run DecodeStep — isolate errors per batch so a single failing sequence
-	// fails cleanly instead of crashing the scheduler loop and hanging /stream.
-	if err := s.runDecodeStep(ctx, batch); err != nil {
-		log.Printf("[scheduler] step error (failing %d sequence(s)): %v", len(batch), err)
-		for _, seq := range batch {
-			if seq.State() != StateFinished {
-				seq.SetState(StateFinished)
-				seq.Close()
+	// 3. Run speculative or standard decode step — isolate errors per batch so a single
+	// failing sequence fails cleanly instead of crashing the scheduler loop and hanging /stream.
+	s.mu.RLock()
+	spec := s.speculator
+	s.mu.RUnlock()
+
+	if spec != nil && len(batch) == 1 && s.runtime.GPUKVCache() != nil && spec.CanHandle(s) {
+		seq := batch[0]
+		if seq.State() == StatePending && len(seq.PromptTokens()) > 0 && !seq.IsPrefillComplete() {
+			handled, err := spec.Prefill(s, seq)
+			if err != nil {
+				s.failBatch(batch, err)
+				return nil
+			}
+			if handled {
+				return nil
+			}
+		} else if seq.State() == StateDecoding || (seq.State() == StatePending && seq.IsPrefillComplete()) {
+			handled, err := spec.Step(s, seq)
+			if err != nil {
+				s.failBatch(batch, err)
+				return nil
+			}
+			if handled {
+				return nil
 			}
 		}
+	}
+
+	if err := s.runDecodeStep(ctx, batch); err != nil {
+		s.failBatch(batch, err)
 		return nil
 	}
 

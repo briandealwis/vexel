@@ -331,6 +331,8 @@ func loadDraftModel(draftPath string, gpuBackend *metal.Backend, targetMaxSeqLen
 		return nil, nil, fmt.Errorf("copy draft weights: %w", err)
 	}
 	draft.CreateGPUKVCache(maxContextLen)
+	draft.SetupRoPEFreqs()
+	draft.PrewarmBackend()
 	if os.Getenv("VEXEL_NO_SCRATCH") != "1" && !draftCfg.UsesPooledIntermediates() {
 		draftScratchBytes := draftCfg.BlockScratchBytes(32) + 32*256
 		if err := draftBackend.InitScratch(int(draftScratchBytes)); err != nil {
@@ -339,6 +341,85 @@ func loadDraftModel(draftPath string, gpuBackend *metal.Backend, targetMaxSeqLen
 	}
 
 	return draft, draftBackend, nil
+}
+
+// configureSpeculator attaches the appropriate speculative decoding strategy
+// (external --draft-model, native model-bundled BlockDrafter, or zero-weight
+// n-gram prompt lookup) to sched. The returned cleanup func releases any child
+// Metal backends/drafters and MUST be deferred before closing the parent gpuBackend.
+func configureSpeculator(
+	sched *scheduler.Scheduler,
+	model *runtime.ModelRuntime,
+	gpuBackend *metal.Backend,
+	globals GlobalFlags,
+	samplerCfg sampler.Config,
+	enableSpeculative bool,
+	maxTokens int,
+) (cleanup func(), err error) {
+	noop := func() {}
+	if globals.DraftModel != "" {
+		targetCtx := 4096
+		if c := model.GPUKVCache(); c != nil {
+			targetCtx = c.MaxSeqLen()
+		}
+		draft, draftBackend, err := loadDraftModel(globals.DraftModel, gpuBackend, targetCtx, maxTokens, globals.Verbose)
+		if err != nil {
+			return noop, fmt.Errorf("load draft model: %w", err)
+		}
+		specConfig := scheduler.DefaultSpeculativeConfig()
+		samp := sampler.New(samplerCfg, time.Now().UnixNano())
+		spec, err := scheduler.NewDraftModelSpeculator(model, draft, samp, specConfig)
+		if err != nil {
+			draft.Close()
+			draftBackend.Close()
+			return noop, fmt.Errorf("create draft model speculator: %w", err)
+		}
+		sched.SetSpeculator(spec)
+		if globals.Verbose > 0 {
+			log.Printf("Using speculative decoding with draft model: %s", globals.DraftModel)
+		}
+		return func() {
+			draft.Close()
+			draftBackend.Close()
+		}, nil
+	}
+
+	if enableSpeculative {
+		maxSeqLen := 4096
+		if c := model.GPUKVCache(); c != nil && c.MaxSeqLen() > maxSeqLen {
+			maxSeqLen = c.MaxSeqLen()
+		}
+		if maxTokens+1024 > maxSeqLen {
+			maxSeqLen = maxTokens + 1024
+		}
+		drafter, hasNative, err := runtime.LoadNativeDrafter(model, globals.Model, maxSeqLen)
+		if err != nil {
+			return noop, fmt.Errorf("load native drafter: %w", err)
+		}
+		if hasNative {
+			if cache := model.GPUKVCache(); cache != nil {
+				cache.EnableSpeculativeCheckpoints(drafter.BlockSize())
+			}
+			spec, err := scheduler.NewBlockDrafterSpeculator(drafter)
+			if err != nil {
+				drafter.Close()
+				return noop, fmt.Errorf("create block drafter speculator: %w", err)
+			}
+			sched.SetSpeculator(spec)
+			if globals.Verbose > 0 {
+				log.Printf("Using lossless %s speculative decoding (block=%d, gamma=%d)", drafter.Name(), drafter.BlockSize(), drafter.Gamma())
+			}
+			return drafter.Close, nil
+		}
+
+		sched.SetSpeculator(scheduler.NewNGramSpeculator(6))
+		if globals.Verbose > 0 {
+			log.Printf("Using lossless n-gram / prompt-lookup speculative decoding")
+		}
+		return noop, nil
+	}
+
+	return noop, nil
 }
 
 // runServe starts the HTTP inference server.
@@ -365,40 +446,18 @@ func runServe(globals GlobalFlags, args []string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	var baseSched *scheduler.Scheduler
-	var runFunc func(context.Context) error
-
-	// Use speculative scheduling if a draft model is provided
-	if globals.DraftModel != "" {
-		targetCtx := 4096
-		if c := model.GPUKVCache(); c != nil {
-			targetCtx = c.MaxSeqLen()
-		}
-		draft, draftBackend, err := loadDraftModel(globals.DraftModel, gpuBackend, targetCtx, sf.MaxTokens, globals.Verbose)
-		if err != nil {
-			return fmt.Errorf("load draft model: %w", err)
-		}
-		defer draft.Close()
-		defer draftBackend.Close()
-		specConfig := scheduler.DefaultSpeculativeConfig()
-		ss, err := scheduler.NewSpeculativeScheduler(model, draft, tok, schedConfig, specConfig)
-		if err != nil {
-			return fmt.Errorf("create speculative scheduler: %w", err)
-		}
-		log.Printf("Using speculative decoding with draft model: %s", globals.DraftModel)
-		baseSched = ss.Scheduler
-		runFunc = ss.Run
-	} else {
-		sched, err := scheduler.NewScheduler(model, tok, schedConfig)
-		if err != nil {
-			return fmt.Errorf("create scheduler: %w", err)
-		}
-		baseSched = sched
-		runFunc = sched.Run
+	sched, err := scheduler.NewScheduler(model, tok, schedConfig)
+	if err != nil {
+		return fmt.Errorf("create scheduler: %w", err)
 	}
+	specCleanup, err := configureSpeculator(sched, model, gpuBackend, globals, schedConfig.SamplerConfig, globals.Speculative, sf.MaxTokens)
+	if err != nil {
+		return err
+	}
+	defer specCleanup()
 
 	go func() {
-		if err := runFunc(ctx); err != nil {
+		if err := sched.Run(ctx); err != nil {
 			log.Printf("Scheduler stopped: %v", err)
 		}
 	}()
@@ -406,7 +465,7 @@ func runServe(globals GlobalFlags, args []string) error {
 	srvCfg := serve.Config{
 		RequestTimeout: time.Duration(sf.RequestTimeout) * time.Second,
 	}
-	srv := serve.NewServerWithConfig(baseSched, srvCfg)
+	srv := serve.NewServerWithConfig(sched, srvCfg)
 	addr := fmt.Sprintf(":%d", sf.Port)
 	httpServer := &http.Server{Addr: addr, Handler: srv}
 
@@ -461,82 +520,18 @@ func runGenerate(globals GlobalFlags, args []string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	var baseSched *scheduler.Scheduler
-	var runFunc func(context.Context) error
-	var specMetricsFn func() scheduler.SpeculativeMetrics
-
-	if globals.DraftModel != "" {
-		targetCtx := 4096
-		if c := model.GPUKVCache(); c != nil {
-			targetCtx = c.MaxSeqLen()
-		}
-		draft, draftBackend, err := loadDraftModel(globals.DraftModel, gpuBackend, targetCtx, gf.MaxTokens, globals.Verbose)
-		if err != nil {
-			return fmt.Errorf("load draft model: %w", err)
-		}
-		defer draft.Close()
-		defer draftBackend.Close()
-		specConfig := scheduler.DefaultSpeculativeConfig()
-		ss, err := scheduler.NewSpeculativeScheduler(model, draft, tok, schedConfig, specConfig)
-		if err != nil {
-			return fmt.Errorf("create speculative scheduler: %w", err)
-		}
-		if globals.Verbose > 0 {
-			log.Printf("Using speculative decoding with draft model: %s", globals.DraftModel)
-		}
-		baseSched = ss.Scheduler
-		runFunc = ss.Run
-		specMetricsFn = ss.SpecMetrics
-	} else if globals.Speculative || gf.Speculative {
-		maxSeqLen := 4096
-		if c := model.GPUKVCache(); c != nil && c.MaxSeqLen() > maxSeqLen {
-			maxSeqLen = c.MaxSeqLen()
-		}
-		if gf.MaxTokens+1024 > maxSeqLen {
-			maxSeqLen = gf.MaxTokens + 1024
-		}
-		drafter, hasNative, err := runtime.LoadNativeDrafter(model, globals.Model, maxSeqLen)
-		if err != nil {
-			return fmt.Errorf("load native drafter: %w", err)
-		}
-		if hasNative {
-			defer drafter.Close()
-			if cache := model.GPUKVCache(); cache != nil {
-				cache.EnableSpeculativeCheckpoints(drafter.BlockSize())
-			}
-			bs, err := scheduler.NewBlockSpeculativeScheduler(model, drafter, tok, schedConfig)
-			if err != nil {
-				return fmt.Errorf("create block speculative scheduler: %w", err)
-			}
-			if globals.Verbose > 0 {
-				log.Printf("Using lossless %s speculative decoding (block=%d, gamma=%d)", drafter.Name(), drafter.BlockSize(), drafter.Gamma())
-			}
-			baseSched = bs.Scheduler
-			runFunc = bs.Run
-			specMetricsFn = bs.SpecMetrics
-		} else {
-			ns, err := scheduler.NewNGramSpeculativeScheduler(model, tok, schedConfig, 6)
-			if err != nil {
-				return fmt.Errorf("create n-gram speculative scheduler: %w", err)
-			}
-			if globals.Verbose > 0 {
-				log.Printf("Using lossless n-gram / prompt-lookup speculative decoding")
-			}
-			baseSched = ns.Scheduler
-			runFunc = ns.Run
-			specMetricsFn = ns.SpecMetrics
-		}
-	} else {
-		sched, err := scheduler.NewScheduler(model, tok, schedConfig)
-		if err != nil {
-			return fmt.Errorf("create scheduler: %w", err)
-		}
-		baseSched = sched
-		runFunc = sched.Run
+	sched, err := scheduler.NewScheduler(model, tok, schedConfig)
+	if err != nil {
+		return fmt.Errorf("create scheduler: %w", err)
 	}
+	specCleanup, err := configureSpeculator(sched, model, gpuBackend, globals, samplerCfg, globals.Speculative || gf.Speculative, gf.MaxTokens)
+	if err != nil {
+		return err
+	}
+	defer specCleanup()
 
 	go func() {
-		if err := runFunc(ctx); err != nil && err != context.Canceled {
+		if err := sched.Run(ctx); err != nil && err != context.Canceled {
 			log.Printf("Scheduler stopped: %v", err)
 		}
 	}()
@@ -544,7 +539,7 @@ func runGenerate(globals GlobalFlags, args []string) error {
 	genStart := time.Now()
 	seqID := scheduler.SequenceID(1)
 	seq := scheduler.NewSequence(seqID, gf.Prompt)
-	baseSched.AddSequence(seq)
+	sched.AddSequence(seq)
 
 	var observedTTFT time.Duration
 	tokenCount := 0
@@ -564,12 +559,12 @@ func runGenerate(globals GlobalFlags, args []string) error {
 	}
 
 	if globals.Stats || gf.Stats || globals.Verbose > 0 {
-		m := baseSched.Metrics()
+		m := sched.Metrics()
 		totalDuration := time.Since(totalStart)
 		ttft := resolveTTFT(seq.TTFT(), observedTTFT, m.LastTTFT)
 		fmt.Fprintln(os.Stderr, formatStatsLine(loadDuration, ttft, totalDuration, m))
-		if specMetricsFn != nil {
-			fmt.Fprintln(os.Stderr, formatSpecStatsLine(specMetricsFn()))
+		if sched.HasSpeculator() {
+			fmt.Fprintln(os.Stderr, formatSpecStatsLine(sched.SpecMetrics()))
 		}
 	}
 
@@ -595,15 +590,21 @@ func runChat(globals GlobalFlags, args []string) error {
 	defer model.Close()
 	defer gpuBackend.Close()
 
+	chatSamplerCfg := sampler.DefaultConfig()
 	sched, err := scheduler.NewScheduler(model, tok, scheduler.Config{
 		MaxBatchSize:  1,
 		MaxSequences:  1,
 		MaxTokens:     256,
-		SamplerConfig: sampler.DefaultConfig(),
+		SamplerConfig: chatSamplerCfg,
 	})
 	if err != nil {
 		return fmt.Errorf("create scheduler: %w", err)
 	}
+	specCleanup, err := configureSpeculator(sched, model, gpuBackend, globals, chatSamplerCfg, globals.Speculative, 256)
+	if err != nil {
+		return err
+	}
+	defer specCleanup()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

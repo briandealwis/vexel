@@ -1,10 +1,10 @@
 package scheduler
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 
 	"vexel/inference/pkg/tokenizer"
@@ -20,33 +20,25 @@ type blockSpecSeqState struct {
 	initialized    bool
 }
 
-// BlockSpeculativeScheduler executes lossless speculative decoding with any native
-// target-coupled BlockDrafter (such as DSpark/DFlare MTP, EAGLE, or multi-token
-// prediction heads). For greedy decoding (Temperature == 0) it runs single-batch
-// GPU drafting + multi-token target verification with O(1) GPU KV/recurrent rollback
-// and adaptive verification width.
-type BlockSpeculativeScheduler struct {
-	*Scheduler
-
-	drafter     runtime.BlockDrafter
-	specMetrics SpeculativeMetrics
-	seqState    map[SequenceID]*blockSpecSeqState
-	fixedK      int // optional VEXEL_MTP_K / VEXEL_BLOCK_SPEC_K override (0 = adaptive)
+// BlockDrafterSpeculator implements Speculator for any native target-coupled
+// BlockDrafter (such as DSpark/DFlare MTP, EAGLE, or multi-token prediction heads).
+// For greedy decoding (Temperature == 0) it runs single-batch GPU drafting +
+// multi-token target verification with O(1) GPU KV/recurrent rollback and
+// adaptive verification width.
+type BlockDrafterSpeculator struct {
+	mu       sync.Mutex
+	drafter  runtime.BlockDrafter
+	metrics  SpeculativeMetrics
+	seqState map[SequenceID]*blockSpecSeqState
+	fixedK   int // optional VEXEL_BLOCK_SPEC_K / VEXEL_MTP_K override (0 = adaptive)
 }
 
-// NewBlockSpeculativeScheduler creates a lossless block-drafter speculative scheduler.
-func NewBlockSpeculativeScheduler(
-	target *runtime.ModelRuntime,
-	drafter runtime.BlockDrafter,
-	tok *tokenizer.Tokenizer,
-	config Config,
-) (*BlockSpeculativeScheduler, error) {
+var _ Speculator = (*BlockDrafterSpeculator)(nil)
+
+// NewBlockDrafterSpeculator creates a Speculator backed by drafter.
+func NewBlockDrafterSpeculator(drafter runtime.BlockDrafter) (*BlockDrafterSpeculator, error) {
 	if drafter == nil {
 		return nil, fmt.Errorf("block_speculative: drafter is nil")
-	}
-	base, err := NewScheduler(target, tok, config)
-	if err != nil {
-		return nil, err
 	}
 	fixedK := 0
 	envK := os.Getenv("VEXEL_BLOCK_SPEC_K")
@@ -61,69 +53,29 @@ func NewBlockSpeculativeScheduler(
 			fixedK = v
 		}
 	}
-	return &BlockSpeculativeScheduler{
-		Scheduler: base,
-		drafter:   drafter,
-		seqState:  make(map[SequenceID]*blockSpecSeqState),
-		fixedK:    fixedK,
+	return &BlockDrafterSpeculator{
+		drafter:  drafter,
+		seqState: make(map[SequenceID]*blockSpecSeqState),
+		fixedK:   fixedK,
 	}, nil
 }
 
-// Run starts the block speculative scheduler loop.
-func (bs *BlockSpeculativeScheduler) Run(ctx context.Context) error {
-	ticker := time.NewTicker(1 * time.Millisecond)
-	defer ticker.Stop()
+func (bs *BlockDrafterSpeculator) Name() string { return bs.drafter.Name() }
 
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-bs.signal:
-			if err := bs.step(ctx); err != nil {
-				return err
-			}
-			if bs.SequenceCount() > 0 {
-				bs.wakeUp()
-			}
-		case <-ticker.C:
-			if bs.SequenceCount() > 0 {
-				if err := bs.step(ctx); err != nil {
-					return err
-				}
-			}
-		}
-	}
+func (bs *BlockDrafterSpeculator) CanHandle(s *Scheduler) bool {
+	return s.config.SamplerConfig.Temperature == 0
 }
 
-func (bs *BlockSpeculativeScheduler) step(ctx context.Context) error {
-	ready := bs.collectReady()
-
-	bs.mu.Lock()
-	bs.metrics.ActiveSequences = len(bs.sequences)
-	bs.mu.Unlock()
-
-	batch := bs.formBatches(ready)
-	if len(batch) == 0 {
-		return nil
-	}
-
-	// Native block-drafter greedy fast path (100% lossless bit-exact parity)
-	if len(batch) == 1 && bs.runtime.GPUKVCache() != nil && bs.config.SamplerConfig.Temperature == 0 {
-		return bs.runBlockDecodeStep(ctx, batch)
-	}
-	return bs.runDecodeStep(ctx, batch)
-}
-
-func (bs *BlockSpeculativeScheduler) runBlockPrefill(seq *Sequence) error {
+func (bs *BlockDrafterSpeculator) Prefill(s *Scheduler, seq *Sequence) (bool, error) {
 	promptTokens := seq.PromptTokens()
 	if len(promptTokens) == 0 {
 		seq.SetState(StateDecoding)
-		return nil
+		return true, nil
 	}
 
-	if cache := bs.runtime.GPUKVCache(); cache != nil {
+	if cache := s.runtime.GPUKVCache(); cache != nil {
 		if len(promptTokens) > cache.MaxSeqLen() {
-			return fmt.Errorf("prompt length %d exceeds GPU KV cache capacity %d", len(promptTokens), cache.MaxSeqLen())
+			return true, fmt.Errorf("prompt length %d exceeds GPU KV cache capacity %d", len(promptTokens), cache.MaxSeqLen())
 		}
 		cache.Reset()
 		cache.EnableSpeculativeCheckpoints(bs.drafter.BlockSize())
@@ -131,9 +83,9 @@ func (bs *BlockSpeculativeScheduler) runBlockPrefill(seq *Sequence) error {
 	bs.drafter.Reset()
 
 	startTime := time.Now()
-	tokenID, err := bs.drafter.PrefillWithAux(bs.runtime, promptTokens)
+	tokenID, err := bs.drafter.PrefillWithAux(s.runtime, promptTokens)
 	if err != nil {
-		return fmt.Errorf("block speculative prefill failed: %w", err)
+		return true, fmt.Errorf("block speculative prefill failed: %w", err)
 	}
 	prefillTime := time.Since(startTime)
 
@@ -146,6 +98,7 @@ func (bs *BlockSpeculativeScheduler) runBlockPrefill(seq *Sequence) error {
 			initK = bs.drafter.Gamma()
 		}
 	}
+	bs.mu.Lock()
 	bs.seqState[seq.ID()] = &blockSpecSeqState{
 		auxSeqLen:      len(promptTokens),
 		commitLen:      len(promptTokens),
@@ -154,39 +107,35 @@ func (bs *BlockSpeculativeScheduler) runBlockPrefill(seq *Sequence) error {
 		emaAccept:      3.0,
 		initialized:    true,
 	}
-
-	bs.mu.Lock()
-	bs.metrics.TotalTokens += len(promptTokens)
-	bs.metrics.PrefillTokens += len(promptTokens)
-	bs.metrics.PrefillTime += prefillTime
 	bs.mu.Unlock()
 
-	if bs.emitGeneratedToken(seq, tokenID) {
+	s.mu.Lock()
+	s.metrics.TotalTokens += len(promptTokens)
+	s.metrics.PrefillTokens += len(promptTokens)
+	s.metrics.PrefillTime += prefillTime
+	s.mu.Unlock()
+
+	if s.emitGeneratedToken(seq, tokenID) {
+		bs.mu.Lock()
 		delete(bs.seqState, seq.ID())
-		return nil
+		bs.mu.Unlock()
+		return true, nil
 	}
 	seq.SetState(StateDecoding)
-	return nil
+	return true, nil
 }
 
-func (bs *BlockSpeculativeScheduler) runBlockDecodeStep(ctx context.Context, batch []*Sequence) error {
-	seq := batch[0]
-
-	if seq.State() == StatePending && len(seq.PromptTokens()) > 0 && !seq.IsPrefillComplete() {
-		return bs.runBlockPrefill(seq)
-	}
-	if seq.State() != StateDecoding && !(seq.State() == StatePending && seq.IsPrefillComplete()) {
-		return nil
-	}
-
+func (bs *BlockDrafterSpeculator) Step(s *Scheduler, seq *Sequence) (bool, error) {
+	bs.mu.Lock()
 	st := bs.seqState[seq.ID()]
+	bs.mu.Unlock()
 	if st == nil || !st.initialized {
-		return bs.runDecodeStep(ctx, batch)
+		return false, nil
 	}
 
 	anchorToken, pos, hasMore := seq.NextInputToken()
 	if !hasMore {
-		return bs.runDecodeStep(ctx, batch)
+		return false, nil
 	}
 
 	// Choose verifyK respecting remaining max-tokens budget
@@ -197,11 +146,13 @@ func (bs *BlockSpeculativeScheduler) runBlockDecodeStep(ctx context.Context, bat
 	if k <= 0 || k > bs.drafter.Gamma() {
 		k = bs.drafter.Gamma()
 	}
-	if bs.config.MaxTokens > 0 {
-		remBudget := bs.config.MaxTokens - len(seq.GeneratedTokens()) - 1
+	if s.config.MaxTokens > 0 {
+		remBudget := s.config.MaxTokens - len(seq.GeneratedTokens()) - 1
 		if remBudget <= 0 {
+			bs.mu.Lock()
 			delete(bs.seqState, seq.ID())
-			return bs.runDecodeStep(ctx, batch)
+			bs.mu.Unlock()
+			return false, nil
 		}
 		if k > remBudget {
 			k = remBudget
@@ -216,8 +167,10 @@ func (bs *BlockSpeculativeScheduler) runBlockDecodeStep(ctx context.Context, bat
 	)
 	draftDur := time.Since(draftStart)
 	if err != nil || len(draftTokens) == 0 {
+		bs.mu.Lock()
 		delete(bs.seqState, seq.ID())
-		return bs.runDecodeStep(ctx, batch)
+		bs.mu.Unlock()
+		return false, nil
 	}
 
 	// 2. Verify [anchor, drafts[0..k-1]] in ONE GPU batch while capturing next-step target aux rows
@@ -226,17 +179,14 @@ func (bs *BlockSpeculativeScheduler) runBlockDecodeStep(ctx context.Context, bat
 	copy(verifyTokens[1:], draftTokens)
 
 	verifyStart := time.Now()
-	targetTokens, err := bs.drafter.VerifyWithAux(bs.runtime, verifyTokens, pos)
+	targetTokens, err := bs.drafter.VerifyWithAux(s.runtime, verifyTokens, pos)
 	verifyDur := time.Since(verifyStart)
 	if err != nil {
+		bs.mu.Lock()
 		delete(bs.seqState, seq.ID())
-		return bs.runDecodeStep(ctx, batch)
+		bs.mu.Unlock()
+		return false, nil
 	}
-
-	bs.specMetrics.VerificationSteps++
-	bs.specMetrics.DraftTokensGenerated += len(draftTokens)
-	bs.specMetrics.DraftTime += draftDur
-	bs.specMetrics.VerifyTime += verifyDur
 
 	// 3. Greedy lossless acceptance + bonus token
 	numAccepted := 0
@@ -244,11 +194,18 @@ func (bs *BlockSpeculativeScheduler) runBlockDecodeStep(ctx context.Context, bat
 		numAccepted++
 	}
 	bonusToken := targetTokens[numAccepted]
-	bs.specMetrics.DraftTokensAccepted += numAccepted
+
+	bs.mu.Lock()
+	bs.metrics.VerificationSteps++
+	bs.metrics.DraftTokensGenerated += len(draftTokens)
+	bs.metrics.DraftTokensAccepted += numAccepted
+	bs.metrics.DraftTime += draftDur
+	bs.metrics.VerifyTime += verifyDur
+	bs.mu.Unlock()
 
 	// 4. O(1) GPU commit/rollback of target KV cache + recurrent checkpoints
 	newLen := pos + 1 + numAccepted
-	bs.runtime.CommitSpeculative(numAccepted, len(verifyTokens), newLen)
+	s.runtime.CommitSpeculative(numAccepted, len(verifyTokens), newLen)
 
 	// Update drafter commit window & adaptive verifyK for next iteration
 	st.auxSeqLen = len(verifyTokens)
@@ -274,38 +231,47 @@ func (bs *BlockSpeculativeScheduler) runBlockDecodeStep(ctx context.Context, bat
 		}
 	}
 
-	// 5. Emit accepted tokens + bonus token matching Scheduler's exact EOS / MaxTokens semantics
+	// 5. Emit accepted tokens + bonus token via Scheduler's unified helper
 	acceptedTokens := make([]int, 0, numAccepted+1)
 	acceptedTokens = append(acceptedTokens, draftTokens[:numAccepted]...)
 	acceptedTokens = append(acceptedTokens, bonusToken)
 
-	emitted := 0
-	finished := false
-	for _, tokenID := range acceptedTokens {
-		seq.AdvancePosition()
-		if seq.State() == StatePending {
-			seq.SetState(StateDecoding)
-		}
-		emitted++
-		if bs.emitGeneratedToken(seq, tokenID) {
-			finished = true
-			break
-		}
-	}
-	if finished {
+	if _, finished := s.emitSpeculativeTokens(seq, acceptedTokens, draftDur+verifyDur); finished {
+		bs.mu.Lock()
 		delete(bs.seqState, seq.ID())
+		bs.mu.Unlock()
 	}
 
-	bs.mu.Lock()
-	bs.metrics.TotalTokens += emitted
-	bs.metrics.DecodeTokens += emitted
-	bs.metrics.DecodeTime += draftDur + verifyDur
-	bs.mu.Unlock()
-
-	return nil
+	return true, nil
 }
 
-// SpecMetrics returns the current block speculative decoding metrics.
-func (bs *BlockSpeculativeScheduler) SpecMetrics() SpeculativeMetrics {
-	return bs.specMetrics
+func (bs *BlockDrafterSpeculator) Metrics() SpeculativeMetrics {
+	bs.mu.Lock()
+	defer bs.mu.Unlock()
+	return bs.metrics
+}
+
+// BlockSpeculativeScheduler is a convenience wrapper around Scheduler configured with
+// a BlockDrafterSpeculator. It inherits Scheduler.Run() directly.
+type BlockSpeculativeScheduler struct {
+	*Scheduler
+}
+
+// NewBlockSpeculativeScheduler creates a lossless block-drafter speculative scheduler.
+func NewBlockSpeculativeScheduler(
+	target *runtime.ModelRuntime,
+	drafter runtime.BlockDrafter,
+	tok *tokenizer.Tokenizer,
+	config Config,
+) (*BlockSpeculativeScheduler, error) {
+	spec, err := NewBlockDrafterSpeculator(drafter)
+	if err != nil {
+		return nil, err
+	}
+	base, err := NewScheduler(target, tok, config)
+	if err != nil {
+		return nil, err
+	}
+	base.SetSpeculator(spec)
+	return &BlockSpeculativeScheduler{Scheduler: base}, nil
 }

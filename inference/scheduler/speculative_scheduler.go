@@ -1,7 +1,8 @@
 package scheduler
 
 import (
-	"context"
+	"fmt"
+	"sync"
 	"time"
 
 	"vexel/inference/pkg/sampler"
@@ -9,16 +10,132 @@ import (
 	"vexel/inference/runtime"
 )
 
-// SpeculativeScheduler wraps Scheduler with speculative decoding support
-// using a separate draft model for token speculation.
-type SpeculativeScheduler struct {
-	*Scheduler
-
+// DraftModelSpeculator implements Speculator using a separate, smaller draft model
+// with adaptive draft length and lossless greedy/stochastic verification.
+type DraftModelSpeculator struct {
+	mu           sync.Mutex
 	draftRuntime *runtime.ModelRuntime
 	decoder      *SpeculativeDecoder
 	specConfig   SpeculativeConfig
-	specMetrics  SpeculativeMetrics
 	adaptive     *AdaptiveDraftLength
+}
+
+var _ Speculator = (*DraftModelSpeculator)(nil)
+
+// NewDraftModelSpeculator creates a Speculator using draft to speculate for target.
+func NewDraftModelSpeculator(
+	target *runtime.ModelRuntime,
+	draft *runtime.ModelRuntime,
+	samp *sampler.Sampler,
+	specConfig SpeculativeConfig,
+) (*DraftModelSpeculator, error) {
+	if target == nil {
+		return nil, fmt.Errorf("draft_speculative: target runtime is nil")
+	}
+	if draft == nil {
+		return nil, fmt.Errorf("draft_speculative: draft runtime is nil")
+	}
+	if samp == nil {
+		samp = sampler.New(sampler.DefaultConfig(), time.Now().UnixNano())
+	}
+	adaptiveCfg := AdaptiveConfig{
+		InitialDraftTokens: specConfig.NumDraftTokens,
+		MinDraftTokens:     1,
+		MaxDraftTokens:     7, // keeps M = 1+K <= 8 inside hardware 8x8 MMA tile
+		WindowSize:         10,
+		IncreaseThreshold:  0.80,
+		DecreaseThreshold:  0.40,
+	}
+	return &DraftModelSpeculator{
+		draftRuntime: draft,
+		specConfig:   specConfig,
+		decoder:      NewSpeculativeDecoder(target, draft, samp, specConfig),
+		adaptive:     NewAdaptiveDraftLength(adaptiveCfg),
+	}, nil
+}
+
+func (ds *DraftModelSpeculator) Name() string { return "draft_model" }
+
+func (ds *DraftModelSpeculator) CanHandle(*Scheduler) bool { return true }
+
+func (ds *DraftModelSpeculator) Prefill(s *Scheduler, seq *Sequence) (bool, error) {
+	if err := s.runGPUPrefill(seq); err != nil {
+		return true, err
+	}
+	promptTokens := seq.PromptTokens()
+	if len(promptTokens) == 0 {
+		return true, nil
+	}
+	ds.decoder.ResetDraftPending()
+	if cache := ds.draftRuntime.GPUKVCache(); cache != nil {
+		cache.Reset()
+	}
+	if _, err := ds.draftRuntime.DecodeWithGPUKV(promptTokens, 0); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+func (ds *DraftModelSpeculator) Step(s *Scheduler, seq *Sequence) (bool, error) {
+	inputToken, pos, hasMore := seq.NextInputToken()
+	if !hasMore {
+		inputToken = 1
+		pos = 0
+	}
+
+	startTime := time.Now()
+
+	// 1. Adapt draft token count based on recent acceptance rate
+	ds.decoder.config.NumDraftTokens = ds.adaptive.NumDraftTokens()
+
+	// 2. Generate draft tokens from draft model
+	draftTokens, draftProbs, err := ds.decoder.GenerateDraftTokensFrom(inputToken, pos)
+	if err != nil || len(draftTokens) == 0 {
+		return false, nil
+	}
+
+	// 3. Verify draft tokens with target model
+	numAccepted, finalToken, _, err := ds.decoder.VerifyDraftTokens(pos, inputToken, draftTokens, draftProbs)
+	if err != nil {
+		return false, nil
+	}
+
+	// 4. Record acceptance for adaptive draft length tuning
+	ds.adaptive.RecordStep(numAccepted, len(draftTokens))
+
+	// 5. Commit target KV cache + recurrent checkpoints to keep only accepted tokens
+	newLen := pos + 1 + numAccepted
+	s.runtime.CommitSpeculative(numAccepted, 1+len(draftTokens), newLen)
+
+	// 6. Commit draft model KV cache + any hybrid recurrent checkpoints to match target
+	ds.decoder.CommitDraftState(pos, numAccepted, draftTokens)
+
+	decodeTime := time.Since(startTime)
+
+	// 7. Emit accepted draft tokens + final token via Scheduler's unified helper
+	acceptedTokens := make([]int, 0, numAccepted+1)
+	acceptedTokens = append(acceptedTokens, draftTokens[:numAccepted]...)
+	acceptedTokens = append(acceptedTokens, finalToken)
+
+	s.emitSpeculativeTokens(seq, acceptedTokens, decodeTime)
+	return true, nil
+}
+
+func (ds *DraftModelSpeculator) Metrics() SpeculativeMetrics {
+	ds.mu.Lock()
+	defer ds.mu.Unlock()
+	if ds.decoder == nil {
+		return SpeculativeMetrics{}
+	}
+	return ds.decoder.Metrics()
+}
+
+// SpeculativeScheduler is a convenience wrapper around Scheduler configured with
+// a DraftModelSpeculator. It inherits Scheduler.Run() directly.
+type SpeculativeScheduler struct {
+	*Scheduler
+
+	spec *DraftModelSpeculator
 }
 
 // NewSpeculativeScheduler creates a speculative scheduler using a separate draft model.
@@ -34,196 +151,21 @@ func NewSpeculativeScheduler(
 	if err != nil {
 		return nil, err
 	}
-
-	s := sampler.New(config.SamplerConfig, 42)
-
-	adaptiveCfg := AdaptiveConfig{
-		InitialDraftTokens: specConfig.NumDraftTokens,
-		MinDraftTokens:     1,
-		MaxDraftTokens:     7, // keeps M = 1+K <= 8 inside hardware 8x8 MMA tile
-		WindowSize:         10,
-		IncreaseThreshold:  0.80,
-		DecreaseThreshold:  0.40,
-	}
-
-	ss := &SpeculativeScheduler{
-		Scheduler:    base,
-		draftRuntime: draft,
-		specConfig:   specConfig,
-		decoder:      NewSpeculativeDecoder(target, draft, s, specConfig),
-		adaptive:     NewAdaptiveDraftLength(adaptiveCfg),
-	}
-
-	return ss, nil
-}
-
-// Run starts the speculative scheduler's main loop.
-func (ss *SpeculativeScheduler) Run(ctx context.Context) error {
-	ticker := time.NewTicker(1 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ss.signal:
-			if err := ss.step(ctx); err != nil {
-				return err
-			}
-			if ss.SequenceCount() > 0 {
-				ss.wakeUp()
-			}
-		case <-ticker.C:
-			if ss.SequenceCount() > 0 {
-				if err := ss.step(ctx); err != nil {
-					return err
-				}
-			}
-		}
-	}
-}
-
-// step performs a single scheduling iteration with speculative decoding.
-func (ss *SpeculativeScheduler) step(ctx context.Context) error {
-	ready := ss.collectReady()
-
-	ss.mu.Lock()
-	ss.metrics.ActiveSequences = len(ss.sequences)
-	ss.mu.Unlock()
-
-	batch := ss.formBatches(ready)
-	if len(batch) == 0 {
-		return nil
-	}
-
-	// Only use speculative decoding for single-sequence GPU KV cache path
-	if len(batch) == 1 && ss.runtime.GPUKVCache() != nil {
-		return ss.runSpeculativeDecodeStep(ctx, batch)
-	}
-
-	// Fall back to standard decode for multi-sequence or non-GPU paths
-	return ss.runDecodeStep(ctx, batch)
-}
-
-// runSpeculativeDecodeStep uses the draft model to speculate tokens,
-// then verifies with the target model.
-func (ss *SpeculativeScheduler) runSpeculativeDecodeStep(ctx context.Context, batch []*Sequence) error {
-	seq := batch[0]
-
-	// Handle prefill first
-	if seq.State() == StatePending && len(seq.PromptTokens()) > 0 && !seq.IsPrefillComplete() {
-		if err := ss.runGPUPrefill(seq); err != nil {
-			return err
-		}
-		// Also prefill draft model
-		if err := ss.prefillDraftModel(seq); err != nil {
-			return err
-		}
-		return nil
-	}
-
-	// Check if sequence is ready for decode
-	if seq.State() != StateDecoding && !(seq.State() == StatePending && seq.IsPrefillComplete()) {
-		return nil
-	}
-
-	// Get current input token and position
-	inputToken, pos, hasMore := seq.NextInputToken()
-	if !hasMore {
-		inputToken = 1
-		pos = 0
-	}
-
-	startTime := time.Now()
-
-	// Step 1: Adapt draft token count based on recent acceptance rate
-	ss.decoder.config.NumDraftTokens = ss.adaptive.NumDraftTokens()
-
-	// Step 2: Generate draft tokens from draft model
-	draftTokens, draftProbs, err := ss.decoder.GenerateDraftTokensFrom(inputToken, pos)
+	spec, err := NewDraftModelSpeculator(target, draft, base.sampler, specConfig)
 	if err != nil {
-		// Fall back to standard decode on error
-		return ss.runDecodeStep(ctx, batch)
+		return nil, err
 	}
-
-	if len(draftTokens) == 0 {
-		// No draft tokens generated, fall back to standard single-token decode
-		return ss.runDecodeStep(ctx, batch)
-	}
-
-	// Step 3: Verify draft tokens with target model
-	numAccepted, finalToken, _, err := ss.decoder.VerifyDraftTokens(pos, inputToken, draftTokens, draftProbs)
-	if err != nil {
-		return ss.runDecodeStep(ctx, batch)
-	}
-
-	// Step 4: Record acceptance for adaptive draft length tuning
-	ss.adaptive.RecordStep(numAccepted, len(draftTokens))
-
-	// Step 5: Commit target KV cache + DeltaNet recurrent checkpoints to keep only accepted tokens.
-	// Verification processed (1 + len(draftTokens)) tokens starting at pos; keep pos + 1 + numAccepted.
-	newLen := pos + 1 + numAccepted
-	ss.runtime.CommitSpeculative(numAccepted, 1+len(draftTokens), newLen)
-
-	// Step 6: Commit draft model KV cache + any hybrid recurrent checkpoints to match target.
-	ss.decoder.CommitDraftState(pos, numAccepted, draftTokens)
-
-	decodeTime := time.Since(startTime)
-
-	// Step 7: Output accepted draft tokens + final token
-	acceptedTokens := make([]int, 0, numAccepted+1)
-	for i := 0; i < numAccepted; i++ {
-		acceptedTokens = append(acceptedTokens, draftTokens[i])
-	}
-	acceptedTokens = append(acceptedTokens, finalToken)
-
-	// Update speculative metrics
-	ss.specMetrics = ss.decoder.Metrics()
-
-	// Process each accepted token into the sequence
-	// Check stop tokens via ss.isStopToken
-
-	emitted := 0
-	for _, tokenID := range acceptedTokens {
-		seq.AdvancePosition()
-		if seq.State() == StatePending {
-			seq.SetState(StateDecoding)
-		}
-		emitted++
-		if ss.emitGeneratedToken(seq, tokenID) {
-			break
-		}
-	}
-
-	// Update metrics
-	ss.mu.Lock()
-	ss.metrics.TotalTokens += emitted
-	ss.metrics.DecodeTokens += emitted
-	ss.metrics.DecodeTime += decodeTime
-	ss.mu.Unlock()
-
-	return nil
+	base.SetSpeculator(spec)
+	return &SpeculativeScheduler{
+		Scheduler: base,
+		spec:      spec,
+	}, nil
 }
 
-// prefillDraftModel runs prefill on the draft model using the sequence's prompt tokens.
-func (ss *SpeculativeScheduler) prefillDraftModel(seq *Sequence) error {
-	promptTokens := seq.PromptTokens()
-	if len(promptTokens) == 0 {
-		return nil
-	}
-
-	// Reset draft model cache and any pending draft token
-	ss.decoder.ResetDraftPending()
-	if cache := ss.draftRuntime.GPUKVCache(); cache != nil {
-		cache.Reset()
-	}
-
-	// Run prefill on draft model
-	_, err := ss.draftRuntime.DecodeWithGPUKV(promptTokens, 0)
-	return err
-}
-
-// SpecMetrics returns the current speculative decoding metrics.
+// SpecMetrics returns the current speculative decoding metrics (safe on zero-value).
 func (ss *SpeculativeScheduler) SpecMetrics() SpeculativeMetrics {
-	return ss.specMetrics
+	if ss == nil || ss.Scheduler == nil {
+		return SpeculativeMetrics{}
+	}
+	return ss.Scheduler.SpecMetrics()
 }

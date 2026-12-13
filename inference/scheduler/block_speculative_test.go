@@ -120,3 +120,63 @@ func TestBlockSpeculativeSchedulerMockDrafter(t *testing.T) {
 		t.Fatalf("unexpected drafter counts: resets=%d propose=%d verify=%d", drafter.resets, drafter.proposeN, drafter.verifyN)
 	}
 }
+
+func TestSchedulerSetSpeculatorDirect(t *testing.T) {
+	rt := newTestCPURuntime(t)
+	rt.CreateGPUKVCache(64)
+
+	drafter := &mockBlockDrafter{
+		blockSize:  4,
+		prefillTok: 10,
+		draftSeq:   []int{11, 12, 13},
+		targetSeq:  []int{11, 12, 13, 14},
+	}
+
+	sc := sampler.DefaultConfig()
+	sc.Temperature = 0
+	sched, err := scheduler.NewScheduler(rt, nil, scheduler.Config{
+		MaxBatchSize:  1,
+		MaxSequences:  1,
+		MaxTokens:     5,
+		SamplerConfig: sc,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	spec, err := scheduler.NewBlockDrafterSpeculator(drafter)
+	if err != nil {
+		t.Fatalf("NewBlockDrafterSpeculator: %v", err)
+	}
+	sched.SetSpeculator(spec)
+	if !sched.HasSpeculator() {
+		t.Fatal("expected HasSpeculator() == true")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	go func() { _ = sched.Run(ctx) }()
+
+	seq := scheduler.NewSequence(1, "hello")
+	seq.SetPromptTokens([]int{1, 2})
+	sched.AddSequence(seq)
+
+	var got []int
+	for tok := range seq.TokenChan() {
+		got = append(got, tok.ID)
+	}
+	cancel()
+
+	want := []int{10, 11, 12, 13, 14}
+	if len(got) != len(want) {
+		t.Fatalf("streamed = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got[%d]=%d, want %d", i, got[i], want[i])
+		}
+	}
+	sm := sched.SpecMetrics()
+	if sm.VerificationSteps != 1 || sm.DraftTokensAccepted != 3 {
+		t.Fatalf("unexpected spec metrics: %+v", sm)
+	}
+}
