@@ -12163,8 +12163,8 @@ kernel void matmul_q4_0_smallm_f32(
     int numBlocks = K / Q4_BLOCK_SIZE;
     size_t rowStride = (size_t)numBlocks * Q4_BYTES_PER_BLOCK;
 
-    threadgroup half sA[8 * 32];
-    threadgroup half sB[32 * 32];
+    threadgroup float sA[8 * 32];
+    threadgroup float sB[32 * 32];
 
     simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
@@ -12181,32 +12181,32 @@ kernel void matmul_q4_0_smallm_f32(
 
         if (aRow < M) {
             float2 av = *(device const float2*)(A + (size_t)aRow * K + kBase + aCol);
-            sA[aRow * 32 + aCol + 0] = half(av.x);
-            sA[aRow * 32 + aCol + 1] = half(av.y);
+            sA[aRow * 32 + aCol + 0] = av.x;
+            sA[aRow * 32 + aCol + 1] = av.y;
         } else {
-            sA[aRow * 32 + aCol + 0] = half(0);
-            sA[aRow * 32 + aCol + 1] = half(0);
+            sA[aRow * 32 + aCol + 0] = 0.0f;
+            sA[aRow * 32 + aCol + 1] = 0.0f;
         }
 
         if (bRowPtr != nullptr) {
             device const uchar* bp = bRowPtr + (size_t)ib * Q4_BYTES_PER_BLOCK;
-            half d = as_type<half>(*((device const ushort*)bp));
+            float d = float(as_type<half>(*((device const ushort*)bp)));
             uchar4 q = *(device const packed_uchar4*)(bp + 2 + bSub * 4);
-            half4 lo = (half4(q & 0x0F) - half(8.0f)) * d;
-            half4 hi = (half4(q >> 4)   - half(8.0f)) * d;
-            *(threadgroup half4*)(sB + bRowInTile * 32 + bSub * 4) = lo;
-            *(threadgroup half4*)(sB + bRowInTile * 32 + 16 + bSub * 4) = hi;
+            float4 lo = (float4(q & 0x0F) - 8.0f) * d;
+            float4 hi = (float4(q >> 4)   - 8.0f) * d;
+            *(threadgroup float4*)(sB + bRowInTile * 32 + bSub * 4) = lo;
+            *(threadgroup float4*)(sB + bRowInTile * 32 + 16 + bSub * 4) = hi;
         } else {
-            *(threadgroup half4*)(sB + bRowInTile * 32 + bSub * 4) = half4(0);
-            *(threadgroup half4*)(sB + bRowInTile * 32 + 16 + bSub * 4) = half4(0);
+            *(threadgroup float4*)(sB + bRowInTile * 32 + bSub * 4) = float4(0.0f);
+            *(threadgroup float4*)(sB + bRowInTile * 32 + 16 + bSub * 4) = float4(0.0f);
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        threadgroup half* sB_sg = sB + simd_group * 8 * 32;
+        threadgroup float* sB_sg = sB + simd_group * 8 * 32;
         #pragma unroll
         for (int kk = 0; kk < 32; kk += 8) {
-            simdgroup_half8x8 matA, matB;
+            simdgroup_float8x8 matA, matB;
             simdgroup_load(matA, sA + kk, 32);
             simdgroup_load(matB, sB_sg + kk, 32, ulong2(0, 0), true);
             simdgroup_multiply_accumulate(acc, matA, matB, acc);
@@ -12215,8 +12215,8 @@ kernel void matmul_q4_0_smallm_f32(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    threadgroup float sC[4 * 64];
-    threadgroup float* myC = sC + simd_group * 64;
+    // Reuse sA (256 floats == 4 * 64 floats) to stage per-simdgroup 8x8 tiles
+    threadgroup float* myC = sA + simd_group * 64;
     simdgroup_store(acc, myC, 8);
     int nSg = nBase + (int)simd_group * 8;
     for (int idx = (int)simd_lane; idx < 64; idx += 32) {
@@ -15845,6 +15845,394 @@ kernel void inkling2_mtp_argmax_final_f32(
     }
     if (tid == 0) {
         draftTokens[stepIdx] = shI[0];
+    }
+}
+
+// =============================================================================
+// Dual-Geometry Attention & Q4_0 GeGLU MoE Kernels (Gemma 4 / Embedding / Diffusion)
+// =============================================================================
+
+kernel void scale_inplace_f32(
+    device float* x [[buffer(0)]],
+    constant int& n [[buffer(1)]],
+    constant float& scale [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if ((int)gid >= n) return;
+    x[gid] *= scale;
+}
+
+kernel void mul_row_scale_f32(
+    device const float* x [[buffer(0)]],
+    device const float* weight [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant int& rows [[buffer(3)]],
+    constant int& cols [[buffer(4)]],
+    constant float& scale [[buffer(5)]],
+    uint gid [[thread_position_in_grid]])
+{
+    int idx = (int)gid;
+    if (idx >= rows * cols) return;
+    int col = idx % cols;
+    out[idx] = x[idx] * weight[col] * scale;
+}
+
+// Generalized GQA SDPA over FP16 KV cache [numKVHeads, maxSeqLen, headDim].
+// Supports headDim up to 512 (vectorized half4 fast paths for 256 and 512),
+// optional sliding window (swaWindow > 0), and causal or bidirectional masking.
+// Grid: (numQHeads, seqLen, 1), TG: (32, 1, 1) (1 simdgroup per (head, token)).
+kernel void sdpa_general_f16(
+    device const float* Q [[buffer(0)]],
+    device const half* kCache [[buffer(1)]],
+    device const half* vCache [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant int& seqLen [[buffer(4)]],
+    constant int& startPos [[buffer(5)]],
+    constant int& kvLen [[buffer(6)]],
+    constant int& numQHeads [[buffer(7)]],
+    constant int& numKVHeads [[buffer(8)]],
+    constant int& headDim [[buffer(9)]],
+    constant int& kvHeadStride [[buffer(10)]],
+    constant int& swaWindow [[buffer(11)]],
+    constant int& causal [[buffer(12)]],
+    constant float& scale [[buffer(13)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    int h = (int)tgid.x;
+    int t = (int)tgid.y;
+    if (h >= numQHeads || t >= seqLen) return;
+
+    int gqaRatio = numQHeads / numKVHeads;
+    int kvH = h / gqaRatio;
+    int posQ = startPos + t;
+    int kStart = 0;
+    int kEnd = kvLen - 1;
+    if (causal != 0) {
+        if (posQ < kEnd) kEnd = posQ;
+        if (swaWindow > 0 && posQ - swaWindow + 1 > kStart) {
+            kStart = posQ - swaWindow + 1;
+        }
+    } else if (swaWindow > 0) {
+        int halfW = swaWindow / 2;
+        if (posQ - halfW > kStart) kStart = posQ - halfW;
+        if (posQ + halfW < kEnd) kEnd = posQ + halfW;
+    }
+
+    size_t qBase = ((size_t)t * (size_t)numQHeads + (size_t)h) * (size_t)headDim;
+    size_t kvBase = (size_t)kvH * (size_t)kvHeadStride;
+
+    if (kStart > kEnd) {
+        for (int d = (int)lane; d < headDim; d += 32) {
+            out[qBase + (size_t)d] = 0.0f;
+        }
+        return;
+    }
+
+    if (headDim == 256) {
+        float4 q0 = *(device const float4*)(Q + qBase + (size_t)lane * 4);
+        float4 q1 = *(device const float4*)(Q + qBase + 128 + (size_t)lane * 4);
+        float maxVal = -INFINITY;
+        float denom = 0.0f;
+        float4 a0 = float4(0.0f);
+        float4 a1 = float4(0.0f);
+        for (int kp = kStart; kp <= kEnd; kp++) {
+            size_t kvOff = kvBase + (size_t)kp * 256;
+            float4 k0 = float4(*(device const half4*)(kCache + kvOff + (size_t)lane * 4));
+            float4 k1 = float4(*(device const half4*)(kCache + kvOff + 128 + (size_t)lane * 4));
+            float score = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
+            float newMax = max(maxVal, score);
+            float rescale = (denom > 0.0f) ? exp(maxVal - newMax) : 0.0f;
+            float w = exp(score - newMax);
+            denom = denom * rescale + w;
+            float4 v0 = float4(*(device const half4*)(vCache + kvOff + (size_t)lane * 4));
+            float4 v1 = float4(*(device const half4*)(vCache + kvOff + 128 + (size_t)lane * 4));
+            a0 = a0 * rescale + w * v0;
+            a1 = a1 * rescale + w * v1;
+            maxVal = newMax;
+        }
+        float invD = 1.0f / denom;
+        *(device float4*)(out + qBase + (size_t)lane * 4) = a0 * invD;
+        *(device float4*)(out + qBase + 128 + (size_t)lane * 4) = a1 * invD;
+        return;
+    }
+
+    if (headDim == 512) {
+        float4 q0 = *(device const float4*)(Q + qBase + (size_t)lane * 4);
+        float4 q1 = *(device const float4*)(Q + qBase + 128 + (size_t)lane * 4);
+        float4 q2 = *(device const float4*)(Q + qBase + 256 + (size_t)lane * 4);
+        float4 q3 = *(device const float4*)(Q + qBase + 384 + (size_t)lane * 4);
+        float maxVal = -INFINITY;
+        float denom = 0.0f;
+        float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f);
+        for (int kp = kStart; kp <= kEnd; kp++) {
+            size_t kvOff = kvBase + (size_t)kp * 512;
+            float4 k0 = float4(*(device const half4*)(kCache + kvOff + (size_t)lane * 4));
+            float4 k1 = float4(*(device const half4*)(kCache + kvOff + 128 + (size_t)lane * 4));
+            float4 k2 = float4(*(device const half4*)(kCache + kvOff + 256 + (size_t)lane * 4));
+            float4 k3 = float4(*(device const half4*)(kCache + kvOff + 384 + (size_t)lane * 4));
+            float score = simd_sum(dot(q0, k0) + dot(q1, k1) + dot(q2, k2) + dot(q3, k3)) * scale;
+            float newMax = max(maxVal, score);
+            float rescale = (denom > 0.0f) ? exp(maxVal - newMax) : 0.0f;
+            float w = exp(score - newMax);
+            denom = denom * rescale + w;
+            float4 v0 = float4(*(device const half4*)(vCache + kvOff + (size_t)lane * 4));
+            float4 v1 = float4(*(device const half4*)(vCache + kvOff + 128 + (size_t)lane * 4));
+            float4 v2 = float4(*(device const half4*)(vCache + kvOff + 256 + (size_t)lane * 4));
+            float4 v3 = float4(*(device const half4*)(vCache + kvOff + 384 + (size_t)lane * 4));
+            a0 = a0 * rescale + w * v0;
+            a1 = a1 * rescale + w * v1;
+            a2 = a2 * rescale + w * v2;
+            a3 = a3 * rescale + w * v3;
+            maxVal = newMax;
+        }
+        float invD = 1.0f / denom;
+        *(device float4*)(out + qBase + (size_t)lane * 4) = a0 * invD;
+        *(device float4*)(out + qBase + 128 + (size_t)lane * 4) = a1 * invD;
+        *(device float4*)(out + qBase + 256 + (size_t)lane * 4) = a2 * invD;
+        *(device float4*)(out + qBase + 384 + (size_t)lane * 4) = a3 * invD;
+        return;
+    }
+
+    // Generic fallback for any headDim <= 512
+    float qRegs[16];
+    float accRegs[16];
+    int nChunks = (headDim + 31) / 32;
+    for (int i = 0; i < nChunks; i++) {
+        int d = (int)lane + i * 32;
+        qRegs[i] = (d < headDim) ? Q[qBase + (size_t)d] : 0.0f;
+        accRegs[i] = 0.0f;
+    }
+    float maxVal = -INFINITY;
+    float denom = 0.0f;
+    for (int kp = kStart; kp <= kEnd; kp++) {
+        size_t kvOff = kvBase + (size_t)kp * (size_t)headDim;
+        float part = 0.0f;
+        for (int i = 0; i < nChunks; i++) {
+            int d = (int)lane + i * 32;
+            if (d < headDim) part += qRegs[i] * float(kCache[kvOff + (size_t)d]);
+        }
+        float score = simd_sum(part) * scale;
+        float newMax = max(maxVal, score);
+        float rescale = (denom > 0.0f) ? exp(maxVal - newMax) : 0.0f;
+        float w = exp(score - newMax);
+        denom = denom * rescale + w;
+        for (int i = 0; i < nChunks; i++) {
+            int d = (int)lane + i * 32;
+            float vv = (d < headDim) ? float(vCache[kvOff + (size_t)d]) : 0.0f;
+            accRegs[i] = accRegs[i] * rescale + w * vv;
+        }
+        maxVal = newMax;
+    }
+    float invD = 1.0f / denom;
+    for (int i = 0; i < nChunks; i++) {
+        int d = (int)lane + i * 32;
+        if (d < headDim) out[qBase + (size_t)d] = accRegs[i] * invD;
+    }
+}
+
+static inline float gelu_tanh_f32(float v) {
+    if (v > 10.0f) return v;
+    if (v < -10.0f) return 0.0f;
+    float x3 = v * v * v;
+    return 0.5f * v * (1.0f + tanh(0.7978845608f * (v + 0.044715f * x3)));
+}
+
+// Fused MoE Gate+Up+GeGLU for merged Q4_0 gate_up_exps [E, 2*nFF, nIn].
+// Rows 0..nFF-1 = gate, rows nFF..2*nFF-1 = up.
+// Grid: ((nFF + 3) / 4, topK, seqLen), TG: (64, 1, 1) (2 SGs, 2 rows/SG).
+kernel void moe_expert_gate_up_geglu_q4_0_f32(
+    device const float* x [[buffer(0)]],
+    device const uchar* gateUpExps [[buffer(1)]],
+    device const int* expertIndices [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant int& seqLen [[buffer(4)]],
+    constant int& topK [[buffer(5)]],
+    constant int& nIn [[buffer(6)]],
+    constant int& nFF [[buffer(7)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]])
+{
+    int r0 = int(gid.x) * 4 + int(simd_group) * 2;
+    int r1 = r0 + 1;
+    int kSlot = int(gid.y);
+    int t = int(gid.z);
+    if (r0 >= nFF || kSlot >= topK || t >= seqLen) return;
+
+    int e = expertIndices[t * topK + kSlot];
+    int numBlocks = nIn / 32;
+    ulong rowStride = (ulong)numBlocks * 18UL;
+    ulong expStride = (ulong)(2 * nFF) * rowStride;
+    ulong gBase0 = (ulong)e * expStride + (ulong)r0 * rowStride;
+    ulong uBase0 = gBase0 + (ulong)nFF * rowStride;
+
+    device const float* xRow = x + (ulong)t * (ulong)nIn;
+    device const uchar* gRow0 = gateUpExps + gBase0;
+    device const uchar* uRow0 = gateUpExps + uBase0;
+    bool hasR1 = (r1 < nFF);
+    device const uchar* gRow1 = hasR1 ? (gRow0 + rowStride) : gRow0;
+    device const uchar* uRow1 = hasR1 ? (uRow0 + rowStride) : uRow0;
+
+    short ix = short(simd_lane >> 1);
+    short il = short((simd_lane & 1) * 8);
+
+    float gSum0 = 0.0f, uSum0 = 0.0f;
+    float gSum1 = 0.0f, uSum1 = 0.0f;
+    for (int ib0 = ix; ib0 < numBlocks; ib0 += 16) {
+        int base_k = ib0 * 32 + il;
+        device const float4* yb4 = (device const float4*)(xRow + base_k);
+        float4 a0 = yb4[0];
+        float4 a1 = yb4[1];
+        float4 a2 = yb4[4];
+        float4 a3 = yb4[5];
+        float sumy = (a0.x + a0.y + a0.z + a0.w) + (a1.x + a1.y + a1.z + a1.w) +
+                     (a2.x + a2.y + a2.z + a2.w) + (a3.x + a3.y + a3.z + a3.w);
+        float4 y_l0 = float4(a0.x, a0.z, a1.x, a1.z);
+        float4 y_l1 = float4(a0.y, a0.w, a1.y, a1.w) * (1.0f / 256.0f);
+        float4 y_h0 = float4(a2.x, a2.z, a3.x, a3.z) * (1.0f / 16.0f);
+        float4 y_h1 = float4(a2.y, a2.w, a3.y, a3.w) * (1.0f / 4096.0f);
+
+        ulong bOff = (ulong)ib0 * 18UL;
+        {
+            device const uchar* bp = gRow0 + bOff;
+            float d = float(as_type<half>(*((device const ushort*)bp)));
+            ushort4 qv = *(device const packed_ushort4*)(bp + 2 + il);
+            float acc = dot(y_l0, float4(qv & 0x000F)) + dot(y_l1, float4(qv & 0x0F00))
+                      + dot(y_h0, float4(qv & 0x00F0)) + dot(y_h1, float4(qv & 0xF000));
+            gSum0 += d * (sumy * -8.0f + acc);
+        }
+        {
+            device const uchar* bp = uRow0 + bOff;
+            float d = float(as_type<half>(*((device const ushort*)bp)));
+            ushort4 qv = *(device const packed_ushort4*)(bp + 2 + il);
+            float acc = dot(y_l0, float4(qv & 0x000F)) + dot(y_l1, float4(qv & 0x0F00))
+                      + dot(y_h0, float4(qv & 0x00F0)) + dot(y_h1, float4(qv & 0xF000));
+            uSum0 += d * (sumy * -8.0f + acc);
+        }
+        if (hasR1) {
+            {
+                device const uchar* bp = gRow1 + bOff;
+                float d = float(as_type<half>(*((device const ushort*)bp)));
+                ushort4 qv = *(device const packed_ushort4*)(bp + 2 + il);
+                float acc = dot(y_l0, float4(qv & 0x000F)) + dot(y_l1, float4(qv & 0x0F00))
+                          + dot(y_h0, float4(qv & 0x00F0)) + dot(y_h1, float4(qv & 0xF000));
+                gSum1 += d * (sumy * -8.0f + acc);
+            }
+            {
+                device const uchar* bp = uRow1 + bOff;
+                float d = float(as_type<half>(*((device const ushort*)bp)));
+                ushort4 qv = *(device const packed_ushort4*)(bp + 2 + il);
+                float acc = dot(y_l0, float4(qv & 0x000F)) + dot(y_l1, float4(qv & 0x0F00))
+                          + dot(y_h0, float4(qv & 0x00F0)) + dot(y_h1, float4(qv & 0xF000));
+                uSum1 += d * (sumy * -8.0f + acc);
+            }
+        }
+    }
+
+    gSum0 = simd_sum(gSum0);
+    uSum0 = simd_sum(uSum0);
+    if (hasR1) {
+        gSum1 = simd_sum(gSum1);
+        uSum1 = simd_sum(uSum1);
+    }
+    if (simd_lane == 0) {
+        ulong outBase = (ulong)(t * topK + kSlot) * (ulong)nFF;
+        out[outBase + (ulong)r0] = gelu_tanh_f32(gSum0) * uSum0;
+        if (hasR1) {
+            out[outBase + (ulong)r1] = gelu_tanh_f32(gSum1) * uSum1;
+        }
+    }
+}
+
+// Fused MoE down-projection + weighted accumulation across all topK experts for Q4_0 down_exps [E, nOut, nFF],
+// with optional per-expert scale [E] F32.
+// Grid: ((nOut + 3) / 4, seqLen, 1), TG: (64, 1, 1) (2 SGs, 2 rows/SG).
+kernel void moe_expert_down_weighted_accum_q4_0_f32(
+    device const float* hidden [[buffer(0)]],
+    device const uchar* downExps [[buffer(1)]],
+    device const float* downExpsScale [[buffer(2)]],
+    device const int* expertIndices [[buffer(3)]],
+    device const float* expertWeights [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant int& seqLen [[buffer(6)]],
+    constant int& topK [[buffer(7)]],
+    constant int& nFF [[buffer(8)]],
+    constant int& nOut [[buffer(9)]],
+    constant int& hasScale [[buffer(10)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]])
+{
+    int r0 = int(gid.x) * 4 + int(simd_group) * 2;
+    int r1 = r0 + 1;
+    int t = int(gid.y);
+    if (r0 >= nOut || t >= seqLen) return;
+    bool hasR1 = (r1 < nOut);
+
+    int numBlocks = nFF / 32;
+    ulong rowStride = (ulong)numBlocks * 18UL;
+    ulong expStride = (ulong)nOut * rowStride;
+
+    short ix = short(simd_lane >> 1);
+    short il = short((simd_lane & 1) * 8);
+
+    float tot0 = 0.0f;
+    float tot1 = 0.0f;
+    for (int kSlot = 0; kSlot < topK; kSlot++) {
+        int e = expertIndices[t * topK + kSlot];
+        float w = expertWeights[t * topK + kSlot];
+        if (hasScale != 0) {
+            w *= downExpsScale[e];
+        }
+        device const float* hRow = hidden + (ulong)(t * topK + kSlot) * (ulong)nFF;
+        device const uchar* dRow0 = downExps + (ulong)e * expStride + (ulong)r0 * rowStride;
+        device const uchar* dRow1 = hasR1 ? (dRow0 + rowStride) : dRow0;
+
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        for (int ib0 = ix; ib0 < numBlocks; ib0 += 16) {
+            int base_k = ib0 * 32 + il;
+            device const float4* yb4 = (device const float4*)(hRow + base_k);
+            float4 a0 = yb4[0];
+            float4 a1 = yb4[1];
+            float4 a2 = yb4[4];
+            float4 a3 = yb4[5];
+            float sumy = (a0.x + a0.y + a0.z + a0.w) + (a1.x + a1.y + a1.z + a1.w) +
+                         (a2.x + a2.y + a2.z + a2.w) + (a3.x + a3.y + a3.z + a3.w);
+            float4 y_l0 = float4(a0.x, a0.z, a1.x, a1.z);
+            float4 y_l1 = float4(a0.y, a0.w, a1.y, a1.w) * (1.0f / 256.0f);
+            float4 y_h0 = float4(a2.x, a2.z, a3.x, a3.z) * (1.0f / 16.0f);
+            float4 y_h1 = float4(a2.y, a2.w, a3.y, a3.w) * (1.0f / 4096.0f);
+
+            ulong bOff = (ulong)ib0 * 18UL;
+            {
+                device const uchar* bp = dRow0 + bOff;
+                float d = float(as_type<half>(*((device const ushort*)bp)));
+                ushort4 qv = *(device const packed_ushort4*)(bp + 2 + il);
+                float dotv = dot(y_l0, float4(qv & 0x000F)) + dot(y_l1, float4(qv & 0x0F00))
+                           + dot(y_h0, float4(qv & 0x00F0)) + dot(y_h1, float4(qv & 0xF000));
+                acc0 += d * (sumy * -8.0f + dotv);
+            }
+            if (hasR1) {
+                device const uchar* bp = dRow1 + bOff;
+                float d = float(as_type<half>(*((device const ushort*)bp)));
+                ushort4 qv = *(device const packed_ushort4*)(bp + 2 + il);
+                float dotv = dot(y_l0, float4(qv & 0x000F)) + dot(y_l1, float4(qv & 0x0F00))
+                           + dot(y_h0, float4(qv & 0x00F0)) + dot(y_h1, float4(qv & 0xF000));
+                acc1 += d * (sumy * -8.0f + dotv);
+            }
+        }
+        tot0 += w * acc0;
+        if (hasR1) tot1 += w * acc1;
+    }
+
+    tot0 = simd_sum(tot0);
+    if (hasR1) tot1 = simd_sum(tot1);
+    if (simd_lane == 0) {
+        ulong outBase = (ulong)t * (ulong)nOut;
+        out[outBase + (ulong)r0] = tot0;
+        if (hasR1) out[outBase + (ulong)r1] = tot1;
     }
 }
 )";
@@ -21908,5 +22296,132 @@ void metal_inkling2_mtp_argmax_final_f32(
     enc_set_buffer(encoder, (__bridge id<MTLBuffer>)draftTokens, draftTokensOff, 2);
     enc_set_bytes(encoder, &stepIdx, sizeof(stepIdx), 3);
     enc_dispatch_tgs(encoder, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+    finish_encode(encoder);
+}
+
+void metal_scale_inplace_f32(
+    void* queuePtr, void* pipelinePtr,
+    void* x, uint64_t xOff,
+    int n, float scale) {
+    if (n <= 0) return;
+    VexelQueue* queue = (VexelQueue*)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+    VexelEncoder encoder = get_encoder(queue);
+    enc_set_pso(encoder, pipeline);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)x, xOff, 0);
+    enc_set_bytes(encoder, &n, sizeof(n), 1);
+    enc_set_bytes(encoder, &scale, sizeof(scale), 2);
+    NSUInteger tg = (NSUInteger)(n < 256 ? n : 256);
+    enc_dispatch_threads(encoder, MTLSizeMake((NSUInteger)n, 1, 1), MTLSizeMake(tg, 1, 1));
+    finish_encode(encoder);
+}
+
+void metal_mul_row_scale_f32(
+    void* queuePtr, void* pipelinePtr,
+    void* x, uint64_t xOff,
+    void* weight, uint64_t weightOff,
+    void* out, uint64_t outOff,
+    int rows, int cols, float scale) {
+    int total = rows * cols;
+    if (total <= 0) return;
+    VexelQueue* queue = (VexelQueue*)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+    VexelEncoder encoder = get_encoder(queue);
+    enc_set_pso(encoder, pipeline);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)x, xOff, 0);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)weight, weightOff, 1);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)out, outOff, 2);
+    enc_set_bytes(encoder, &rows, sizeof(rows), 3);
+    enc_set_bytes(encoder, &cols, sizeof(cols), 4);
+    enc_set_bytes(encoder, &scale, sizeof(scale), 5);
+    NSUInteger tg = (NSUInteger)(total < 256 ? total : 256);
+    enc_dispatch_threads(encoder, MTLSizeMake((NSUInteger)total, 1, 1), MTLSizeMake(tg, 1, 1));
+    finish_encode(encoder);
+}
+
+void metal_sdpa_general_f16(
+    void* queuePtr, void* pipelinePtr,
+    void* q, uint64_t qOff,
+    void* kCache, uint64_t kCacheOff,
+    void* vCache, uint64_t vCacheOff,
+    void* out, uint64_t outOff,
+    int seqLen, int startPos, int kvLen,
+    int numQHeads, int numKVHeads, int headDim, int kvHeadStride,
+    int swaWindow, int causal, float scale) {
+    if (seqLen <= 0 || numQHeads <= 0) return;
+    VexelQueue* queue = (VexelQueue*)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+    VexelEncoder encoder = get_encoder(queue);
+    enc_set_pso(encoder, pipeline);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)q, qOff, 0);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)kCache, kCacheOff, 1);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)vCache, vCacheOff, 2);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)out, outOff, 3);
+    enc_set_bytes(encoder, &seqLen, sizeof(seqLen), 4);
+    enc_set_bytes(encoder, &startPos, sizeof(startPos), 5);
+    enc_set_bytes(encoder, &kvLen, sizeof(kvLen), 6);
+    enc_set_bytes(encoder, &numQHeads, sizeof(numQHeads), 7);
+    enc_set_bytes(encoder, &numKVHeads, sizeof(numKVHeads), 8);
+    enc_set_bytes(encoder, &headDim, sizeof(headDim), 9);
+    enc_set_bytes(encoder, &kvHeadStride, sizeof(kvHeadStride), 10);
+    enc_set_bytes(encoder, &swaWindow, sizeof(swaWindow), 11);
+    enc_set_bytes(encoder, &causal, sizeof(causal), 12);
+    enc_set_bytes(encoder, &scale, sizeof(scale), 13);
+    enc_dispatch_tgs(encoder, MTLSizeMake((NSUInteger)numQHeads, (NSUInteger)seqLen, 1), MTLSizeMake(32, 1, 1));
+    finish_encode(encoder);
+}
+
+void metal_moe_expert_gate_up_geglu_q4_0_f32(
+    void* queuePtr, void* pipelinePtr,
+    void* x, uint64_t xOff,
+    void* gateUpExps, uint64_t gateUpExpsOff,
+    void* expertIndices, uint64_t expertIndicesOff,
+    void* out, uint64_t outOff,
+    int seqLen, int topK, int nIn, int nFF) {
+    if (seqLen <= 0 || topK <= 0 || nFF <= 0) return;
+    VexelQueue* queue = (VexelQueue*)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+    VexelEncoder encoder = get_encoder(queue);
+    enc_set_pso(encoder, pipeline);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)x, xOff, 0);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)gateUpExps, gateUpExpsOff, 1);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)expertIndices, expertIndicesOff, 2);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)out, outOff, 3);
+    enc_set_bytes(encoder, &seqLen, sizeof(seqLen), 4);
+    enc_set_bytes(encoder, &topK, sizeof(topK), 5);
+    enc_set_bytes(encoder, &nIn, sizeof(nIn), 6);
+    enc_set_bytes(encoder, &nFF, sizeof(nFF), 7);
+    NSUInteger gx = (NSUInteger)((nFF + 3) / 4);
+    enc_dispatch_tgs(encoder, MTLSizeMake(gx, (NSUInteger)topK, (NSUInteger)seqLen), MTLSizeMake(64, 1, 1));
+    finish_encode(encoder);
+}
+
+void metal_moe_expert_down_weighted_accum_q4_0_f32(
+    void* queuePtr, void* pipelinePtr,
+    void* hidden, uint64_t hiddenOff,
+    void* downExps, uint64_t downExpsOff,
+    void* downExpsScale, uint64_t downExpsScaleOff,
+    void* expertIndices, uint64_t expertIndicesOff,
+    void* expertWeights, uint64_t expertWeightsOff,
+    void* out, uint64_t outOff,
+    int seqLen, int topK, int nFF, int nOut, int hasScale) {
+    if (seqLen <= 0 || topK <= 0 || nOut <= 0) return;
+    VexelQueue* queue = (VexelQueue*)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+    VexelEncoder encoder = get_encoder(queue);
+    enc_set_pso(encoder, pipeline);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)hidden, hiddenOff, 0);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)downExps, downExpsOff, 1);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)downExpsScale, downExpsScaleOff, 2);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)expertIndices, expertIndicesOff, 3);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)expertWeights, expertWeightsOff, 4);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)out, outOff, 5);
+    enc_set_bytes(encoder, &seqLen, sizeof(seqLen), 6);
+    enc_set_bytes(encoder, &topK, sizeof(topK), 7);
+    enc_set_bytes(encoder, &nFF, sizeof(nFF), 8);
+    enc_set_bytes(encoder, &nOut, sizeof(nOut), 9);
+    enc_set_bytes(encoder, &hasScale, sizeof(hasScale), 10);
+    NSUInteger gx = (NSUInteger)((nOut + 3) / 4);
+    enc_dispatch_tgs(encoder, MTLSizeMake(gx, (NSUInteger)seqLen, 1), MTLSizeMake(64, 1, 1));
     finish_encode(encoder);
 }

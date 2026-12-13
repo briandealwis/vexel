@@ -64,6 +64,9 @@ type ModelRuntime struct {
 
 	// Looped Block Attention-Residual weights (when config.HasLoopAttnRes())
 	loopAttnRes *loopAttnResWeights
+
+	// Dual-Geometry Attention weights (when config.HasDualAttn(), e.g. Gemma 4)
+	dualAttn *dualAttnRuntime
 }
 
 // NewModelRuntime initializes a new model runtime.
@@ -114,6 +117,10 @@ func (m *ModelRuntime) Close() error {
 		}
 		m.pleTableMmap = nil
 		m.pleTableRaw = nil
+	}
+	if m.dualAttn != nil {
+		m.dualAttn.free(m.backend)
+		m.dualAttn = nil
 	}
 	if m.loopAttnRes != nil && m.loopAttnRes.store != nil {
 		if err := m.loopAttnRes.store.Close(); err != nil && firstErr == nil {
@@ -308,23 +315,28 @@ func (m *ModelRuntime) CreateGPUKVCache(maxSeqLen int) *GPUKVCache {
 	if useFP16 {
 		precision = KVPrecisionFP16
 	}
-	var hasKV func(int) bool
-	if m.config.HasLinearAttn() {
-		hasKV = func(i int) bool { return !m.config.IsLinearAttnLayer(i) }
+	var cache *GPUKVCache
+	if m.config.HasDualAttn() {
+		cache = newGPUKVCachePerLayer(m.backend, m.config, maxSeqLen, precision)
+	} else {
+		var hasKV func(int) bool
+		if m.config.HasLinearAttn() {
+			hasKV = func(i int) bool { return !m.config.IsLinearAttnLayer(i) }
+		}
+		numCacheLayers := m.config.NumHiddenLayers
+		if m.archExecutor != nil {
+			numCacheLayers = m.archExecutor.NumCacheLayers(&m.config)
+		}
+		cache = newGPUKVCacheWithLayerFilter(
+			m.backend,
+			numCacheLayers,
+			m.config.NumKeyValueHeads,
+			headDim,
+			maxSeqLen,
+			precision,
+			hasKV,
+		)
 	}
-	numCacheLayers := m.config.NumHiddenLayers
-	if m.archExecutor != nil {
-		numCacheLayers = m.archExecutor.NumCacheLayers(&m.config)
-	}
-	cache := newGPUKVCacheWithLayerFilter(
-		m.backend,
-		numCacheLayers,
-		m.config.NumKeyValueHeads,
-		headDim,
-		maxSeqLen,
-		precision,
-		hasKV,
-	)
 	if m.config.HasLinearAttn() {
 		cache.InitSSMState(m.config)
 	}

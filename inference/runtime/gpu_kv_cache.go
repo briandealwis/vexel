@@ -44,6 +44,12 @@ type GPUKVCache struct {
 	kBuffers []tensor.DevicePtr
 	vBuffers []tensor.DevicePtr
 
+	// Optional per-layer KV geometry for dual-geometry / KV-sharing architectures (e.g. Gemma 4).
+	// When nil, all layers use uniform numKVHeads/headDim and own their own KV buffers.
+	layerKVHeads   []int
+	layerHeadDims  []int
+	layerKVSources []int // source layer index; layerKVSources[i] != i means alias (do not double-free)
+
 	// Pluggable recurrent/convolutional state modules attached to this cache.
 	recurrentStates []RecurrentState
 	deltanet        *deltanetRecurrentState
@@ -132,6 +138,104 @@ func newGPUKVCacheWithLayerFilter(b backend.Backend, numLayers, numKVHeads, head
 	}
 
 	return cache
+}
+
+// newGPUKVCachePerLayer creates a GPU KV cache with per-layer (numKVHeads, headDim)
+// geometry and optional KV-layer sharing (layers where cfg.LayerKVSource(i) != i
+// alias their source layer's K/V buffers with zero extra GPU memory).
+func newGPUKVCachePerLayer(b backend.Backend, cfg ModelConfig, maxSeqLen int, precision KVPrecision) *GPUKVCache {
+	numLayers := cfg.NumHiddenLayers
+	cache := &GPUKVCache{
+		backend:        b,
+		numLayers:      numLayers,
+		numKVHeads:     cfg.NumKeyValueHeads,
+		headDim:        cfg.EffectiveHeadDim(),
+		maxSeqLen:      maxSeqLen,
+		useFP16:        precision == KVPrecisionFP16,
+		precision:      precision,
+		kBuffers:       make([]tensor.DevicePtr, numLayers),
+		vBuffers:       make([]tensor.DevicePtr, numLayers),
+		layerKVHeads:   make([]int, numLayers),
+		layerHeadDims:  make([]int, numLayers),
+		layerKVSources: make([]int, numLayers),
+	}
+
+	elemBytes := 4
+	if precision == KVPrecisionFP16 {
+		elemBytes = 2
+	}
+
+	for i := 0; i < numLayers; i++ {
+		src := cfg.LayerKVSource(i)
+		cache.layerKVSources[i] = src
+		if src != i && src >= 0 && src < i {
+			cache.layerKVHeads[i] = cache.layerKVHeads[src]
+			cache.layerHeadDims[i] = cache.layerHeadDims[src]
+			cache.kBuffers[i] = cache.kBuffers[src]
+			cache.vBuffers[i] = cache.vBuffers[src]
+			continue
+		}
+		nKV := cfg.LayerNumKVHeads(i)
+		hd := cfg.LayerHeadDim(i)
+		cache.layerKVHeads[i] = nKV
+		cache.layerHeadDims[i] = hd
+		var bufBytes int
+		if precision == KVPrecisionQ8_0 {
+			numBlocks := (maxSeqLen*nKV*hd + Q8BlockSize - 1) / Q8BlockSize
+			bufBytes = numBlocks * Q8BytesPerBlock
+		} else {
+			bufBytes = maxSeqLen * nKV * hd * elemBytes
+		}
+		cache.kBuffers[i] = allocPermanentBuf(b, bufBytes)
+		cache.vBuffers[i] = allocPermanentBuf(b, bufBytes)
+	}
+	return cache
+}
+
+// KVHeadStrideForLayer returns the per-KV-head stride in elements (maxSeqLen * headDim) for layerIdx.
+func (c *GPUKVCache) KVHeadStrideForLayer(layerIdx int) int {
+	if layerIdx >= 0 && layerIdx < len(c.layerHeadDims) && c.layerHeadDims[layerIdx] > 0 {
+		return c.maxSeqLen * c.layerHeadDims[layerIdx]
+	}
+	return c.maxSeqLen * c.headDim
+}
+
+// AppendKVLayer scatters [newTokens, layerKVHeads, layerHeadDim] F32/F16 K and V tensors
+// into layerIdx's KV cache buffers at the current seqLen without advancing seqLen
+// (caller advances seqLen once after all layers via AdvanceSeqLen).
+func (c *GPUKVCache) AppendKVLayer(layerIdx int, kPtr, vPtr tensor.DevicePtr, srcDType tensor.DType, newTokens int) (fullK, fullV tensor.DevicePtr, fullSeqLen int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.seqLen+newTokens > c.maxSeqLen {
+		panic(fmt.Sprintf("GPUKVCache.AppendKVLayer overflow: layer=%d seqLen=%d + newTokens=%d > maxSeqLen=%d",
+			layerIdx, c.seqLen, newTokens, c.maxSeqLen))
+	}
+
+	nKV := c.numKVHeads
+	hd := c.headDim
+	if layerIdx >= 0 && layerIdx < len(c.layerKVHeads) && c.layerKVHeads[layerIdx] > 0 {
+		nKV = c.layerKVHeads[layerIdx]
+		hd = c.layerHeadDims[layerIdx]
+	}
+
+	if c.useFP16 {
+		if fp16Ops, ok := c.backend.(backend.FP16Ops); ok {
+			if srcDType == tensor.Float32 {
+				fp16Ops.ScatterKVF32ToF16(kPtr, c.kBuffers[layerIdx], newTokens, nKV, hd, c.maxSeqLen, c.seqLen)
+				fp16Ops.ScatterKVF32ToF16(vPtr, c.vBuffers[layerIdx], newTokens, nKV, hd, c.maxSeqLen, c.seqLen)
+			} else {
+				fp16Ops.ScatterKVF16(kPtr, c.kBuffers[layerIdx], newTokens, nKV, hd, c.maxSeqLen, c.seqLen)
+				fp16Ops.ScatterKVF16(vPtr, c.vBuffers[layerIdx], newTokens, nKV, hd, c.maxSeqLen, c.seqLen)
+			}
+			return c.kBuffers[layerIdx], c.vBuffers[layerIdx], c.seqLen + newTokens
+		}
+	}
+	if scatter, ok := c.backend.(backend.KVScatter); ok {
+		scatter.ScatterKV(kPtr, c.kBuffers[layerIdx], newTokens, nKV, hd, c.maxSeqLen, c.seqLen)
+		scatter.ScatterKV(vPtr, c.vBuffers[layerIdx], newTokens, nKV, hd, c.maxSeqLen, c.seqLen)
+	}
+	return c.kBuffers[layerIdx], c.vBuffers[layerIdx], c.seqLen + newTokens
 }
 
 // allocPermanentBuf allocates a persistent GPU buffer excluded from ResetPool() recycling.
@@ -714,6 +818,9 @@ func (c *GPUKVCache) Free() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for i := 0; i < c.numLayers; i++ {
+		if i < len(c.layerKVSources) && c.layerKVSources[i] != i {
+			continue // Shared KV alias — freed via its source layer
+		}
 		if !c.kBuffers[i].IsNil() {
 			c.backend.Free(c.kBuffers[i])
 		}

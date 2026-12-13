@@ -1189,6 +1189,41 @@ void metal_inkling2_mtp_argmax_final_f32(
     void* partialIdx, uint64_t partialIdxOff,
     void* draftTokens, uint64_t draftTokensOff,
     int stepIdx);
+void metal_scale_inplace_f32(
+    void* queue, void* pipeline,
+    void* x, uint64_t xOff,
+    int n, float scale);
+void metal_mul_row_scale_f32(
+    void* queue, void* pipeline,
+    void* x, uint64_t xOff,
+    void* weight, uint64_t weightOff,
+    void* out, uint64_t outOff,
+    int rows, int cols, float scale);
+void metal_sdpa_general_f16(
+    void* queue, void* pipeline,
+    void* q, uint64_t qOff,
+    void* kCache, uint64_t kCacheOff,
+    void* vCache, uint64_t vCacheOff,
+    void* out, uint64_t outOff,
+    int seqLen, int startPos, int kvLen,
+    int numQHeads, int numKVHeads, int headDim, int kvHeadStride,
+    int swaWindow, int causal, float scale);
+void metal_moe_expert_gate_up_geglu_q4_0_f32(
+    void* queue, void* pipeline,
+    void* x, uint64_t xOff,
+    void* gateUpExps, uint64_t gateUpExpsOff,
+    void* expertIndices, uint64_t expertIndicesOff,
+    void* out, uint64_t outOff,
+    int seqLen, int topK, int nIn, int nFF);
+void metal_moe_expert_down_weighted_accum_q4_0_f32(
+    void* queue, void* pipeline,
+    void* hidden, uint64_t hiddenOff,
+    void* downExps, uint64_t downExpsOff,
+    void* downExpsScale, uint64_t downExpsScaleOff,
+    void* expertIndices, uint64_t expertIndicesOff,
+    void* expertWeights, uint64_t expertWeightsOff,
+    void* out, uint64_t outOff,
+    int seqLen, int topK, int nFF, int nOut, int hasScale);
 
 #ifdef __cplusplus
 }

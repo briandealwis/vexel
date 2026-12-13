@@ -526,6 +526,15 @@ type MoEOps interface {
 	// MoEExpertW2Accum_MXFP8 computes weighted sum of MXFP8 w2 [E, nOut, nFF] across topK experts.
 	MoEExpertW2Accum_MXFP8(hidden, w2FP8, w2Scale, expertIndices, expertWeights, out tensor.DevicePtr,
 		seqLen, topK, nFF, nOut int)
+
+	// MoEExpertGateUpGeGLU_Q4_0 computes fused GELU_tanh(x @ W_gate[e]^T) * (x @ W_up[e]^T)
+	// from merged Q4_0 gate_up_exps [E, 2*nFF, nIn] (rows 0..nFF-1 = gate, nFF..2*nFF-1 = up).
+	MoEExpertGateUpGeGLU_Q4_0(x, gateUpExps, expertIndices, out tensor.DevicePtr, seqLen, topK, nIn, nFF int)
+
+	// MoEExpertDownWeightedAccum_Q4_0 computes out[t] = sum_k w[t,k] * s[e] * (hidden[t,k] @ W_down[e]^T)
+	// from Q4_0 down_exps [E, nOut, nFF] and optional per-expert scale downExpsScale [E] F32.
+	MoEExpertDownWeightedAccum_Q4_0(hidden, downExps, downExpsScale, expertIndices, expertWeights, out tensor.DevicePtr,
+		seqLen, topK, nFF, nOut int)
 }
 
 // ConvOps is an optional interface for backends supporting causal depthwise convolutions
@@ -553,6 +562,12 @@ type NormOps interface {
 
 	// LogitSoftcap applies x[i] = cap * tanh(x[i] / cap) in-place.
 	LogitSoftcap(x tensor.DevicePtr, n int, cap float32)
+
+	// ScaleInPlace multiplies n float32 values in x by scalar scale in-place.
+	ScaleInPlace(x tensor.DevicePtr, n int, scale float32)
+
+	// MulRowScale computes out[r, c] = x[r, c] * weight[c] * scale across [rows, cols].
+	MulRowScale(x, weight, out tensor.DevicePtr, rows, cols int, scale float32)
 }
 
 // EmbeddingOps is an optional interface for reduced-precision embedding table lookups.
@@ -596,6 +611,13 @@ type AttentionExtOps interface {
 	// (with SWA window swaWindow if >0) AND all blockSize tokens in kBlk/vBlk [blockSize, numKVHeads, headDim].
 	BidirectionalBlockSDPAF16(q, kCache, vCache, kBlk, vBlk, out tensor.DevicePtr,
 		blockSize, ctxLen, numQHeads, numKVHeads, headDim, kvHeadStride, swaWindow int, scale float32)
+
+	// SDPAGeneralF16 runs GQA attention over FP16 KV cache [numKVHeads, maxSeqLen, headDim]
+	// supporting headDim up to 512, optional sliding window swaWindow (0=full), and causal or
+	// bidirectional masking (when causal=true, query t at posQ=startPos+t attends to [kStart..posQ];
+	// when causal=false, every query attends to [0..kvLen-1] with symmetric SWA if swaWindow>0).
+	SDPAGeneralF16(q, kCache, vCache, out tensor.DevicePtr,
+		seqLen, startPos, kvLen, numQHeads, numKVHeads, headDim, kvHeadStride, swaWindow int, causal bool, scale float32)
 }
 
 // BlockDraftOps provides GPU/CPU primitives for native Multi-Token Prediction / DSpark / DFlare

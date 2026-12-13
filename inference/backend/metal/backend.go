@@ -83,6 +83,10 @@ type Backend struct {
 	attnResPipeOnce sync.Once
 	attnRes         attnResPipelines
 
+	// Lazy compilation for Dual-Geometry Attention & Q4_0 GeGLU MoE pipelines
+	dualAttnPipeOnce sync.Once
+	dualAttn         dualAttnPipelines
+
 	// Buffer pool for temporary allocations
 	pool *bufferPool
 
@@ -688,6 +692,7 @@ func (b *Backend) Close() {
 	}
 	b.releaseHCMoEPipelines()
 	b.releaseAttnResPipelines()
+	b.releaseDualAttnPipelines()
 	if b.queue != nil {
 		C.metal_destroy_command_queue(b.queue)
 		b.queue = nil
@@ -1111,7 +1116,7 @@ func (b *Backend) MatMulQ4_0(a, bMat, out tensor.DevicePtr, m, n, k int) {
 		// Single row (decode) - use v2 matvec (llama.cpp-matched: 64 threads, NR0=4, fused nibble-masking)
 		C.metal_matvec_q4_0_v2_f32(b.queue, b.matvecQ4V2Pipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(n), C.int(k))
 	} else if m >= 2 && m <= 8 && k%32 == 0 && b.matmulQ4_0SmallMPipeline != nil {
-		// Small-M (2..8): shift-free FP32 register-resident weight reuse across all M tokens
+		// Small-M (2..8): FP32 simdgroup_float8x8 MMA reusing Q4_0 weights across all M tokens
 		C.metal_matmul_q4_0_smallm_f32(b.queue, b.matmulQ4_0SmallMPipeline, unsafe.Pointer(a.Addr()), C.uint64_t(a.Offset()), unsafe.Pointer(bMat.Addr()), C.uint64_t(bMat.Offset()), unsafe.Pointer(out.Addr()), C.uint64_t(out.Offset()), C.int(m), C.int(n), C.int(k))
 	} else if m >= 2 && k%32 == 0 && b.matmulQ4SimdgroupPipeline != nil {
 		// V1-blocked: 32×64×64 tiles, 8 SG, blocked 8×8 shared memory layout

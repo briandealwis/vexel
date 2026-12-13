@@ -328,7 +328,7 @@ func (m *ModelRuntime) LoadWeightsFromGGUF(gf *gguf.File) error {
 	}
 
 	// Map per_layer_token_embd.weight strictly on CPU if present (never in GPU RAM)
-	if m.config.HasPLE() {
+	if m.config.HasPLE() || m.config.HasPerLayerInput() {
 		if err := m.loadPLETableMmap(gf); err != nil {
 			return err
 		}
@@ -340,6 +340,12 @@ func (m *ModelRuntime) LoadWeightsFromGGUF(gf *gguf.File) error {
 	var mmapSegments []mmapSegment
 	if mmapAlloc, ok := m.backend.(backend.MmapAllocator); ok && os.Getenv("VEXEL_NO_MMAP") != "1" {
 		mmapSegments = buildShardMmapSegments(gf, mmapAlloc)
+	}
+
+	// Dual-geometry attention models (Gemma 4 E2B, 26B-A4B MoE, 31B Dense) load
+	// directly onto device via loadDualAttnGGUF.
+	if m.config.HasDualAttn() {
+		return m.loadDualAttnGGUF(gf, loader, mmapSegments)
 	}
 
 	// Helper to reverse GGUF ne[] dimensions to row-major shape.
@@ -911,6 +917,9 @@ func (m *ModelRuntime) LoadWeightsSafetensors(path string) error {
 // This should be called after LoadWeights if using GPU execution.
 // For CPU backend, this is a no-op since weights are already on CPU.
 func (m *ModelRuntime) CopyWeightsToDevice() error {
+	if m.dualAttn != nil {
+		return nil // loadDualAttnGGUF already mapped/uploaded all tensors directly onto device
+	}
 	// Helper to copy a single tensor to device
 	copyToDevice := func(t *tensor.Tensor) error {
 		if t.DevicePtr().IsNil() {

@@ -544,6 +544,9 @@ func (c ModelConfig) Executor() ArchExecutor {
 	if c.HasLoopAttnRes() {
 		return loopAttnResExecutor{}
 	}
+	if c.HasDualAttn() {
+		return dualAttnExecutor{}
+	}
 	return nil
 }
 
