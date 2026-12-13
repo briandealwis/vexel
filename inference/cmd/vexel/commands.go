@@ -153,6 +153,7 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose in
 		return nil, nil, nil, fmt.Errorf("copy weights: %w", err)
 	}
 	model.CreateGPUKVCache(maxContextLen)
+	model.SetupRoPEFreqs()
 	model.PrewarmBackend()
 
 	// Initialize GPU scratch allocator for decode & short-prompt prefill bump allocation.
@@ -217,7 +218,9 @@ func initSafetensorsModel(modelPath string, tokenizerPath string, maxTokens int,
 	go func() {
 		t, e := tokenizer.Load(tokSrc)
 		if e == nil {
-			if meta.EOSTokenID > 0 {
+			if len(meta.EOSTokenIDs) > 0 {
+				t.SetStopTokens(meta.EOSTokenIDs)
+			} else if meta.EOSTokenID > 0 {
 				t.SetEOS(meta.EOSTokenID)
 			}
 			t.SetAddBOS(meta.AddBOS)
@@ -256,6 +259,7 @@ func initSafetensorsModel(modelPath string, tokenizerPath string, maxTokens int,
 		return nil, nil, nil, err
 	}
 	model.CreateGPUKVCache(maxContextLen)
+	model.SetupRoPEFreqs()
 	model.PrewarmBackend()
 
 	if os.Getenv("VEXEL_NO_SCRATCH") != "1" && !modelCfg.UsesPooledIntermediates() {

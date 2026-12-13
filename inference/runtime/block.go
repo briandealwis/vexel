@@ -389,7 +389,8 @@ type BlockRuntime struct {
 	ropeFreqBuf tensor.DevicePtr
 
 	// Gemma 2 attention config
-	AttentionLogitSoftCap float32 // 0 = disabled, typically 30.0 for Gemma 2
+	QueryPreAttnScalar    float32 // Explicit attention scale denominator (0 = HeadDim)
+	AttentionLogitSoftCap float32 // 0 = disabled, typically 30.0/50.0 for Gemma 2
 	HasPostNorms          bool    // Apply post-norms after attn and MLP (before residual)
 
 	// Execution plan (set by ModelRuntime.BuildPlan)
@@ -469,6 +470,7 @@ func NewBlockRuntime(b backend.Backend, config ModelConfig) *BlockRuntime {
 	br.hybridOps, _ = b.(backend.HybridAttnOps)
 
 	// Gemma 2 attention config
+	br.QueryPreAttnScalar = config.QueryPreAttnScalar
 	br.AttentionLogitSoftCap = config.AttentionLogitSoftCap
 	br.HasPostNorms = config.HasPostNorms
 
@@ -492,7 +494,18 @@ func NewBlockRuntime(b backend.Backend, config ModelConfig) *BlockRuntime {
 
 // useSlidingWindow returns true if the given layer should use sliding window attention.
 // For WindowSliding: all layers use sliding window.
-// For WindowAlternating (Gemma 2): odd layers use sliding window, even layers use global.
+// attnScale returns the attention dot-product scale factor (1/sqrt(QueryPreAttnScalar)
+// if configured, otherwise 1/sqrt(HeadDim)).
+func (b *BlockRuntime) attnScale() float32 {
+	if b.QueryPreAttnScalar > 0 {
+		return float32(1.0 / sqrt(float64(b.QueryPreAttnScalar)))
+	}
+	return float32(1.0 / sqrt(float64(b.HeadDim)))
+}
+
+// useSlidingWindow returns true if the given layer should use sliding window attention.
+// For WindowSliding (Mistral): all layers use sliding window.
+// For WindowAlternating (Gemma 2): even layers (0, 2, 4...) use sliding window, odd layers use global (matching HF/llama.cpp).
 // For WindowGlobal: no layers use sliding window.
 func (b *BlockRuntime) useSlidingWindow(layerIdx int) bool {
 	if b.SlidingWindow <= 0 {
@@ -502,7 +515,7 @@ func (b *BlockRuntime) useSlidingWindow(layerIdx int) bool {
 	case WindowSliding:
 		return true
 	case WindowAlternating:
-		return layerIdx%2 == 1 // Odd layers use sliding window
+		return layerIdx%2 == 0 // Even layers use sliding window (HF/llama.cpp Gemma 2 convention)
 	default:
 		return false
 	}
@@ -698,7 +711,7 @@ func (b *BlockRuntime) Execute(x, scratch tensor.Tensor, kvCache *kv.KVCache, la
 	b.applyRoPE(qPtr, kPtr, headDim, numHeads, numKVHeads, seqLen, pos)
 
 	// 4. Attention
-	scale := float32(1.0 / sqrt(float64(headDim)))
+	scale := b.attnScale()
 	if seqLen == 1 {
 		if b.AttentionLogitSoftCap > 0 && b.softCapOps != nil {
 			b.softCapOps.SDPASoftCap(qPtr, kPtr, vPtr, attnOutPtr, seqLen, numHeads, numKVHeads, headDim, scale, b.AttentionLogitSoftCap, headDim)
@@ -880,7 +893,7 @@ func (b *BlockRuntime) ExecuteWithPagedKV(x, scratch tensor.Tensor, pagedCache *
 	b.applyRoPE(qPtr, kPtr, headDim, numHeads, numKVHeads, seqLen, startPos)
 
 	// 4. Store current K/V in cache and compute attention
-	scale := float32(1.0 / sqrt(float64(headDim)))
+	scale := b.attnScale()
 
 	// GPU-native paged path: scatter K/V into GPU block pool and run paged SDPA.
 	// Only used for decode (seqLen==1) where paged SDPA is available.
@@ -1881,7 +1894,7 @@ func (b *BlockRuntime) ExecuteWithGPUKV(x, scratch tensor.Tensor, gpuCache *GPUK
 	}
 
 	// 5. Attention: Q @ K^T -> softmax -> @ V
-	scale := float32(1.0 / sqrt(float64(headDim)))
+	scale := b.attnScale()
 
 	// Debug: dump Q, K, V before SDPA
 	debugThisLayerSDPA := debugDecode && (layerIdx <= 2 || layerIdx >= 30)

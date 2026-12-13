@@ -3,6 +3,7 @@ package runtime
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,7 +20,18 @@ type HFSafetensorsInfo struct {
 	ModelType         string
 	TieWordEmbeddings bool
 	EOSTokenID        int
+	EOSTokenIDs       []int
 	BOSTokenID        int
+	AddBOS            bool
+}
+
+type hfRoPEScaling struct {
+	RoPEType       string  `json:"rope_type"`
+	Type           string  `json:"type"`
+	Factor         float64 `json:"factor"`
+	LowFreqFactor  float64 `json:"low_freq_factor"`
+	HighFreqFactor float64 `json:"high_freq_factor"`
+	OrigMaxPos     int     `json:"original_max_position_embeddings"`
 }
 
 type hfRawConfig struct {
@@ -36,10 +48,12 @@ type hfRawConfig struct {
 	RMSNormEPS            float64         `json:"rms_norm_eps"`
 	LayerNormEPS          float64         `json:"layer_norm_eps"`
 	RoPETheta             float64         `json:"rope_theta"`
+	RoPEScaling           *hfRoPEScaling  `json:"rope_scaling"`
 	PartialRotaryFactor   float64         `json:"partial_rotary_factor"`
 	HiddenAct             string          `json:"hidden_act"`
 	HiddenActivation      string          `json:"hidden_activation"`
 	SlidingWindow         *int            `json:"sliding_window"`
+	QueryPreAttnScalar    float64         `json:"query_pre_attn_scalar"`
 	AttnLogitSoftcapping  float64         `json:"attn_logit_softcapping"`
 	FinalLogitSoftcapping float64         `json:"final_logit_softcapping"`
 	AttentionBias         bool            `json:"attention_bias"`
@@ -49,25 +63,112 @@ type hfRawConfig struct {
 	TextConfig            *hfRawConfig    `json:"text_config"`
 }
 
-func parseHFTokenID(raw json.RawMessage) int {
+func parseHFTokenIDs(raw json.RawMessage) []int {
 	if len(raw) == 0 {
-		return -1
+		return nil
 	}
 	var single int
 	if err := json.Unmarshal(raw, &single); err == nil {
-		return single
+		return []int{single}
 	}
 	var list []int
 	if err := json.Unmarshal(raw, &list); err == nil && len(list) > 0 {
-		return list[0]
+		return list
 	}
-	return -1
+	return nil
+}
+
+func parseHFTokenID(raw json.RawMessage) int {
+	ids := parseHFTokenIDs(raw)
+	if len(ids) == 0 {
+		return -1
+	}
+	return ids[0]
+}
+
+// computeScaledRoPEInvFreqs builds per-dimension inverse frequencies for HF rope_scaling
+// (currently supporting "llama3" smooth frequency scaling and "linear" scaling).
+func computeScaledRoPEInvFreqs(headDim int, theta float64, rs *hfRoPEScaling) ([]float32, error) {
+	if rs == nil || headDim <= 0 {
+		return nil, nil
+	}
+	kind := strings.ToLower(rs.RoPEType)
+	if kind == "" {
+		kind = strings.ToLower(rs.Type)
+	}
+	if kind == "" || kind == "default" {
+		return nil, nil
+	}
+	half := headDim / 2
+	invFreq := make([]float32, half)
+	switch kind {
+	case "linear":
+		factor := rs.Factor
+		if factor <= 0 {
+			factor = 1.0
+		}
+		for i := 0; i < half; i++ {
+			base := 1.0 / math.Pow(theta, float64(2*i)/float64(headDim))
+			invFreq[i] = float32(base / factor)
+		}
+		return invFreq, nil
+	case "llama3":
+		factor := rs.Factor
+		lowFreqFactor := rs.LowFreqFactor
+		highFreqFactor := rs.HighFreqFactor
+		origMaxPos := float64(rs.OrigMaxPos)
+		if factor <= 0 || origMaxPos <= 0 || highFreqFactor <= lowFreqFactor {
+			return nil, fmt.Errorf("hf_safetensors: invalid llama3 rope_scaling parameters: %+v", *rs)
+		}
+		lowFreqWavelen := origMaxPos / lowFreqFactor
+		highFreqWavelen := origMaxPos / highFreqFactor
+		for i := 0; i < half; i++ {
+			freq := 1.0 / math.Pow(theta, float64(2*i)/float64(headDim))
+			wavelen := 2.0 * math.Pi / freq
+			var scaled float64
+			if wavelen < highFreqWavelen {
+				scaled = freq
+			} else if wavelen > lowFreqWavelen {
+				scaled = freq / factor
+			} else {
+				smooth := (origMaxPos/wavelen - lowFreqFactor) / (highFreqFactor - lowFreqFactor)
+				scaled = (1.0-smooth)*(freq/factor) + smooth*freq
+			}
+			invFreq[i] = float32(scaled)
+		}
+		return invFreq, nil
+	default:
+		return nil, fmt.Errorf("hf_safetensors: unsupported rope_scaling type %q", kind)
+	}
+}
+
+func mergeUniqueInts(dst []int, extra []int) []int {
+	seen := make(map[int]struct{}, len(dst)+len(extra))
+	out := make([]int, 0, len(dst)+len(extra))
+	for _, v := range dst {
+		if v < 0 {
+			continue
+		}
+		if _, ok := seen[v]; !ok {
+			seen[v] = struct{}{}
+			out = append(out, v)
+		}
+	}
+	for _, v := range extra {
+		if v < 0 {
+			continue
+		}
+		if _, ok := seen[v]; !ok {
+			seen[v] = struct{}{}
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // LoadHFSafetensorsConfig parses a HuggingFace config.json into a ModelConfig for standard
-// decoder-only transformer architectures (llama, mistral, qwen2, qwen3, gemma, gemma2, phi3, etc.).
-// For specialized architectures with dedicated config loaders (e.g. Inkling 2), callers should
-// check those first or use LoadSafetensorsConfig.
+// decoder-only transformer architectures (llama, mistral, qwen2, qwen3, gemma, gemma2, etc.).
+// For specialized architectures with dedicated config loaders, callers should use LoadSafetensorsConfig.
 func LoadHFSafetensorsConfig(modelPath string) (HFSafetensorsInfo, error) {
 	dir, ok := safetensors.ResolveDir(modelPath)
 	if !ok {
@@ -102,6 +203,10 @@ func LoadHFSafetensorsConfig(modelPath string) (HFSafetensorsInfo, error) {
 	}
 
 	mt := strings.ToLower(c.ModelType)
+	if mt == "phi3" {
+		return HFSafetensorsInfo{}, fmt.Errorf("hf_safetensors: model_type %q uses fused qkv_proj/gate_up_proj weights which are not yet supported by the HF safetensors loader (use GGUF)", mt)
+	}
+
 	numKVHeads := c.NumKeyValueHeads
 	if numKVHeads <= 0 {
 		numKVHeads = c.NumAttentionHeads
@@ -129,6 +234,10 @@ func LoadHFSafetensorsConfig(modelPath string) (HFSafetensorsInfo, error) {
 	if c.PartialRotaryFactor > 0 && c.PartialRotaryFactor < 1.0 {
 		ropeDim = int(float64(headDim) * c.PartialRotaryFactor)
 	}
+	ropeFreqScales, err := computeScaledRoPEInvFreqs(headDim, ropeTheta, c.RoPEScaling)
+	if err != nil {
+		return HFSafetensorsInfo{}, err
+	}
 
 	mlpType := MLPSwiGLU
 	act := strings.ToLower(c.HiddenActivation)
@@ -147,22 +256,36 @@ func LoadHFSafetensorsConfig(modelPath string) (HFSafetensorsInfo, error) {
 	}
 
 	var hasPostNorms bool
+	var embedScale float32
+	var queryPreAttnScalar float32
 	var attnSoftCap float32
+	var finalSoftCap float32
+	if c.QueryPreAttnScalar > 0 {
+		queryPreAttnScalar = float32(c.QueryPreAttnScalar)
+	}
 	if c.AttnLogitSoftcapping > 0 {
 		attnSoftCap = float32(c.AttnLogitSoftcapping)
+	}
+	if c.FinalLogitSoftcapping > 0 {
+		finalSoftCap = float32(c.FinalLogitSoftcapping)
 	}
 
 	switch mt {
 	case "gemma":
 		mlpType = MLPGeGLU
+		embedScale = float32(math.Sqrt(float64(c.HiddenSize)))
 	case "gemma2":
 		mlpType = MLPGeGLU
+		embedScale = float32(math.Sqrt(float64(c.HiddenSize)))
 		hasPostNorms = true
 		if slidingWindow > 0 {
 			windowType = WindowAlternating
 		}
 		if attnSoftCap == 0 {
-			attnSoftCap = 30.0
+			attnSoftCap = 50.0
+		}
+		if finalSoftCap == 0 {
+			finalSoftCap = 30.0
 		}
 	case "mistral":
 		if slidingWindow > 0 {
@@ -177,6 +300,33 @@ func LoadHFSafetensorsConfig(modelPath string) (HFSafetensorsInfo, error) {
 		tieWord = true
 	}
 
+	// Collect stop tokens from config.json and optional generation_config.json.
+	eosIDs := parseHFTokenIDs(c.EOSTokenID)
+	if genRaw, err := os.ReadFile(filepath.Join(dir, "generation_config.json")); err == nil {
+		var genCfg struct {
+			EOSTokenID json.RawMessage `json:"eos_token_id"`
+		}
+		if json.Unmarshal(genRaw, &genCfg) == nil {
+			eosIDs = mergeUniqueInts(eosIDs, parseHFTokenIDs(genCfg.EOSTokenID))
+		}
+	}
+	primaryEOS := -1
+	if len(eosIDs) > 0 {
+		primaryEOS = eosIDs[0]
+	}
+	bosID := parseHFTokenID(c.BOSTokenID)
+
+	// Determine AddBOS from tokenizer_config.json when present; avoid spurious BOS on Qwen2/3.
+	addBOS := bosID >= 0 && mt != "qwen2" && mt != "qwen3" && mt != "qwen3_5"
+	if tokRaw, err := os.ReadFile(filepath.Join(dir, "tokenizer_config.json")); err == nil {
+		var tokCfg struct {
+			AddBOSToken *bool `json:"add_bos_token"`
+		}
+		if json.Unmarshal(tokRaw, &tokCfg) == nil && tokCfg.AddBOSToken != nil {
+			addBOS = *tokCfg.AddBOSToken
+		}
+	}
+
 	cfg := ModelConfig{
 		HiddenSize:            c.HiddenSize,
 		IntermediateSize:      c.IntermediateSize,
@@ -187,6 +337,7 @@ func LoadHFSafetensorsConfig(modelPath string) (HFSafetensorsInfo, error) {
 		VocabSize:             c.VocabSize,
 		MaxSeqLen:             maxSeqLen,
 		RoPETheta:             ropeTheta,
+		RoPEFreqScales:        ropeFreqScales,
 		RMSNormEPS:            eps,
 		DType:                 tensor.Float32,
 		NormType:              NormRMSNorm,
@@ -196,7 +347,10 @@ func LoadHFSafetensorsConfig(modelPath string) (HFSafetensorsInfo, error) {
 		RoPENeox:              true, // HuggingFace safetensors always store weights in rotate_half (NeoX) layout
 		SlidingWindow:         slidingWindow,
 		AttentionWindowType:   windowType,
+		EmbedScale:            embedScale,
+		QueryPreAttnScalar:    queryPreAttnScalar,
 		AttentionLogitSoftCap: attnSoftCap,
+		FinalLogitSoftCap:     finalSoftCap,
 		HasPostNorms:          hasPostNorms,
 		Architecture:          mt,
 	}
@@ -206,8 +360,10 @@ func LoadHFSafetensorsConfig(modelPath string) (HFSafetensorsInfo, error) {
 		ModelDir:          dir,
 		ModelType:         mt,
 		TieWordEmbeddings: tieWord,
-		EOSTokenID:        parseHFTokenID(c.EOSTokenID),
-		BOSTokenID:        parseHFTokenID(c.BOSTokenID),
+		EOSTokenID:        primaryEOS,
+		EOSTokenIDs:       eosIDs,
+		BOSTokenID:        bosID,
+		AddBOS:            addBOS,
 	}, nil
 }
 
@@ -218,6 +374,7 @@ type SafetensorsMeta struct {
 	Config       ModelConfig
 	ModelDir     string
 	EOSTokenID   int
+	EOSTokenIDs  []int
 	AddBOS       bool
 	PreferMetal3 bool
 }
@@ -230,10 +387,15 @@ func LoadSafetensorsConfig(modelPath string) (SafetensorsMeta, error) {
 		if err != nil {
 			return SafetensorsMeta{}, err
 		}
+		var eosIDs []int
+		if cfg.LoopAttnRes.EOSTokenID >= 0 {
+			eosIDs = []int{cfg.LoopAttnRes.EOSTokenID}
+		}
 		return SafetensorsMeta{
 			Config:       cfg,
 			ModelDir:     cfg.LoopAttnRes.ModelDir,
 			EOSTokenID:   cfg.LoopAttnRes.EOSTokenID,
+			EOSTokenIDs:  eosIDs,
 			AddBOS:       false,
 			PreferMetal3: true, // avoids macOS 27 Metal 4 dual-residency-set stalls with bundled child drafter
 		}, nil
@@ -243,10 +405,11 @@ func LoadSafetensorsConfig(modelPath string) (SafetensorsMeta, error) {
 		return SafetensorsMeta{}, err
 	}
 	return SafetensorsMeta{
-		Config:     info.Config,
-		ModelDir:   info.ModelDir,
-		EOSTokenID: info.EOSTokenID,
-		AddBOS:     info.BOSTokenID >= 0,
+		Config:      info.Config,
+		ModelDir:    info.ModelDir,
+		EOSTokenID:  info.EOSTokenID,
+		EOSTokenIDs: info.EOSTokenIDs,
+		AddBOS:      info.AddBOS,
 	}, nil
 }
 

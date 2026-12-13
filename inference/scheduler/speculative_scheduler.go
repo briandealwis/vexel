@@ -182,10 +182,7 @@ func (ss *SpeculativeScheduler) runSpeculativeDecodeStep(ctx context.Context, ba
 	ss.specMetrics = ss.decoder.Metrics()
 
 	// Process each accepted token into the sequence
-	eosToken := 2
-	if ss.tokenizer != nil {
-		eosToken = ss.tokenizer.EOS()
-	}
+	// Check stop tokens via ss.isStopToken
 
 	emitted := 0
 	for _, tokenID := range acceptedTokens {
@@ -198,7 +195,7 @@ func (ss *SpeculativeScheduler) runSpeculativeDecodeStep(ctx context.Context, ba
 		emitted++
 
 		// Check for EOS
-		if tokenID == eosToken {
+		if ss.isStopToken(tokenID) {
 			ss.recordFirstToken(seq)
 			seq.SetState(StateFinished)
 			seq.Close()

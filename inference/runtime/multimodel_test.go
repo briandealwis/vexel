@@ -448,18 +448,18 @@ func TestAlternatingWindowSelection(t *testing.T) {
 		AttentionWindowType: cfg.AttentionWindowType,
 	}
 
-	// Test useSlidingWindow
+	// Test useSlidingWindow (HF/llama.cpp Gemma 2 convention: even layers = sliding, odd = global)
 	t.Run("useSlidingWindow", func(t *testing.T) {
 		tests := []struct {
 			layerIdx int
 			want     bool
 		}{
-			{0, false}, // Even → global
-			{1, true},  // Odd → sliding
-			{2, false}, // Even → global
-			{3, true},  // Odd → sliding
-			{10, false},
-			{11, true},
+			{0, true},  // Even → sliding
+			{1, false}, // Odd → global
+			{2, true},  // Even → sliding
+			{3, false}, // Odd → global
+			{10, true},
+			{11, false},
 		}
 		for _, tt := range tests {
 			got := br.useSlidingWindow(tt.layerIdx)
@@ -472,22 +472,22 @@ func TestAlternatingWindowSelection(t *testing.T) {
 	// Test effectiveKVLen for alternating pattern
 	t.Run("effectiveKVLen_alternating", func(t *testing.T) {
 		tests := []struct {
-			layerIdx    int
-			totalKVLen  int
-			wantKVLen   int
+			layerIdx     int
+			totalKVLen   int
+			wantKVLen    int
 			wantStartPos int
 		}{
-			// Even layers (global) - always use full context
-			{0, 200, 200, 0},
-			{0, 50, 50, 0},   // Below window - no change
-			{2, 1000, 1000, 0},
+			// Odd layers (global) - always use full context
+			{1, 200, 200, 0},
+			{1, 50, 50, 0}, // Below window - no change
+			{3, 1000, 1000, 0},
 
-			// Odd layers (sliding) - cap at window size
-			{1, 200, 128, 72},   // 200 > 128, so window=128, startPos=72
-			{3, 500, 128, 372},  // 500 > 128, so window=128, startPos=372
-			{1, 50, 50, 0},      // 50 < 128, no truncation needed
-			{1, 128, 128, 0},    // Exactly window size, no truncation
-			{1, 129, 128, 1},    // Just over, trim 1
+			// Even layers (sliding) - cap at window size
+			{0, 200, 128, 72},  // 200 > 128, so window=128, startPos=72
+			{2, 500, 128, 372}, // 500 > 128, so window=128, startPos=372
+			{0, 50, 50, 0},     // 50 < 128, no truncation needed
+			{0, 128, 128, 0},   // Exactly window size, no truncation
+			{0, 129, 128, 1},   // Just over, trim 1
 		}
 		for _, tt := range tests {
 			gotKVLen, gotStartPos := br.effectiveKVLen(tt.layerIdx, tt.totalKVLen)

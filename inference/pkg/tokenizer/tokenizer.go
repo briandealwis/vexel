@@ -16,9 +16,10 @@ type Tokenizer struct {
 	vocab         map[string]int
 	ids           map[int]string
 	idSlice       []string // Dense id->token table when IDs are contiguous 0..N-1 (avoids 248K map build)
-	bos           int      // Beginning of sequence token
-	eos           int      // End of sequence token
-	addBos        bool     // Whether to add BOS token to prompts (false for Phi-2, GPT-2)
+	bos           int              // Beginning of sequence token
+	eos           int              // Primary end of sequence token
+	stopTokens    map[int]struct{} // Optional additional stop token IDs (e.g. <|eot_id|>, <|im_end|>)
+	addBos        bool             // Whether to add BOS token to prompts (false for Phi-2, GPT-2, Qwen2/3)
 	specialTokens []string // Special tokens to match before BPE (longest first)
 	useByteLevel  bool     // Whether to use ByteLevel BPE (spaces -> Ġ)
 }
@@ -45,9 +46,39 @@ type Config struct {
 	UseByteLevel  bool
 }
 
-// SetEOS overrides the end-of-sequence token ID (e.g. from HuggingFace config.json).
+// SetEOS overrides the primary end-of-sequence token ID (e.g. from HuggingFace config.json).
 func (t *Tokenizer) SetEOS(id int) {
 	t.eos = id
+}
+
+// SetStopTokens registers a full set of stop / EOS token IDs (e.g. Llama 3 [128001, 128009]
+// or Qwen [151645, 151643]). The primary EOS token is also set to ids[0] if non-empty.
+func (t *Tokenizer) SetStopTokens(ids []int) {
+	if len(ids) == 0 {
+		return
+	}
+	t.eos = ids[0]
+	t.stopTokens = make(map[int]struct{}, len(ids))
+	for _, id := range ids {
+		if id >= 0 {
+			t.stopTokens[id] = struct{}{}
+		}
+	}
+}
+
+// IsStopToken reports whether token ID id terminates generation (matches EOS or any configured stop token).
+func (t *Tokenizer) IsStopToken(id int) bool {
+	if t == nil {
+		return id == 2
+	}
+	if id == t.eos {
+		return true
+	}
+	if t.stopTokens != nil {
+		_, ok := t.stopTokens[id]
+		return ok
+	}
+	return false
 }
 
 // SetAddBOS overrides whether a BOS token is prepended during encoding.

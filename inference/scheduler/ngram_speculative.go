@@ -251,10 +251,7 @@ func (ns *NGramSpeculativeScheduler) runNGramDecodeStep(ctx context.Context, bat
 	acceptedTokens = append(acceptedTokens, draftTokens[:numAccepted]...)
 	acceptedTokens = append(acceptedTokens, finalToken)
 
-	eosToken := 2
-	if ns.tokenizer != nil {
-		eosToken = ns.tokenizer.EOS()
-	}
+	// Check stop tokens via ns.isStopToken
 
 	emitted := 0
 	for _, tokenID := range acceptedTokens {
@@ -265,7 +262,7 @@ func (ns *NGramSpeculativeScheduler) runNGramDecodeStep(ctx context.Context, bat
 		seq.AddGeneratedToken(tokenID)
 		emitted++
 
-		if tokenID == eosToken {
+		if ns.isStopToken(tokenID) {
 			ns.recordFirstToken(seq)
 			seq.SetState(StateFinished)
 			seq.Close()

@@ -119,6 +119,14 @@ func (s *Scheduler) wakeUp() {
 	}
 }
 
+// isStopToken reports whether tokenID terminates generation (matches EOS or any configured stop token).
+func (s *Scheduler) isStopToken(tokenID int) bool {
+	if s.tokenizer != nil {
+		return s.tokenizer.IsStopToken(tokenID)
+	}
+	return tokenID == 2
+}
+
 // recordFirstToken records the time-to-first-token for seq if not already recorded.
 // Must be called before pushing the token to seq.TokenChan() or closing seq so that
 // consumers observe the recorded TTFT immediately upon receiving the first token.
@@ -344,11 +352,7 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 					}
 					tokenID := s.sampler.Sample(singleLogitsData)
 					seq.AddGeneratedToken(tokenID)
-					eosToken := 2
-					if s.tokenizer != nil {
-						eosToken = s.tokenizer.EOS()
-					}
-					if tokenID == eosToken {
+					if s.isStopToken(tokenID) {
 						s.recordFirstToken(seq)
 						seq.SetState(StateFinished)
 						seq.Close()
@@ -397,11 +401,7 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 					}
 					tokenID := s.sampler.Sample(singleLogitsData)
 					seq.AddGeneratedToken(tokenID)
-					eosToken := 2
-					if s.tokenizer != nil {
-						eosToken = s.tokenizer.EOS()
-					}
-					if tokenID == eosToken {
+					if s.isStopToken(tokenID) {
 						s.recordFirstToken(seq)
 						seq.SetState(StateFinished)
 						seq.Close()
@@ -465,11 +465,7 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 			seq.AddGeneratedToken(tokenID)
 
 			// Check for EOS
-			eosToken := 2
-			if s.tokenizer != nil {
-				eosToken = s.tokenizer.EOS()
-			}
-			if tokenID == eosToken {
+			if s.isStopToken(tokenID) {
 				s.recordFirstToken(seq)
 				seq.SetState(StateFinished)
 				seq.Close()
@@ -515,11 +511,7 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 				seq.AddGeneratedToken(tokenID)
 
 				// Check for EOS
-				eosToken := 2
-				if s.tokenizer != nil {
-					eosToken = s.tokenizer.EOS()
-				}
-				if tokenID == eosToken {
+				if s.isStopToken(tokenID) {
 					s.recordFirstToken(seq)
 					seq.SetState(StateFinished)
 					seq.Close()
@@ -606,11 +598,7 @@ func (s *Scheduler) runBatchedPrefill(seq *Sequence) error {
 	s.mu.Unlock()
 
 	// Check for EOS
-	eosToken := 2
-	if s.tokenizer != nil {
-		eosToken = s.tokenizer.EOS()
-	}
-	if tokenID == eosToken {
+	if s.isStopToken(tokenID) {
 		s.recordFirstToken(seq)
 		seq.SetState(StateFinished)
 		seq.Close()
@@ -698,11 +686,7 @@ func (s *Scheduler) runGPUPrefill(seq *Sequence) error {
 	s.mu.Unlock()
 
 	// Check for EOS
-	eosToken := 2
-	if s.tokenizer != nil {
-		eosToken = s.tokenizer.EOS()
-	}
-	if tokenID == eosToken {
+	if s.isStopToken(tokenID) {
 		s.recordFirstToken(seq)
 		seq.SetState(StateFinished)
 		seq.Close()

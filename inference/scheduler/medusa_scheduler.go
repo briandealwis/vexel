@@ -310,11 +310,7 @@ func (ms *MedusaScheduler) runDecodeStepWithTraining(ctx context.Context, batch 
 		ms.lastHidden = hidden
 
 		// Check for EOS
-		eosToken := 2
-		if ms.tokenizer != nil {
-			eosToken = ms.tokenizer.EOS()
-		}
-		if tokenID == eosToken {
+		if ms.isStopToken(tokenID) {
 			ms.recordFirstToken(seq)
 			seq.SetState(StateFinished)
 			seq.Close()
@@ -567,10 +563,7 @@ func (ms *MedusaScheduler) runMedusaDecodeStep(ctx context.Context, batch []*Seq
 	ms.metrics.DecodeTokens += len(acceptedTokens)
 
 	// Process each accepted token
-	eosToken := 2
-	if ms.tokenizer != nil {
-		eosToken = ms.tokenizer.EOS()
-	}
+	// Check stop tokens via ms.isStopToken
 
 	for _, tokenID := range acceptedTokens {
 		seq.AdvancePosition()
@@ -581,7 +574,7 @@ func (ms *MedusaScheduler) runMedusaDecodeStep(ctx context.Context, batch []*Seq
 		seq.AddGeneratedToken(tokenID)
 
 		// Check for EOS
-		if tokenID == eosToken {
+		if ms.isStopToken(tokenID) {
 			ms.recordFirstToken(seq)
 			seq.SetState(StateFinished)
 			seq.Close()
@@ -761,10 +754,7 @@ func (ms *MedusaScheduler) runTreeMedusaDecodeStep(ctx context.Context, batch []
 	ms.metrics.TotalTokens += len(acceptedTokens)
 	ms.metrics.DecodeTokens += len(acceptedTokens)
 
-	eosToken := 2
-	if ms.tokenizer != nil {
-		eosToken = ms.tokenizer.EOS()
-	}
+	// Check stop tokens via ms.isStopToken
 
 	for _, tokenID := range acceptedTokens {
 		seq.AdvancePosition()
@@ -774,7 +764,7 @@ func (ms *MedusaScheduler) runTreeMedusaDecodeStep(ctx context.Context, batch []
 
 		seq.AddGeneratedToken(tokenID)
 
-		if tokenID == eosToken {
+		if ms.isStopToken(tokenID) {
 			ms.recordFirstToken(seq)
 			seq.SetState(StateFinished)
 			seq.Close()

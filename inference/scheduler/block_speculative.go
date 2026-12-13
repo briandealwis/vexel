@@ -162,11 +162,7 @@ func (bs *BlockSpeculativeScheduler) runBlockPrefill(seq *Sequence) error {
 	bs.metrics.PrefillTime += prefillTime
 	bs.mu.Unlock()
 
-	eosToken := 2
-	if bs.tokenizer != nil {
-		eosToken = bs.tokenizer.EOS()
-	}
-	if tokenID == eosToken {
+	if bs.isStopToken(tokenID) {
 		bs.recordFirstToken(seq)
 		seq.SetState(StateFinished)
 		seq.Close()
@@ -296,11 +292,6 @@ func (bs *BlockSpeculativeScheduler) runBlockDecodeStep(ctx context.Context, bat
 	acceptedTokens = append(acceptedTokens, draftTokens[:numAccepted]...)
 	acceptedTokens = append(acceptedTokens, bonusToken)
 
-	eosToken := 2
-	if bs.tokenizer != nil {
-		eosToken = bs.tokenizer.EOS()
-	}
-
 	emitted := 0
 	finished := false
 	for _, tokenID := range acceptedTokens {
@@ -311,7 +302,7 @@ func (bs *BlockSpeculativeScheduler) runBlockDecodeStep(ctx context.Context, bat
 		seq.AddGeneratedToken(tokenID)
 		emitted++
 
-		if tokenID == eosToken {
+		if bs.isStopToken(tokenID) {
 			bs.recordFirstToken(seq)
 			seq.SetState(StateFinished)
 			seq.Close()

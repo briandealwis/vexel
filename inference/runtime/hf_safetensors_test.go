@@ -118,8 +118,54 @@ func TestLoadHFSafetensorsConfigVariants(t *testing.T) {
 		if info.Config.HeadDim != 128 || info.Config.NumKeyValueHeads != 8 || !info.Config.RoPENeox {
 			t.Fatalf("unexpected qwen3 config: %+v", info.Config)
 		}
-		if info.EOSTokenID != 151645 || !info.TieWordEmbeddings {
-			t.Fatalf("unexpected eos=%d tie=%v", info.EOSTokenID, info.TieWordEmbeddings)
+		if info.EOSTokenID != 151645 || len(info.EOSTokenIDs) != 2 || info.EOSTokenIDs[1] != 151643 || !info.TieWordEmbeddings || info.AddBOS {
+			t.Fatalf("unexpected eos=%d eosIDs=%v tie=%v addBOS=%v", info.EOSTokenID, info.EOSTokenIDs, info.TieWordEmbeddings, info.AddBOS)
+		}
+	})
+
+	t.Run("llama3_rope_scaling_and_stop_tokens", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgJSON := `{
+			"model_type": "llama",
+			"hidden_size": 2048,
+			"intermediate_size": 8192,
+			"num_hidden_layers": 16,
+			"num_attention_heads": 32,
+			"num_key_value_heads": 8,
+			"vocab_size": 128256,
+			"max_position_embeddings": 131072,
+			"rms_norm_eps": 1e-5,
+			"rope_theta": 500000.0,
+			"rope_scaling": {
+				"rope_type": "llama3",
+				"factor": 32.0,
+				"low_freq_factor": 1.0,
+				"high_freq_factor": 4.0,
+				"original_max_position_embeddings": 8192
+			},
+			"bos_token_id": 128000,
+			"eos_token_id": [128001, 128008, 128009]
+		}`
+		if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(cfgJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		info, err := LoadHFSafetensorsConfig(dir)
+		if err != nil {
+			t.Fatalf("LoadHFSafetensorsConfig: %v", err)
+		}
+		if len(info.Config.RoPEFreqScales) != 32 { // headDim=64 -> half=32
+			t.Fatalf("RoPEFreqScales len = %d, want 32", len(info.Config.RoPEFreqScales))
+		}
+		// High-frequency dim 0 should be unscaled (~1.0), low-frequency dim 31 should be scaled by factor 32
+		if math.Abs(float64(info.Config.RoPEFreqScales[0])-1.0) > 1e-5 {
+			t.Fatalf("RoPEFreqScales[0] = %v, want ~1.0", info.Config.RoPEFreqScales[0])
+		}
+		unscaledLast := float32(1.0 / math.Pow(500000.0, 62.0/64.0))
+		if math.Abs(float64(info.Config.RoPEFreqScales[31]-unscaledLast/32.0)) > 1e-9 {
+			t.Fatalf("RoPEFreqScales[31] = %g, want %g", info.Config.RoPEFreqScales[31], unscaledLast/32.0)
+		}
+		if len(info.EOSTokenIDs) != 3 || !info.AddBOS {
+			t.Fatalf("unexpected eosIDs=%v addBOS=%v", info.EOSTokenIDs, info.AddBOS)
 		}
 	})
 
@@ -135,7 +181,9 @@ func TestLoadHFSafetensorsConfigVariants(t *testing.T) {
 			"head_dim": 256,
 			"vocab_size": 256000,
 			"sliding_window": 4096,
+			"query_pre_attn_scalar": 256,
 			"attn_logit_softcapping": 50.0,
+			"final_logit_softcapping": 30.0,
 			"eos_token_id": 1
 		}`
 		if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(cfgJSON), 0o644); err != nil {
@@ -146,8 +194,23 @@ func TestLoadHFSafetensorsConfigVariants(t *testing.T) {
 			t.Fatalf("LoadHFSafetensorsConfig: %v", err)
 		}
 		if !info.Config.HasPostNorms || info.Config.MLPType != MLPGeGLU ||
-			info.Config.AttentionWindowType != WindowAlternating || info.Config.AttentionLogitSoftCap != 50.0 {
+			info.Config.AttentionWindowType != WindowAlternating ||
+			info.Config.AttentionLogitSoftCap != 50.0 ||
+			info.Config.FinalLogitSoftCap != 30.0 ||
+			info.Config.QueryPreAttnScalar != 256.0 ||
+			math.Abs(float64(info.Config.EmbedScale)-math.Sqrt(2304.0)) > 1e-4 {
 			t.Fatalf("unexpected gemma2 config: %+v", info.Config)
+		}
+	})
+
+	t.Run("phi3_rejected_cleanly", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgJSON := `{"model_type":"phi3","hidden_size":3072,"num_hidden_layers":32,"num_attention_heads":32}`
+		if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(cfgJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadHFSafetensorsConfig(dir); err == nil {
+			t.Fatal("expected phi3 HF safetensors to return an explicit unsupported error")
 		}
 	})
 }

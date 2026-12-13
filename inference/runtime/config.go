@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"fmt"
+	"math"
 
 	"vexel/inference/pkg/gguf"
 	"vexel/inference/tensor"
@@ -108,10 +109,13 @@ type ModelConfig struct {
 	SlidingWindow       int                // Sliding window size for attention (0 = infinite/full context)
 	AttentionWindowType AttentionWindowType // Window pattern: Global (default), Sliding (all layers), Alternating (even=global, odd=sliding)
 
-	// Gemma 2-specific settings
-	AttentionLogitSoftCap float32   // Logit soft-capping value (0 = disabled, typically 30.0 for Gemma 2)
+	// Gemma / Gemma 2 settings
+	EmbedScale            float32   // Embedding scale multiplier (0 or 1 = none; sqrt(HiddenSize) for Gemma/Gemma 2)
+	QueryPreAttnScalar    float32   // Explicit attention scale denominator (0 = HeadDim; e.g. 256 or 144 for Gemma 2)
+	AttentionLogitSoftCap float32   // Attention logit soft-capping value (0 = disabled, typically 50.0 for Gemma 2)
+	FinalLogitSoftCap     float32   // Final output logit soft-capping value (0 = disabled, typically 30.0 for Gemma 2)
 	HasPostNorms          bool      // Apply RMSNorm after attention and MLP (before residual). Gemma 2 only.
-	RoPEFreqScales        []float32 // Per-dimension inverse frequency values for learned RoPE (nil = use theta-based)
+	RoPEFreqScales        []float32 // Per-dimension inverse frequency values for learned/scaled RoPE (nil = use theta-based)
 
 	// Hybrid full-attention + Gated DeltaNet / SSM settings (Qwen 3.5 / Qwen 4)
 	FullAttentionInterval int    // Full attention every Nth layer (1-indexed: (layer+1)%N == 0); 0 = all full attention
@@ -553,10 +557,12 @@ func ModelConfigFromGGUF(g gguf.ModelConfigValues) ModelConfig {
 	mlpType := MLPSwiGLU
 	hasBias := false
 	parallelResidual := false
-	ropeNeox := false         // Default to LLaMA-style (interleaved pairs)
-	attnLogitSoftCap := float32(0)         // 0 = disabled, typically 30.0 for Gemma 2
-	attnWindowType := WindowGlobal         // Default: full context on every layer
-	hasPostNorms := false                  // Default: no post-norms
+	ropeNeox := false               // Default to LLaMA-style (interleaved pairs)
+	embedScale := float32(0)        // 0 = disabled; sqrt(hidden) for Gemma/Gemma 2
+	attnLogitSoftCap := float32(0)  // 0 = disabled, typically 30.0/50.0 for Gemma 2
+	finalLogitSoftCap := float32(0) // 0 = disabled, typically 30.0 for Gemma 2
+	attnWindowType := WindowGlobal  // Default: full context on every layer
+	hasPostNorms := false           // Default: no post-norms
 
 	deltaNetSigmoidGate := false
 
@@ -577,13 +583,20 @@ func ModelConfigFromGGUF(g gguf.ModelConfigValues) ModelConfig {
 		normType = NormRMSNorm
 		mlpType = MLPGeGLU
 		hasBias = false
+		if g.HiddenSize > 0 {
+			embedScale = float32(math.Sqrt(float64(g.HiddenSize)))
+		}
 		// Gemma 1 uses LLaMA-style RoPE (interleaved pairs)
 	case "gemma2":
 		normType = NormRMSNorm
 		mlpType = MLPGeGLU
 		hasBias = false
-		attnLogitSoftCap = 30.0     // Gemma 2 uses logit soft-capping with cap=30
-		attnWindowType = WindowAlternating // Even layers=global, odd layers=sliding window
+		if g.HiddenSize > 0 {
+			embedScale = float32(math.Sqrt(float64(g.HiddenSize)))
+		}
+		attnLogitSoftCap = 30.0            // Gemma 2 attention soft-cap default
+		finalLogitSoftCap = 30.0           // Gemma 2 final logit soft-cap default
+		attnWindowType = WindowAlternating // Even layers=sliding window, odd layers=global (HF/llama.cpp)
 		hasPostNorms = true                // Gemma 2 applies RMSNorm after attn and MLP
 		// Gemma 2 uses LLaMA-style RoPE (interleaved pairs)
 	case "llama", "mistral", "qwen", "qwen2":
@@ -640,7 +653,9 @@ func ModelConfigFromGGUF(g gguf.ModelConfigValues) ModelConfig {
 		RoPENeox:                      ropeNeox,       // NEOX-style (split) vs LLaMA-style (interleaved) RoPE
 		SlidingWindow:                 g.SlidingWindow,
 		AttentionWindowType:           attnWindowType,
+		EmbedScale:                    embedScale,
 		AttentionLogitSoftCap:         attnLogitSoftCap,
+		FinalLogitSoftCap:             finalLogitSoftCap,
 		HasPostNorms:                  hasPostNorms,
 		FullAttentionInterval:         g.FullAttentionInterval,
 		RecurrentLayers:               g.RecurrentLayers,

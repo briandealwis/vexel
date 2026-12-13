@@ -33,6 +33,7 @@ type ModelRuntime struct {
 	FinalNorm     tensor.Tensor
 	FinalNormBias tensor.Tensor // For LayerNorm architectures (Phi)
 	OutputHead    tensor.Tensor
+	embedScaleBuf tensor.DevicePtr // Optional [hiddenSize] constant buffer for EmbedScale (Gemma/Gemma 2)
 
 	// Final Hyper-Connection mixer weights (Qwen 4 / qwen4exp; replaces FinalNorm)
 	OutputHCNorm tensor.Tensor // [hc * hiddenSize] F32
@@ -100,6 +101,10 @@ func (m *ModelRuntime) PrewarmBackend() {
 // before defer gpuBackend.Close) so MTLBuffers release before underlying file handles close.
 func (m *ModelRuntime) Close() error {
 	var firstErr error
+	if !m.embedScaleBuf.IsNil() && m.backend != nil {
+		m.backend.Free(m.embedScaleBuf)
+		m.embedScaleBuf = tensor.DevicePtr{}
+	}
 	if m.pleTableMmap != nil {
 		if err := syscall.Munmap(m.pleTableMmap); err != nil && firstErr == nil {
 			firstErr = err
@@ -373,16 +378,43 @@ func (m *ModelRuntime) embedTokens(tokenPtr tensor.DevicePtr, numTokens int, out
 		if profile == tensor.BF16 {
 			if eo, ok := m.backend.(backend.EmbeddingOps); ok {
 				eo.EmbeddingBF16(tokenPtr, m.Embedding.DevicePtr(), outPtr, numTokens, vocabSize, hiddenSize)
+				m.applyEmbedScale(outPtr, numTokens, hiddenSize)
 				return
 			}
 		}
 		if qe, ok := m.backend.(backend.QuantizedEmbedding); ok {
 			qe.EmbeddingQuantized(tokenPtr, numTokens, m.Embedding.DevicePtr(), outPtr, vocabSize, hiddenSize, profile)
+			m.applyEmbedScale(outPtr, numTokens, hiddenSize)
 			return
 		}
 		panic(fmt.Sprintf("embedTokens: backend does not support quantized embedding profile %v", profile))
 	}
 	m.backend.Embedding(tokenPtr, numTokens, m.Embedding.DevicePtr(), outPtr, vocabSize, hiddenSize)
+	m.applyEmbedScale(outPtr, numTokens, hiddenSize)
+}
+
+// applyEmbedScale multiplies each embedding row in outPtr [numTokens, hiddenSize] F32 by
+// m.config.EmbedScale when configured (e.g. sqrt(hiddenSize) for Gemma / Gemma 2).
+func (m *ModelRuntime) applyEmbedScale(outPtr tensor.DevicePtr, numTokens, hiddenSize int) {
+	scale := m.config.EmbedScale
+	if scale <= 0 || scale == 1.0 || numTokens <= 0 || hiddenSize <= 0 {
+		return
+	}
+	if m.embedScaleBuf.IsNil() {
+		vals := make([]float32, hiddenSize)
+		for i := range vals {
+			vals[i] = scale
+		}
+		m.embedScaleBuf = allocPermanentBuf(m.backend, hiddenSize*4)
+		m.backend.ToDevice(m.embedScaleBuf, unsafe.Slice((*byte)(unsafe.Pointer(&vals[0])), hiddenSize*4))
+	}
+	if batcher, ok := m.backend.(backend.Batcher); ok {
+		batcher.MemoryBarrier()
+	}
+	for t := 0; t < numTokens; t++ {
+		row := tensor.DevicePtrOffset(outPtr, uintptr(t*hiddenSize*4))
+		m.backend.Mul(row, m.embedScaleBuf, row, hiddenSize)
+	}
 }
 
 // matMulWeight performs out = x @ w^T where x is [rows, k] F32 and w is [n, k] (quantized or F32).
@@ -438,6 +470,14 @@ func (m *ModelRuntime) outputHeadMatMul(statePtr, logitsPtr tensor.DevicePtr, ba
 		})
 	}
 	m.matMulWeight(statePtr, m.OutputHead, logitsPtr, batchSize, vocabSize, hiddenSize)
+	if m.config.FinalLogitSoftCap > 0 {
+		if no, ok := m.backend.(backend.NormOps); ok {
+			if batcher, ok := m.backend.(backend.Batcher); ok {
+				batcher.MemoryBarrier()
+			}
+			no.LogitSoftcap(logitsPtr, batchSize*vocabSize, m.config.FinalLogitSoftCap)
+		}
+	}
 }
 
 // GetOutputHeadWeightsF32 returns the output head (lm_head) weights as F32.
