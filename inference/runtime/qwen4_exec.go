@@ -153,9 +153,14 @@ func (m *ModelRuntime) runQwen4WithGPUKV(tokens []int, pos int, greedy, allPosit
 		return tensor.Tensor{}, 0, nil, fmt.Errorf("GPU KV cache not initialized")
 	}
 
-	q4Ops, ok := m.backend.(backend.Qwen4Ops)
+	type hcMoEConvOps interface {
+		backend.HyperConnOps
+		backend.MoEOps
+		backend.ConvOps
+	}
+	q4Ops, ok := m.backend.(hcMoEConvOps)
 	if !ok {
-		return tensor.Tensor{}, 0, nil, fmt.Errorf("backend does not implement Qwen4Ops")
+		return tensor.Tensor{}, 0, nil, fmt.Errorf("backend does not implement HyperConnOps + MoEOps + ConvOps")
 	}
 	hybridOps, ok := m.backend.(backend.HybridAttnOps)
 	if !ok {

@@ -1,17 +1,11 @@
 package runtime
 
 import (
-	"encoding/binary"
-	"encoding/json"
 	"fmt"
-	"math"
-	"os"
-	"path/filepath"
-	"sort"
 	"strings"
-	"syscall"
 	"unsafe"
 
+	"vexel/inference/pkg/safetensors"
 	"vexel/inference/tensor"
 )
 
@@ -77,48 +71,25 @@ type inkling2LayerWeights struct {
 }
 
 type inkling2Weights struct {
-	embed          tensor.DevicePtr // [vocabPadded, hidden] BF16 (optional GPU fallback if embedMmap is nil)
-	embedMmap      []byte           // CPU-only mmap for model.llm.embed.weight (saves ~926 MB wired GPU RAM!)
-	embedDataOff   int64            // byte offset inside embedMmap where row 0 starts
-	embedHidden    int              // hidden dimension for CPU BF16->F32 lookup
-	embedVocab     int              // vocabPadded (201024)
-	embedNorm      tensor.DevicePtr // [hidden] F32
-	outputResQuery tensor.DevicePtr // [1, hidden] F32
-	finalNorm      tensor.DevicePtr // [hidden] F32
-	unembed        tensor.DevicePtr // [vocabPadded, hidden] BF16 (isolated standalone segment for MTP child backend)
+	embed          tensor.DevicePtr       // [vocabPadded, hidden] BF16 (optional GPU fallback if embedTable is nil)
+	embedTable     *safetensors.MmapTable // CPU-only mmap for model.llm.embed.weight (saves ~926 MB wired GPU RAM!)
+	embedVocab     int                    // vocabPadded (201024)
+	embedNorm      tensor.DevicePtr       // [hidden] F32
+	outputResQuery tensor.DevicePtr       // [1, hidden] F32
+	finalNorm      tensor.DevicePtr       // [hidden] F32
+	unembed        tensor.DevicePtr       // [vocabPadded, hidden] BF16 (isolated standalone segment for MTP child backend)
 	layers         []inkling2LayerWeights
 	loopLayers     []inkling2LoopLayer
-	files          []*os.File
+	store          *safetensors.Store
 }
 
 // LookupEmbedF32 converts the BF16 embedding rows for tokens from the CPU-only mmap
 // into a contiguous [len(tokens), embedHidden] float32 slice (zero wired GPU RAM).
 func (iw *inkling2Weights) LookupEmbedF32(tokens []int) []float32 {
-	H := iw.embedHidden
-	out := make([]float32, len(tokens)*H)
-	rowBytes := int64(H) * 2
-	for t, tok := range tokens {
-		if tok < 0 || tok >= iw.embedVocab {
-			continue
-		}
-		off := iw.embedDataOff + int64(tok)*rowBytes
-		src := iw.embedMmap[off : off+rowBytes]
-		dst := out[t*H : (t+1)*H]
-		for d := 0; d < H; d++ {
-			u := binary.LittleEndian.Uint16(src[d*2:])
-			dst[d] = math.Float32frombits(uint32(u) << 16)
-		}
+	if iw.embedTable == nil {
+		return nil
 	}
-	return out
-}
-
-type stTensorEntry struct {
-	DType       string  `json:"dtype"`
-	Shape       []int   `json:"shape"`
-	DataOffsets [2]int64 `json:"data_offsets"`
-	shardIdx    int
-	absStart    int64
-	absEnd      int64
+	return iw.embedTable.LookupRowsF32(tokens)
 }
 
 // LoadInkling2Safetensors maps and loads an Inkling 2 / Inkling 2 Loop model directory
@@ -128,113 +99,59 @@ func (m *ModelRuntime) LoadInkling2Safetensors(modelPath string) error {
 	if !m.config.HasInkling2() {
 		return fmt.Errorf("LoadInkling2Safetensors called on non-Inkling2 runtime")
 	}
-	dir, ok := resolveInkling2Dir(modelPath)
+	dir, ok := safetensors.ResolveDir(modelPath)
 	if !ok {
 		return fmt.Errorf("inkling2: cannot resolve model directory from %q", modelPath)
 	}
 
-	// Discover safetensors shard file(s)
-	shardFiles, err := discoverSafetensorsShards(dir)
+	store, err := safetensors.Open(dir)
 	if err != nil {
-		return err
+		return fmt.Errorf("inkling2: %w", err)
 	}
 
-	// Parse safetensors headers for all shards
-	openFiles := make([]*os.File, len(shardFiles))
-	tensors := make(map[string]stTensorEntry, 1500)
-	for sIdx, sf := range shardFiles {
-		f, err := os.Open(sf)
-		if err != nil {
-			for _, of := range openFiles {
-				if of != nil {
-					_ = of.Close()
-				}
-			}
-			return fmt.Errorf("inkling2: open %s: %w", sf, err)
-		}
-		openFiles[sIdx] = f
-
-		var hdrLen uint64
-		if err := binary.Read(f, binary.LittleEndian, &hdrLen); err != nil {
-			return fmt.Errorf("inkling2: read header len %s: %w", sf, err)
-		}
-		hdrBytes := make([]byte, hdrLen)
-		if _, err := f.ReadAt(hdrBytes, 8); err != nil {
-			return fmt.Errorf("inkling2: read header %s: %w", sf, err)
-		}
-		var rawHdr map[string]json.RawMessage
-		if err := json.Unmarshal(hdrBytes, &rawHdr); err != nil {
-			return fmt.Errorf("inkling2: parse header %s: %w", sf, err)
-		}
-		dataStart := int64(8 + hdrLen)
-		for name, rawVal := range rawHdr {
-			if name == "__metadata__" {
-				continue
-			}
-			// Skip vision tower and MTP tensors so they are never wired into GPU RAM.
+	// Zero-copy mmap planning for all large text backbone weights (<= 4 GiB segments),
+	// skipping vision tower, MTP, small tensors (<64 KB), and embed.weight (CPU-only table),
+	// and isolating unembed.weight so the MTP child backend only wires ~926 MB.
+	var plan *safetensors.MmapPlan
+	if mw, ok := m.backend.(safetensors.MmapWrapper); ok {
+		plan = store.PlanAndWrapMmap(mw, func(name string, info safetensors.TensorInfo) safetensors.MmapPolicy {
 			if strings.Contains(name, "visual.") || strings.Contains(name, "vision_tower.") ||
 				strings.HasPrefix(name, "mtp.") || strings.Contains(name, "markov_head") {
-				continue
+				return safetensors.MmapSkip
 			}
-			var ent stTensorEntry
-			if err := json.Unmarshal(rawVal, &ent); err != nil {
-				continue
+			if name == "model.llm.embed.weight" {
+				return safetensors.MmapSkip
 			}
-			ent.shardIdx = sIdx
-			ent.absStart = dataStart + ent.DataOffsets[0]
-			ent.absEnd = dataStart + ent.DataOffsets[1]
-			tensors[name] = ent
-		}
-	}
-
-	// Zero-copy mmap planning for all large text backbone weights (<= 4 GiB segments).
-	type mmapWrapper interface {
-		WrapMmap(data []byte) (tensor.DevicePtr, error)
-		MaxBufferLength() int
-	}
-	var segments []mmapSegment
-	if mw, ok := m.backend.(mmapWrapper); ok {
-		segments = planAndWrapInkling2Mmap(openFiles, tensors, mw)
+			if info.ByteSize() < 64*1024 {
+				return safetensors.MmapSkip
+			}
+			if name == "model.llm.unembed.weight" {
+				return safetensors.MmapIsolate
+			}
+			return safetensors.MmapInclude
+		})
 	}
 
 	allocPerm := func(bytes int) tensor.DevicePtr {
-		type permAlloc interface {
-			AllocPermanent(int) tensor.DevicePtr
-		}
-		if pa, ok := m.backend.(permAlloc); ok {
-			return pa.AllocPermanent(bytes)
-		}
-		return m.backend.Alloc(bytes)
-	}
-
-	readRaw := func(name string) ([]byte, stTensorEntry, error) {
-		ent, ok := tensors[name]
-		if !ok {
-			return nil, stTensorEntry{}, fmt.Errorf("inkling2: missing tensor %q", name)
-		}
-		buf := make([]byte, ent.absEnd-ent.absStart)
-		if _, err := openFiles[ent.shardIdx].ReadAt(buf, ent.absStart); err != nil {
-			return nil, ent, fmt.Errorf("inkling2: read %q: %w", name, err)
-		}
-		return buf, ent, nil
+		return allocPermanentBuf(m.backend, bytes)
 	}
 
 	// mapZeroCopy returns a zero-copy GPU DevicePtr into the wrapped mmap segment (falling back to upload).
-	mapZeroCopy := func(name string) (tensor.DevicePtr, stTensorEntry, error) {
-		ent, ok := tensors[name]
+	mapZeroCopy := func(name string) (tensor.DevicePtr, safetensors.TensorInfo, error) {
+		info, ok := store.Get(name)
 		if !ok {
-			return tensor.DevicePtr{}, stTensorEntry{}, fmt.Errorf("inkling2: missing tensor %q", name)
+			return tensor.DevicePtr{}, safetensors.TensorInfo{}, fmt.Errorf("inkling2: missing tensor %q", name)
 		}
-		if ptr, found := lookupMmapSegment(segments, ent.shardIdx, ent.absStart, ent.absEnd-ent.absStart); found {
-			return ptr, ent, nil
+		if ptr, found := plan.Lookup(info); found {
+			return ptr, info, nil
 		}
-		raw, _, err := readRaw(name)
+		raw, _, err := store.ReadBytes(name)
 		if err != nil {
-			return tensor.DevicePtr{}, ent, err
+			return tensor.DevicePtr{}, info, fmt.Errorf("inkling2: %w", err)
 		}
 		ptr := allocPerm(len(raw))
 		m.backend.ToDevice(ptr, raw)
-		return ptr, ent, nil
+		return ptr, info, nil
 	}
 
 	uploadF32 := func(vals []float32) tensor.DevicePtr {
@@ -243,30 +160,12 @@ func (m *ModelRuntime) LoadInkling2Safetensors(modelPath string) error {
 		return ptr
 	}
 
-	readAsF32 := func(name string) ([]float32, stTensorEntry, error) {
-		raw, ent, err := readRaw(name)
+	readAsF32 := func(name string) ([]float32, safetensors.TensorInfo, error) {
+		vals, info, err := store.ReadFloat32(name)
 		if err != nil {
-			return nil, ent, err
+			return nil, info, fmt.Errorf("inkling2: %w", err)
 		}
-		switch ent.DType {
-		case "F32":
-			n := len(raw) / 4
-			out := make([]float32, n)
-			for i := 0; i < n; i++ {
-				out[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[4*i : 4*i+4]))
-			}
-			return out, ent, nil
-		case "BF16":
-			n := len(raw) / 2
-			out := make([]float32, n)
-			for i := 0; i < n; i++ {
-				u := binary.LittleEndian.Uint16(raw[2*i : 2*i+2])
-				out[i] = math.Float32frombits(uint32(u) << 16)
-			}
-			return out, ent, nil
-		default:
-			return nil, ent, fmt.Errorf("inkling2: cannot convert %q dtype=%s to F32", name, ent.DType)
-		}
+		return vals, info, nil
 	}
 
 	loadF32Dev := func(name string) (tensor.DevicePtr, error) {
@@ -281,34 +180,26 @@ func (m *ModelRuntime) LoadInkling2Safetensors(modelPath string) error {
 	nPhys := m.config.NumHiddenLayers
 	iw := &inkling2Weights{
 		layers: make([]inkling2LayerWeights, nPhys),
-		files:  openFiles,
+		store:  store,
 	}
 
 	// Global weights: keep embed.weight as lazy CPU-only mmap (only 1..8 rows read per step -> saves ~926 MB wired GPU RAM!)
-	embedEnt, hasEmbed := tensors["model.llm.embed.weight"]
-	if !hasEmbed {
-		return fmt.Errorf("inkling2: missing tensor %q", "model.llm.embed.weight")
+	embedTable, embedEnt, err := store.OpenMmapTable("model.llm.embed.weight")
+	if err != nil {
+		if _, ok := store.Get("model.llm.embed.weight"); !ok {
+			return fmt.Errorf("inkling2: missing tensor %q", "model.llm.embed.weight")
+		}
+		// Fallback to GPU mapping if CPU mmap fails
+		if iw.embed, embedEnt, err = mapZeroCopy("model.llm.embed.weight"); err != nil {
+			return err
+		}
+	} else {
+		iw.embedTable = embedTable
 	}
 	if len(embedEnt.Shape) >= 1 {
 		iw.embedVocab = embedEnt.Shape[0]
 	} else {
 		iw.embedVocab = m.config.VocabSize
-	}
-	iw.embedHidden = m.config.HiddenSize
-	{
-		pageSize := int64(os.Getpagesize())
-		pStart := (embedEnt.absStart / pageSize) * pageSize
-		pEnd := ((embedEnt.absEnd + pageSize - 1) / pageSize) * pageSize
-		mapped, err := syscall.Mmap(int(openFiles[embedEnt.shardIdx].Fd()), pStart, int(pEnd-pStart), syscall.PROT_READ, syscall.MAP_SHARED)
-		if err != nil {
-			// Fallback to GPU mapping if CPU mmap fails
-			if iw.embed, _, err = mapZeroCopy("model.llm.embed.weight"); err != nil {
-				return err
-			}
-		} else {
-			iw.embedMmap = mapped
-			iw.embedDataOff = embedEnt.absStart - pStart
-		}
 	}
 	if iw.embedNorm, err = loadF32Dev("model.llm.embed_norm.weight"); err != nil {
 		return err
@@ -457,7 +348,7 @@ func (m *ModelRuntime) LoadInkling2Safetensors(modelPath string) error {
 		if lw.routerW, _, err = mapZeroCopy(pfx + ".mlp.gate.weight"); err != nil {
 			return err
 		}
-		if _, hasB := tensors[pfx+".mlp.gate.bias"]; hasB {
+		if store.Has(pfx + ".mlp.gate.bias") {
 			if lw.routerBias, err = loadF32Dev(pfx + ".mlp.gate.bias"); err != nil {
 				return err
 			}
@@ -561,141 +452,4 @@ func (m *ModelRuntime) LoadInkling2Safetensors(modelPath string) error {
 	m.inkling2 = iw
 	m.backend.Sync()
 	return nil
-}
-
-func discoverSafetensorsShards(dir string) ([]string, error) {
-	indexPath := filepath.Join(dir, "model.safetensors.index.json")
-	if raw, err := os.ReadFile(indexPath); err == nil {
-		var idx struct {
-			WeightMap map[string]string `json:"weight_map"`
-		}
-		if err := json.Unmarshal(raw, &idx); err == nil && len(idx.WeightMap) > 0 {
-			seen := make(map[string]struct{})
-			var files []string
-			for _, f := range idx.WeightMap {
-				if _, ok := seen[f]; !ok {
-					seen[f] = struct{}{}
-					files = append(files, filepath.Join(dir, f))
-				}
-			}
-			sort.Strings(files)
-			return files, nil
-		}
-	}
-	single := filepath.Join(dir, "model.safetensors")
-	if _, err := os.Stat(single); err == nil {
-		return []string{single}, nil
-	}
-	matches, _ := filepath.Glob(filepath.Join(dir, "model-*-of-*.safetensors"))
-	sort.Strings(matches)
-	if len(matches) > 0 {
-		return matches, nil
-	}
-	return nil, fmt.Errorf("inkling2: no model*.safetensors found in %q", dir)
-}
-
-func planAndWrapInkling2Mmap(
-	files []*os.File,
-	tensors map[string]stTensorEntry,
-	mw interface {
-		WrapMmap(data []byte) (tensor.DevicePtr, error)
-		MaxBufferLength() int
-	},
-) []mmapSegment {
-	pageSize := int64(os.Getpagesize())
-	maxBuf := int64(mw.MaxBufferLength())
-	if maxBuf <= 0 || maxBuf > (int64(4)<<30) {
-		maxBuf = int64(4) << 30
-	}
-	maxBuf = (maxBuf / pageSize) * pageSize
-	const maxHole = int64(64) << 20
-
-	type span struct {
-		shard   int
-		start   int64
-		end     int64
-		isolate bool // give this tensor its own standalone MTLBuffer (e.g. unembed shared with MTP child backend)
-	}
-	spansByShard := make([][]span, len(files))
-	for name, ent := range tensors {
-		// Skip embed.weight (CPU-only lazy mmap saves ~926 MB wired GPU RAM)
-		if name == "model.llm.embed.weight" {
-			continue
-		}
-		// Only zero-copy mmap large tensors (>= 64 KB); small F32/BF16 params are read/converted directly.
-		if ent.absEnd-ent.absStart < 64*1024 {
-			continue
-		}
-		spansByShard[ent.shardIdx] = append(spansByShard[ent.shardIdx], span{
-			shard:   ent.shardIdx,
-			start:   ent.absStart,
-			end:     ent.absEnd,
-			isolate: name == "model.llm.unembed.weight",
-		})
-	}
-
-	var segments []mmapSegment
-	for sIdx, spList := range spansByShard {
-		if len(spList) == 0 {
-			continue
-		}
-		sort.Slice(spList, func(i, j int) bool { return spList[i].start < spList[j].start })
-		fi, err := files[sIdx].Stat()
-		if err != nil {
-			continue
-		}
-		fileSize := fi.Size()
-
-		var segStart, segEnd int64
-		flushSeg := func() {
-			if segEnd <= segStart {
-				return
-			}
-			pStart := (segStart / pageSize) * pageSize
-			pEnd := ((segEnd + pageSize - 1) / pageSize) * pageSize
-			mapLen := int(pEnd - pStart)
-			if pStart+int64(mapLen) > ((fileSize+pageSize-1)/pageSize)*pageSize {
-				mapLen = int(((fileSize + pageSize - 1) / pageSize) * pageSize - pStart)
-			}
-			mapped, err := syscall.Mmap(int(files[sIdx].Fd()), pStart, mapLen, syscall.PROT_READ, syscall.MAP_SHARED)
-			if err != nil {
-				return
-			}
-			ptr, err := mw.WrapMmap(mapped)
-			if err != nil {
-				_ = syscall.Munmap(mapped)
-				return
-			}
-			segments = append(segments, mmapSegment{
-				shardIdx: sIdx,
-				fileOff:  pStart,
-				fileEnd:  segEnd,
-				basePtr:  ptr,
-			})
-			segStart, segEnd = 0, 0
-		}
-
-		for _, sp := range spList {
-			if sp.isolate {
-				flushSeg()
-				segStart, segEnd = sp.start, sp.end
-				flushSeg()
-				continue
-			}
-			if segEnd == 0 {
-				segStart, segEnd = sp.start, sp.end
-				continue
-			}
-			candPStart := (segStart / pageSize) * pageSize
-			candPEnd := ((sp.end + pageSize - 1) / pageSize) * pageSize
-			if sp.start-segEnd > maxHole || (candPEnd-candPStart) > maxBuf {
-				flushSeg()
-				segStart, segEnd = sp.start, sp.end
-			} else if sp.end > segEnd {
-				segEnd = sp.end
-			}
-		}
-		flushSeg()
-	}
-	return segments
 }

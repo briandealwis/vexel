@@ -461,9 +461,9 @@ type HybridAttnOps interface {
 		seqLen, numKHeads, numVHeads, headKDim, headVDim int, eps float32)
 }
 
-// Qwen4Ops is an optional interface for backends supporting Qwen 4 (qwen4exp)
-// Gated Hyper-Connections, Sparse MoE (Q4_K 3D experts), and PLE (Per-Layer Embeddings).
-type Qwen4Ops interface {
+// HyperConnOps is an optional interface for backends supporting multi-stream
+// Gated Hyper-Connections and Per-Layer Embedding (PLE) gating.
+type HyperConnOps interface {
 	// GroupedRMSNorm computes per-stream RMSNorm over [seqLen, hcCount, hiddenDim]
 	// with per-stream weight [hcCount, hiddenDim].
 	GroupedRMSNorm(x, weight, out tensor.DevicePtr, seqLen, hcCount, hiddenDim int, eps float32)
@@ -483,25 +483,6 @@ type Qwen4Ops interface {
 	// Safe in-place when out == residual.
 	HCCombine(residual, blockOut, inject, out tensor.DevicePtr, seqLen, hcCount, hiddenDim int)
 
-	// MoERouterTopK computes softmax over numExperts logits per token, selects topK experts,
-	// and normalizes their weights by max(sum, 6.103515625e-5).
-	// logits: [seqLen, numExperts] F32
-	// expertIndices: [seqLen, topK] Int32
-	// expertWeights: [seqLen, topK] F32
-	MoERouterTopK(logits, expertIndices, expertWeights tensor.DevicePtr, seqLen, numExperts, topK int)
-
-	// MoEExpertGateUpSiLU_Q4K computes fused SiLU(x @ W_gate[e]^T) * (x @ W_up[e]^T)
-	// for each selected expert e = expertIndices[t, k].
-	// x: [seqLen, nIn] F32, gateExps/upExps: [numExperts, nFF, nIn] Q4_K,
-	// expertIndices: [seqLen, topK] Int32, out: [seqLen, topK, nFF] F32.
-	MoEExpertGateUpSiLU_Q4K(x, gateExps, upExps, expertIndices, out tensor.DevicePtr, seqLen, topK, nIn, nFF int)
-
-	// MoEExpertDownWeightedAccum_Q4K computes out[t] = sum_k w[t,k] * (hidden[t,k] @ W_down[e]^T).
-	// hidden: [seqLen, topK, nFF] F32, downExps: [numExperts, nOut, nFF] Q4_K,
-	// expertIndices: [seqLen, topK] Int32, expertWeights: [seqLen, topK] F32,
-	// out: [seqLen, nOut] F32.
-	MoEExpertDownWeightedAccum_Q4K(hidden, downExps, expertIndices, expertWeights, out tensor.DevicePtr, seqLen, topK, nFF, nOut int)
-
 	// SigmoidDotScaleAdd computes g = sigmoid(dot(cur[t], gateVec)),
 	// out[t,d] = moeOut[t,d] + g * shexpOut[t,d].
 	SigmoidDotScaleAdd(cur, gateVec, shexpOut, moeOut, out tensor.DevicePtr, seqLen, hiddenDim int)
@@ -509,57 +490,26 @@ type Qwen4Ops interface {
 	// PLEGateBroadcast computes per-stream dot product s = dot(keyNorm, queryNorm)/sqrt(hiddenDim),
 	// gate = sigmoid(sgn(s)*sqrt(max(|s|, 1e-6))), gatedOut[t,s,d] = value[t,d] * gate[t,s].
 	PLEGateBroadcast(keyNorm, queryNorm, value, gatedOut tensor.DevicePtr, seqLen, hcCount, hiddenDim int)
-
-	// DilatedCausalConv1dSiLU applies dilated causal depthwise conv1d + SiLU, updating
-	// convState [(kernelSize-1)*dilation, channels] in-place.
-	DilatedCausalConv1dSiLU(x, weight, convState, out tensor.DevicePtr, seqLen, channels, kernelSize, dilation int)
 }
 
-// Inkling2Ops is an optional interface for backends supporting Inkling 2 / Inkling 2 Loop
-// (block attention residuals, cross-pass loop controllers, causal short convolutions,
-// per-head L2-clipping, relative-bias sink SDPA, sigmoid-bias MoE routing, SITU activation,
-// and native NVFP4 / MXFP8 MoE experts).
-type Inkling2Ops interface {
-	// EmbeddingBF16 gathers rows from a BF16 embedding table [vocabSize, hiddenDim] into F32 [seqLen, hiddenDim].
-	EmbeddingBF16(tokens, weight, out tensor.DevicePtr, seqLen, vocabSize, hiddenDim int)
-
-	// RMSNormNoGamma normalizes each row [rows, cols] by 1/sqrt(mean(x^2)+eps) with no weight vector.
-	RMSNormNoGamma(x, out tensor.DevicePtr, rows, cols int, eps float32)
-
-	// AttnResMixNormed mixes numStates already-RMS-normed states [numStates, seqLen, hiddenDim]
-	// using learned queries [numQueries, hiddenDim], writing out [numQueries, seqLen, hiddenDim].
-	AttnResMixNormed(normStates, queries, out tensor.DevicePtr, numStates, numQueries, seqLen, hiddenDim int)
-
-	// LoopControlPrep builds [rms_norm(cur, eps); rms_norm(msg, eps)] of shape [seqLen, 2*hiddenDim].
-	LoopControlPrep(cur, msg, out tensor.DevicePtr, seqLen, hiddenDim int, eps float32)
-
-	// LoopControlApply computes out[i] = (1 - tanh(forget[i]))*cur[i] + tanh(gain[i])*msg[i].
-	LoopControlApply(cur, msg, gain, forget, out tensor.DevicePtr, n int)
-
-	// ShortConvResidual applies causal depthwise conv1d (kernelSize taps, optional per-head dynamic
-	// taps [seqLen, numHeads, kernelSize] with lag 0=newest) + residual + scale 1/sqrt((dyn?2:1)*K+1),
-	// updating convState [kernelSize-1, channels] in-place.
-	ShortConvResidual(x, weight, dynamic, convState, out tensor.DevicePtr, seqLen, channels, numHeads, kernelSize int)
-
-	// ShortConvResidualCkpt is like ShortConvResidual, also saving post-step convState snapshots
-	// for each token t=0..seqLen-1 at convCkpt + t*ckptStepFloats (for O(1) speculative rollback).
-	ShortConvResidualCkpt(x, weight, dynamic, convState, out, convCkpt tensor.DevicePtr,
-		seqLen, channels, numHeads, kernelSize, ckptStepFloats int)
-
-	// HeadL2ClipScale applies optional per-head channel scale [numHeads, headDim], L2-clips each head
-	// vector to at most threshold, and optionally multiplies by tau(pos) = 1 + logAlpha*log(max(1,(pos+1)/logFloor)).
-	HeadL2ClipScale(x, channelScale, out tensor.DevicePtr, seqLen, numHeads, headDim int, threshold float32, startPos, logFloor int, logAlpha float32)
-
-	// SDPAInkling2F16 runs causal GQA over FP16 KV cache [numKVHeads, maxSeqLen, headDim] with
-	// per-head relative-position bias table relBias [seqLen, numQHeads, relExtent], per-token/head
-	// attention sink logit sinks [seqLen, numQHeads], and optional sliding window swaWindow (0=full).
-	SDPAInkling2F16(q, kCache, vCache, relBias, sinks, out tensor.DevicePtr,
-		seqLen, startPos, numQHeads, numKVHeads, headDim, kvHeadStride, relExtent, swaWindow int, scale float32)
+// MoEOps is an optional interface for backends supporting sparse Mixture-of-Experts
+// routing and quantized expert MLP kernels (Q4_K, NVFP4, MXFP8).
+type MoEOps interface {
+	// MoERouterTopK computes softmax over numExperts logits per token, selects topK experts,
+	// and normalizes their weights by max(sum, 6.103515625e-5).
+	MoERouterTopK(logits, expertIndices, expertWeights tensor.DevicePtr, seqLen, numExperts, topK int)
 
 	// MoERouterSigmoidBiasTopK computes probs=sigmoid(logits), selects topK by probs+bias,
 	// normalizes unbiased probs by (sum + normEps) and multiplies by routeScale.
 	MoERouterSigmoidBiasTopK(logits, bias, expertIndices, expertWeights tensor.DevicePtr,
 		seqLen, numExperts, topK int, routeScale, normEps float32)
+
+	// MoEExpertGateUpSiLU_Q4K computes fused SiLU(x @ W_gate[e]^T) * (x @ W_up[e]^T)
+	// for each selected expert e = expertIndices[t, k].
+	MoEExpertGateUpSiLU_Q4K(x, gateExps, upExps, expertIndices, out tensor.DevicePtr, seqLen, topK, nIn, nFF int)
+
+	// MoEExpertDownWeightedAccum_Q4K computes out[t] = sum_k w[t,k] * (hidden[t,k] @ W_down[e]^T).
+	MoEExpertDownWeightedAccum_Q4K(hidden, downExps, expertIndices, expertWeights, out tensor.DevicePtr, seqLen, topK, nFF, nOut int)
 
 	// MoEExpertW13SITU_NVFP4 computes SITU(gate, up) from interleaved NVFP4 w13 [E, 2*nFF, nIn/2].
 	MoEExpertW13SITU_NVFP4(x, w13Packed, w13Scale, outerScale, expertIndices, out tensor.DevicePtr,
@@ -576,40 +526,97 @@ type Inkling2Ops interface {
 	// MoEExpertW2Accum_MXFP8 computes weighted sum of MXFP8 w2 [E, nOut, nFF] across topK experts.
 	MoEExpertW2Accum_MXFP8(hidden, w2FP8, w2Scale, expertIndices, expertWeights, out tensor.DevicePtr,
 		seqLen, topK, nFF, nOut int)
+}
+
+// ConvOps is an optional interface for backends supporting causal depthwise convolutions
+// (dilated conv1d and residual short-conv with optional speculative state checkpointing).
+type ConvOps interface {
+	// DilatedCausalConv1dSiLU applies dilated causal depthwise conv1d + SiLU, updating
+	// convState [(kernelSize-1)*dilation, channels] in-place.
+	DilatedCausalConv1dSiLU(x, weight, convState, out tensor.DevicePtr, seqLen, channels, kernelSize, dilation int)
+
+	// ShortConvResidual applies causal depthwise conv1d (kernelSize taps, optional per-head dynamic
+	// taps [seqLen, numHeads, kernelSize] with lag 0=newest) + residual + scale 1/sqrt((dyn?2:1)*K+1),
+	// updating convState [kernelSize-1, channels] in-place.
+	ShortConvResidual(x, weight, dynamic, convState, out tensor.DevicePtr, seqLen, channels, numHeads, kernelSize int)
+
+	// ShortConvResidualCkpt is like ShortConvResidual, also saving post-step convState snapshots
+	// for each token t=0..seqLen-1 at convCkpt + t*ckptStepFloats (for O(1) speculative rollback).
+	ShortConvResidualCkpt(x, weight, dynamic, convState, out, convCkpt tensor.DevicePtr,
+		seqLen, channels, numHeads, kernelSize, ckptStepFloats int)
+}
+
+// NormOps is an optional interface for auxiliary normalization and softcapping primitives.
+type NormOps interface {
+	// RMSNormNoGamma normalizes each row [rows, cols] by 1/sqrt(mean(x^2)+eps) with no weight vector.
+	RMSNormNoGamma(x, out tensor.DevicePtr, rows, cols int, eps float32)
 
 	// LogitSoftcap applies x[i] = cap * tanh(x[i] / cap) in-place.
 	LogitSoftcap(x tensor.DevicePtr, n int, cap float32)
 }
 
-// Inkling2MTPOps provides GPU/CPU primitives for Inkling 2's native DSpark/DFlare
-// Multi-Token Prediction (MTP) drafter (mtp.safetensors).
-type Inkling2MTPOps interface {
-	// MTPMixRMSNorm blends 4 target hidden taps [4, auxSeqLen, hiddenDim] with softmax weights
-	// alpha[4] starting at rowOffset for nTok rows, then applies RMSNorm(weight, eps) -> out [nTok, hiddenDim].
-	MTPMixRMSNorm(aux, weight, out tensor.DevicePtr, alpha [4]float32, auxSeqLen, rowOffset, nTok, hiddenDim int, eps float32)
+// EmbeddingOps is an optional interface for reduced-precision embedding table lookups.
+type EmbeddingOps interface {
+	// EmbeddingBF16 gathers rows from a BF16 embedding table [vocabSize, hiddenDim] into F32 [seqLen, hiddenDim].
+	EmbeddingBF16(tokens, weight, out tensor.DevicePtr, seqLen, vocabSize, hiddenDim int)
+}
 
-	// MTPQKNormRoPE applies per-head RMSNorm(weight[headDim], eps) followed by NeoX RoPE
+// AttnResOps is an optional interface for Block Attention Residuals and looped cross-pass controllers.
+type AttnResOps interface {
+	// AttnResMixNormed mixes numStates already-RMS-normed states [numStates, seqLen, hiddenDim]
+	// using learned queries [numQueries, hiddenDim], writing out [numQueries, seqLen, hiddenDim].
+	AttnResMixNormed(normStates, queries, out tensor.DevicePtr, numStates, numQueries, seqLen, hiddenDim int)
+
+	// LoopControlPrep builds [rms_norm(cur, eps); rms_norm(msg, eps)] of shape [seqLen, 2*hiddenDim].
+	LoopControlPrep(cur, msg, out tensor.DevicePtr, seqLen, hiddenDim int, eps float32)
+
+	// LoopControlApply computes out[i] = (1 - tanh(forget[i]))*cur[i] + tanh(gain[i])*msg[i].
+	LoopControlApply(cur, msg, gain, forget, out tensor.DevicePtr, n int)
+}
+
+// AttentionExtOps is an optional interface for extended attention primitives
+// (head L2-clipping, relative-bias sink SDPA, fused QK-Norm+RoPE, and bidirectional block SDPA).
+type AttentionExtOps interface {
+	// HeadL2ClipScale applies optional per-head channel scale [numHeads, headDim], L2-clips each head
+	// vector to at most threshold, and optionally multiplies by tau(pos) = 1 + logAlpha*log(max(1,(pos+1)/logFloor)).
+	HeadL2ClipScale(x, channelScale, out tensor.DevicePtr, seqLen, numHeads, headDim int, threshold float32, startPos, logFloor int, logAlpha float32)
+
+	// SDPARelBiasSinkF16 runs causal GQA over FP16 KV cache [numKVHeads, maxSeqLen, headDim] with
+	// per-head relative-position bias table relBias [seqLen, numQHeads, relExtent], per-token/head
+	// attention sink logit sinks [seqLen, numQHeads], and optional sliding window swaWindow (0=full).
+	SDPARelBiasSinkF16(q, kCache, vCache, relBias, sinks, out tensor.DevicePtr,
+		seqLen, startPos, numQHeads, numKVHeads, headDim, kvHeadStride, relExtent, swaWindow int, scale float32)
+
+	// QKNormRoPE applies per-head RMSNorm(weight[headDim], eps) followed by NeoX RoPE
 	// (base=theta, positions startPos..startPos+seqLen-1) in-place/out on [seqLen, numHeads, headDim].
-	MTPQKNormRoPE(x, weight, out tensor.DevicePtr, seqLen, numHeads, headDim, startPos int, theta, eps float32)
+	QKNormRoPE(x, weight, out tensor.DevicePtr, seqLen, numHeads, headDim, startPos int, theta, eps float32)
 
-	// MTPSDPAF16 runs bidirectional block + cached FP16 context GQA attention:
+	// BidirectionalBlockSDPAF16 runs bidirectional block + cached FP16 context GQA attention:
 	// each query in q [blockSize, numQHeads, headDim] attends to kCache/vCache[kStart..ctxLen-1]
 	// (with SWA window swaWindow if >0) AND all blockSize tokens in kBlk/vBlk [blockSize, numKVHeads, headDim].
-	MTPSDPAF16(q, kCache, vCache, kBlk, vBlk, out tensor.DevicePtr,
+	BidirectionalBlockSDPAF16(q, kCache, vCache, kBlk, vBlk, out tensor.DevicePtr,
 		blockSize, ctxLen, numQHeads, numKVHeads, headDim, kvHeadStride, swaWindow int, scale float32)
+}
 
-	// MTPRNNInputs builds [state(rank), markovW1[prevTok](rank), draftHidden[step](H), fRnn(H)]
+// BlockDraftOps provides GPU/CPU primitives for native Multi-Token Prediction / DSpark / DFlare
+// speculative block drafters (multi-tap feature fusion and folded Markov RNN decoding).
+type BlockDraftOps interface {
+	// MixRMSNorm4 blends 4 target hidden taps [4, auxSeqLen, hiddenDim] with softmax weights
+	// alpha[4] starting at rowOffset for nTok rows, then applies RMSNorm(weight, eps) -> out [nTok, hiddenDim].
+	MixRMSNorm4(aux, weight, out tensor.DevicePtr, alpha [4]float32, auxSeqLen, rowOffset, nTok, hiddenDim int, eps float32)
+
+	// MarkovRNNInputs builds [state(rank), markovW1[prevTok](rank), draftHidden[step](H), fRnn(H)]
 	// into out [2*rank + 2*H], reading prevTok = prevTokBuf[prevTokIdx] on device.
-	MTPRNNInputs(state, prevTokBuf, markovW1BF16, draftHidden, fRnn, out tensor.DevicePtr,
+	MarkovRNNInputs(state, prevTokBuf, markovW1BF16, draftHidden, fRnn, out tensor.DevicePtr,
 		prevTokIdx, stepIdx, rank, hiddenDim int)
 
-	// MTPRNNGates computes gate=sigmoid(proj[0:R]+bias[0:R]), state=gate*state+(1-gate)*tanh(proj[R:2R]+bias[R:2R]),
+	// MarkovRNNGates computes gate=sigmoid(proj[0:R]+bias[0:R]), state=gate*state+(1-gate)*tanh(proj[R:2R]+bias[R:2R]),
 	// latent=tanh(proj[2R:3R]+bias[2R:3R]), updating state in-place and writing latent [rank].
-	MTPRNNGates(proj, bias, state, latent tensor.DevicePtr, rank int)
+	MarkovRNNGates(proj, bias, state, latent tensor.DevicePtr, rank int)
 
-	// MTPMarkovArgmaxF16 computes argmax_v(baseLogits[stepIdx, v] + foldBias[v] + dot(latent, foldWeightF16[v]))
+	// MarkovFoldArgmaxF16 computes argmax_v(baseLogits[stepIdx, v] + foldBias[v] + dot(latent, foldWeightF16[v]))
 	// over v in [0, vocab) and writes the winning token ID into draftTokens[stepIdx] on device.
-	MTPMarkovArgmaxF16(latent, foldWeightF16, foldBias, baseLogits, partialVals, partialIdx, draftTokens tensor.DevicePtr,
+	MarkovFoldArgmaxF16(latent, foldWeightF16, foldBias, baseLogits, partialVals, partialIdx, draftTokens tensor.DevicePtr,
 		vocab, rank, stepIdx int)
 
 	// ConvertF32ToF16 converts n float32 values to IEEE FP16 (half).

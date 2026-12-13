@@ -231,8 +231,8 @@ func TestInkling2OpsParity(t *testing.T) {
 				cq, ck, cv, crb, csk, co := uploadF32(cb, q), uploadBytes(cb, kRaw), uploadBytes(cb, vRaw), uploadF32(cb, rb), uploadF32(cb, sk), cb.Alloc(len(q)*4)
 				mq, mk, mv, mrb, msk, mo := uploadF32(mb, q), uploadBytes(mb, kRaw), uploadBytes(mb, vRaw), uploadF32(mb, rb), uploadF32(mb, sk), mb.Alloc(len(q)*4)
 				defer mb.Free(mq); defer mb.Free(mk); defer mb.Free(mv); defer mb.Free(mrb); defer mb.Free(msk); defer mb.Free(mo)
-				cb.SDPAInkling2F16(cq, ck, cv, crb, csk, co, seqLen, startPos, numQ, numKV, hd, kvStride, relExt, swa, scale)
-				mb.SDPAInkling2F16(mq, mk, mv, mrb, msk, mo, seqLen, startPos, numQ, numKV, hd, kvStride, relExt, swa, scale)
+				cb.SDPARelBiasSinkF16(cq, ck, cv, crb, csk, co, seqLen, startPos, numQ, numKV, hd, kvStride, relExt, swa, scale)
+				mb.SDPARelBiasSinkF16(mq, mk, mv, mrb, msk, mo, seqLen, startPos, numQ, numKV, hd, kvStride, relExt, swa, scale)
 				if d := maxAbsDiff(downloadF32(mb, mo, len(q)), downloadF32(cb, co, len(q))); d > 1e-4 {
 					t.Fatalf("SDPAInkling2F16 swa=%d seqLen=%d maxDiff=%g", swa, seqLen, d)
 				}
@@ -587,8 +587,8 @@ func TestInkling2MTPOpsParity(t *testing.T) {
 		ca, cw, co := uploadF32(cb, aux), uploadF32(cb, w), cb.Alloc(nTok*H*4)
 		ma, mw, mo := uploadF32(mb, aux), uploadF32(mb, w), mb.Alloc(nTok*H*4)
 		defer func() { mb.Free(ma); mb.Free(mw); mb.Free(mo) }()
-		cb.MTPMixRMSNorm(ca, cw, co, alpha, auxSeq, rowOff, nTok, H, 1e-6)
-		mb.MTPMixRMSNorm(ma, mw, mo, alpha, auxSeq, rowOff, nTok, H, 1e-6)
+		cb.MixRMSNorm4(ca, cw, co, alpha, auxSeq, rowOff, nTok, H, 1e-6)
+		mb.MixRMSNorm4(ma, mw, mo, alpha, auxSeq, rowOff, nTok, H, 1e-6)
 		if d := maxAbsDiff(downloadF32(mb, mo, nTok*H), downloadF32(cb, co, nTok*H)); d > 1e-5 {
 			t.Fatalf("MTPMixRMSNorm maxDiff=%g", d)
 		}
@@ -602,8 +602,8 @@ func TestInkling2MTPOpsParity(t *testing.T) {
 		cx, cw, co := uploadF32(cb, x), uploadF32(cb, w), cb.Alloc(seqLen*nH*hd*4)
 		mx, mw, mo := uploadF32(mb, x), uploadF32(mb, w), mb.Alloc(seqLen*nH*hd*4)
 		defer func() { mb.Free(mx); mb.Free(mw); mb.Free(mo) }()
-		cb.MTPQKNormRoPE(cx, cw, co, seqLen, nH, hd, startPos, 1e6, 1e-6)
-		mb.MTPQKNormRoPE(mx, mw, mo, seqLen, nH, hd, startPos, 1e6, 1e-6)
+		cb.QKNormRoPE(cx, cw, co, seqLen, nH, hd, startPos, 1e6, 1e-6)
+		mb.QKNormRoPE(mx, mw, mo, seqLen, nH, hd, startPos, 1e6, 1e-6)
 		if d := maxAbsDiff(downloadF32(mb, mo, seqLen*nH*hd), downloadF32(cb, co, seqLen*nH*hd)); d > 1e-4 {
 			t.Fatalf("MTPQKNormRoPE maxDiff=%g", d)
 		}
@@ -631,8 +631,8 @@ func TestInkling2MTPOpsParity(t *testing.T) {
 		defer func() { mb.Free(mq); mb.Free(mkb); mb.Free(mvb); mb.Free(mkc); mb.Free(mvc); mb.Free(mo) }()
 
 		scale := float32(1.0 / math.Sqrt(float64(hd)))
-		cb.MTPSDPAF16(cq, ckc, cvc, ckb, cvb, co, blk, ctxLen, nQH, nKVH, hd, kvStride, swa, scale)
-		mb.MTPSDPAF16(mq, mkc, mvc, mkb, mvb, mo, blk, ctxLen, nQH, nKVH, hd, kvStride, swa, scale)
+		cb.BidirectionalBlockSDPAF16(cq, ckc, cvc, ckb, cvb, co, blk, ctxLen, nQH, nKVH, hd, kvStride, swa, scale)
+		mb.BidirectionalBlockSDPAF16(mq, mkc, mvc, mkb, mvb, mo, blk, ctxLen, nQH, nKVH, hd, kvStride, swa, scale)
 		if d := maxAbsDiff(downloadF32(mb, mo, blk*nQH*hd), downloadF32(cb, co, blk*nQH*hd)); d > 2e-4 {
 			t.Fatalf("MTPSDPAF16 swa=%d maxDiff=%g", swa, d)
 		}
@@ -658,8 +658,8 @@ func TestInkling2MTPOpsParity(t *testing.T) {
 		minp := mb.Alloc((2*rank + 2*H) * 4)
 		defer func() { mb.Free(mst); mb.Free(mtok); mb.Free(mw1); mb.Free(mdh); mb.Free(mfr); mb.Free(minp) }()
 
-		cb.MTPRNNInputs(cst, ctok, cw1, cdh, cfr, cinp, 1, 2, rank, H)
-		mb.MTPRNNInputs(mst, mtok, mw1, mdh, mfr, minp, 1, 2, rank, H)
+		cb.MarkovRNNInputs(cst, ctok, cw1, cdh, cfr, cinp, 1, 2, rank, H)
+		mb.MarkovRNNInputs(mst, mtok, mw1, mdh, mfr, minp, 1, 2, rank, H)
 		if d := maxAbsDiff(downloadF32(mb, minp, 2*rank+2*H), downloadF32(cb, cinp, 2*rank+2*H)); d > 1e-6 {
 			t.Fatalf("MTPRNNInputs maxDiff=%g", d)
 		}
@@ -670,8 +670,8 @@ func TestInkling2MTPOpsParity(t *testing.T) {
 		mproj, mbias, mlat := uploadF32(mb, proj), uploadF32(mb, bias), mb.Alloc(rank*4)
 		defer func() { mb.Free(mproj); mb.Free(mbias); mb.Free(mlat) }()
 
-		cb.MTPRNNGates(cproj, cbias, cst, clat, rank)
-		mb.MTPRNNGates(mproj, mbias, mst, mlat, rank)
+		cb.MarkovRNNGates(cproj, cbias, cst, clat, rank)
+		mb.MarkovRNNGates(mproj, mbias, mst, mlat, rank)
 		if d := maxAbsDiff(downloadF32(mb, mst, rank), downloadF32(cb, cst, rank)); d > 1e-5 {
 			t.Fatalf("MTPRNNGates state maxDiff=%g", d)
 		}
@@ -696,8 +696,8 @@ func TestInkling2MTPOpsParity(t *testing.T) {
 		mpv, mpi, mdt := mb.Alloc(256*4), mb.Alloc(256*4), mb.Alloc(steps*4)
 		defer func() { mb.Free(mfw); mb.Free(mfb); mb.Free(mbl); mb.Free(mpv); mb.Free(mpi); mb.Free(mdt) }()
 
-		cb.MTPMarkovArgmaxF16(clat, cfw, cfb, cbl, tensor.DevicePtr{}, tensor.DevicePtr{}, cdt, vocab, rank, 1)
-		mb.MTPMarkovArgmaxF16(mlat, mfw, mfb, mbl, mpv, mpi, mdt, vocab, rank, 1)
+		cb.MarkovFoldArgmaxF16(clat, cfw, cfb, cbl, tensor.DevicePtr{}, tensor.DevicePtr{}, cdt, vocab, rank, 1)
+		mb.MarkovFoldArgmaxF16(mlat, mfw, mfb, mbl, mpv, mpi, mdt, vocab, rank, 1)
 		mb.Sync()
 
 		cGot := make([]int32, steps)

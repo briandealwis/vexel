@@ -57,6 +57,9 @@ type ModelRuntime struct {
 	keepAlive      [][]float32
 	keepAliveBytes [][]byte // For raw quantized weight data
 
+	// Specialized architecture executor (nil = standard BlockRuntime transformer loop)
+	archExecutor ArchExecutor
+
 	// Inkling 2 / Inkling 2 Loop weights (when config.HasInkling2())
 	inkling2 *inkling2Weights
 }
@@ -74,11 +77,12 @@ func NewModelRuntime(b backend.Backend, ctx *memory.InferenceContext, cache *kv.
 	}
 
 	return &ModelRuntime{
-		backend: b,
-		ctx:     ctx,
-		cache:   cache,
-		config:  config,
-		layers:  layers,
+		backend:      b,
+		ctx:          ctx,
+		cache:        cache,
+		config:       config,
+		layers:       layers,
+		archExecutor: selectArchExecutor(&config),
 	}, nil
 }
 
@@ -264,8 +268,8 @@ func (m *ModelRuntime) CreateGPUKVCache(maxSeqLen int) *GPUKVCache {
 		hasKV = func(i int) bool { return !m.config.IsLinearAttnLayer(i) }
 	}
 	numCacheLayers := m.config.NumHiddenLayers
-	if m.config.HasInkling2() {
-		numCacheLayers = m.config.Inkling2.NumVirtualLayers(m.config.NumHiddenLayers)
+	if m.archExecutor != nil {
+		numCacheLayers = m.archExecutor.NumCacheLayers(&m.config)
 	}
 	cache := newGPUKVCacheWithLayerFilter(
 		m.backend,
@@ -282,8 +286,8 @@ func (m *ModelRuntime) CreateGPUKVCache(maxSeqLen int) *GPUKVCache {
 	if m.config.HasPLE() {
 		cache.InitPLEState(m.config)
 	}
-	if m.config.HasInkling2() {
-		cache.InitInkling2ConvState(m.config)
+	if m.archExecutor != nil {
+		m.archExecutor.InitCache(cache, &m.config)
 	}
 	m.gpuCache = cache
 	return cache
@@ -328,6 +332,12 @@ func (m *ModelRuntime) embedTokens(tokenPtr tensor.DevicePtr, numTokens int, out
 		return
 	}
 	if m.Embedding.IsQuantized() {
+		if m.Embedding.QuantProfile() == tensor.BF16 {
+			if eo, ok := m.backend.(backend.EmbeddingOps); ok {
+				eo.EmbeddingBF16(tokenPtr, m.Embedding.DevicePtr(), outPtr, numTokens, vocabSize, hiddenSize)
+				return
+			}
+		}
 		if qe, ok := m.backend.(backend.QuantizedEmbedding); ok {
 			qe.EmbeddingQuantized(tokenPtr, numTokens, m.Embedding.DevicePtr(), outPtr, vocabSize, hiddenSize, m.Embedding.QuantProfile())
 			return

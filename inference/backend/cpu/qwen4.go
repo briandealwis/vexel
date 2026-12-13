@@ -10,7 +10,9 @@ import (
 	"vexel/inference/tensor"
 )
 
-var _ backend.Qwen4Ops = (*CPUBackend)(nil)
+var _ backend.HyperConnOps = (*CPUBackend)(nil)
+var _ backend.MoEOps = (*CPUBackend)(nil)
+var _ backend.ConvOps = (*CPUBackend)(nil)
 var _ backend.GateUpDeinterleaver = (*CPUBackend)(nil)
 
 // Deinterleave2Way splits a fused [seqLen, dim1+dim2] row-major buffer into separate

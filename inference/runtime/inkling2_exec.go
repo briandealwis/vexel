@@ -46,9 +46,17 @@ func (m *ModelRuntime) runInkling2Forward(tokens []int, pos int, greedy bool, al
 	if m.gpuCache == nil {
 		return tensor.Tensor{}, 0, nil, fmt.Errorf("GPU KV cache not initialized")
 	}
-	inkOps, ok := m.backend.(backend.Inkling2Ops)
+	type attnResMoEOps interface {
+		backend.NormOps
+		backend.EmbeddingOps
+		backend.AttnResOps
+		backend.ConvOps
+		backend.AttentionExtOps
+		backend.MoEOps
+	}
+	inkOps, ok := m.backend.(attnResMoEOps)
 	if !ok {
-		return tensor.Tensor{}, 0, nil, fmt.Errorf("backend does not implement Inkling2Ops")
+		return tensor.Tensor{}, 0, nil, fmt.Errorf("backend does not implement NormOps + EmbeddingOps + AttnResOps + ConvOps + AttentionExtOps + MoEOps")
 	}
 	bf16Ops, ok := m.backend.(backend.QuantizedMatMul)
 	if !ok {
@@ -116,7 +124,7 @@ func (m *ModelRuntime) runInkling2Forward(tokens []int, pos int, greedy bool, al
 	// 1. Upload token embeddings (CPU-only lazy mmap lookup avoids wiring ~926 MB into GPU RAM)
 	//    or token IDs for GPU EmbeddingBF16 fallback.
 	var tokenPtr tensor.DevicePtr
-	useCPUEmbed := len(iw.embedMmap) > 0
+	useCPUEmbed := iw.embedTable != nil
 	if useCPUEmbed {
 		embF32 := iw.LookupEmbedF32(tokens)
 		m.backend.ToDevice(curBuf, float32ToBytes(embF32))
@@ -406,7 +414,7 @@ func (m *ModelRuntime) runInkling2Forward(tokens []int, pos int, greedy bool, al
 		if lw.isSWA {
 			swaWin = ic.SlidingWindowSize
 		}
-		inkOps.SDPAInkling2F16(qBuf, fullK, fullV, relBiasBuf, sinkBuf, sdpaOutBuf,
+		inkOps.SDPARelBiasSinkF16(qBuf, fullK, fullV, relBiasBuf, sinkBuf, sdpaOutBuf,
 			seqLen, pos, nHeads, nKVHeads, headDim, kvHeadStride, relLen, swaWin, attnScale)
 		barrier()
 

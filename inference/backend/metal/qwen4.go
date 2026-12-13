@@ -13,7 +13,9 @@ import (
 	"vexel/inference/tensor"
 )
 
-var _ backend.Qwen4Ops = (*Backend)(nil)
+var _ backend.HyperConnOps = (*Backend)(nil)
+var _ backend.MoEOps = (*Backend)(nil)
+var _ backend.ConvOps = (*Backend)(nil)
 
 type qwen4Pipelines struct {
 	groupedRMSNorm          unsafe.Pointer

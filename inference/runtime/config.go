@@ -444,6 +444,12 @@ func (c ModelConfig) ScratchBytes(maxBatchSize int) int64 {
 	return blockBytes
 }
 
+// UsesPooledIntermediates reports whether this architecture's executor manages its own
+// pooled per-pass intermediate buffers rather than allocating a flat BlockRuntime scratch arena.
+func (c ModelConfig) UsesPooledIntermediates() bool {
+	return selectArchExecutor(&c) != nil
+}
+
 // GPUKVArenaBytes calculates the exact arena capacity needed by DecodeWithGPUKV and
 // VerifySpeculative (up to 8 tokens) without reserving [maxBatchSize, VocabSize] logits
 // (which wastes ~2 GB on 248K-vocab models like Qwen 3.5-0.8B).
@@ -458,7 +464,7 @@ func (c ModelConfig) GPUKVArenaBytes(maxBatchSize int) int64 {
 	}
 	logitsBytes := logitsRows * int64(c.VocabSize) * 4
 
-	if c.HasHyperConnections() || c.HasInkling2() {
+	if c.UsesPooledIntermediates() {
 		total := tokenBytes + logitsBytes + 64*1024
 		return total + total/10
 	}
@@ -484,8 +490,8 @@ func (c ModelConfig) TotalArenaBytes(maxBatchSize int) int64 {
 	tokenBytes := int64(maxBatchSize) * 4 // int32 token IDs
 	logitsBytes := int64(c.VocabSize) * 4 // [1, vocab] float32 output logits
 
-	if c.HasHyperConnections() {
-		// Qwen 4 allocates all layer intermediates from the backend pool/scratch allocator;
+	if c.UsesPooledIntermediates() {
+		// Specialized executors allocate layer intermediates from the backend pool/scratch allocator;
 		// the inference arena only holds token IDs and last-token logits (saves ~2 GB for 248K vocab).
 		total := tokenBytes + logitsBytes + 64*1024
 		return total + total/10

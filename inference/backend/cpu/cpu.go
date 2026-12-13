@@ -958,8 +958,22 @@ func (b *CPUBackend) MatMulQ8_0(a, bQ8, out tensor.DevicePtr, m, n, k int) {
 
 // MatMulBF16 performs C = A @ B^T where A is [M,K] in F32, B is [N,K] in BF16 format.
 func (b *CPUBackend) MatMulBF16(a, bBF16, out tensor.DevicePtr, m, n, k int) {
-	// BF16 should be handled by GPU kernel.
-	panic("MatMulBF16 not implemented for CPU backend - use GPU backend or dequantize to F32")
+	aSlice := ptrToFloat32Slice(a, m*k)
+	bBytes := ptrToByteSlice(bBF16, n*k*2)
+	outSlice := ptrToFloat32Slice(out, m*n)
+	for row := 0; row < m; row++ {
+		aRow := aSlice[row*k : (row+1)*k]
+		outRow := outSlice[row*n : (row+1)*n]
+		for col := 0; col < n; col++ {
+			bOff := col * k * 2
+			var sum float32
+			for i := 0; i < k; i++ {
+				u := uint16(bBytes[bOff+i*2]) | uint16(bBytes[bOff+i*2+1])<<8
+				sum += aRow[i] * math.Float32frombits(uint32(u)<<16)
+			}
+			outRow[col] = sum
+		}
+	}
 }
 
 // ptrToByteSlice converts a DevicePtr to a byte slice.

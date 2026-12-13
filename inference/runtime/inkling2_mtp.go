@@ -2,18 +2,23 @@ package runtime
 
 import (
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"math"
-	"os"
 	"path/filepath"
 	"syscall"
 	"time"
 	"unsafe"
 
 	"vexel/inference/backend"
+	"vexel/inference/pkg/safetensors"
 	"vexel/inference/tensor"
 )
+
+type draftExecOps interface {
+	backend.BlockDraftOps
+	backend.AttentionExtOps
+	backend.EmbeddingOps
+}
 
 type inkling2MTPLayerWeights struct {
 	isLocal bool
@@ -95,8 +100,8 @@ type Inkling2MTPDrafter struct {
 	tokBuf        tensor.DevicePtr // [blockSize] I32 ([anchor, d0..d_{gamma-1}])
 
 	// Zero-copy mmap backing & permanent allocations to free on Close()
+	store        *safetensors.Store
 	mmapData     []byte
-	mmapFile     *os.File
 	mmapPtr      tensor.DevicePtr
 	permAllocs   []tensor.DevicePtr // owned by d.b
 	targetAllocs []tensor.DevicePtr // owned by d.target.backend (e.g. auxBuf)
@@ -139,33 +144,23 @@ func LoadInkling2MTP(target *ModelRuntime, modelPath string, maxSeqLen int) (*In
 			ownsBackend = true
 		}
 	}
-	if _, ok := b.(backend.Inkling2MTPOps); !ok {
+	closeChild := func() {
 		if ownsBackend {
 			if closer, ok := b.(interface{ Close() }); ok {
 				closer.Close()
 			}
 		}
-		return nil, fmt.Errorf("inkling2_mtp: backend does not implement Inkling2MTPOps")
 	}
-	if _, ok := b.(backend.Inkling2Ops); !ok {
-		if ownsBackend {
-			if closer, ok := b.(interface{ Close() }); ok {
-				closer.Close()
-			}
-		}
-		return nil, fmt.Errorf("inkling2_mtp: backend does not implement Inkling2Ops")
+	ops, ok := b.(draftExecOps)
+	if !ok {
+		closeChild()
+		return nil, fmt.Errorf("inkling2_mtp: backend does not implement BlockDraftOps/AttentionExtOps/EmbeddingOps")
 	}
 	bf16Ops, ok := b.(backend.QuantizedMatMul)
 	if !ok {
-		if ownsBackend {
-			if closer, ok := b.(interface{ Close() }); ok {
-				closer.Close()
-			}
-		}
+		closeChild()
 		return nil, fmt.Errorf("inkling2_mtp: backend does not implement QuantizedMatMul")
 	}
-	mtpOps := b.(backend.Inkling2MTPOps)
-	inkOps := b.(backend.Inkling2Ops)
 
 	// Register only the minimal shared target weight buffers on the isolated child residency set
 	// (unembed is isolated in its own ~926 MB segment; embed uses CPU-only mmap!) so draft command
@@ -180,51 +175,23 @@ func LoadInkling2MTP(target *ModelRuntime, modelPath string, maxSeqLen int) (*In
 		}
 	}
 
-	f, err := os.Open(mtpPath)
+	store, err := safetensors.Open(mtpPath)
 	if err != nil {
+		closeChild()
 		return nil, fmt.Errorf("inkling2_mtp: open %s: %w", mtpPath, err)
 	}
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("inkling2_mtp: stat %s: %w", mtpPath, err)
-	}
-	var hdrLen uint64
-	if err := binary.Read(f, binary.LittleEndian, &hdrLen); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("inkling2_mtp: read header len: %w", err)
-	}
-	hdrBytes := make([]byte, hdrLen)
-	if _, err := f.ReadAt(hdrBytes, 8); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("inkling2_mtp: read header: %w", err)
-	}
-	var rawHdr map[string]json.RawMessage
-	if err := json.Unmarshal(hdrBytes, &rawHdr); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("inkling2_mtp: parse header: %w", err)
-	}
-	dataStart := int64(8 + hdrLen)
-	tensors := make(map[string]stTensorEntry, len(rawHdr))
-	for name, rawVal := range rawHdr {
-		if name == "__metadata__" {
-			continue
-		}
-		var e stTensorEntry
-		if err := json.Unmarshal(rawVal, &e); err != nil {
-			_ = f.Close()
-			return nil, fmt.Errorf("inkling2_mtp: parse entry %q: %w", name, err)
-		}
-		e.absStart = dataStart + e.DataOffsets[0]
-		e.absEnd = dataStart + e.DataOffsets[1]
-		tensors[name] = e
-	}
 
-	pageSize := int64(os.Getpagesize())
-	mapLen := int(((info.Size() + pageSize - 1) / pageSize) * pageSize)
-	mmapData, err := syscall.Mmap(int(f.Fd()), 0, mapLen, syscall.PROT_READ, syscall.MAP_SHARED)
+	type singleMmapWrapper interface {
+		WrapMmap(data []byte) (tensor.DevicePtr, error)
+	}
+	var mw singleMmapWrapper
+	if w, ok := b.(singleMmapWrapper); ok {
+		mw = w
+	}
+	mmapData, mmapPtr, err := store.WrapSingleFile(mw)
 	if err != nil {
-		_ = f.Close()
+		store.Close()
+		closeChild()
 		return nil, fmt.Errorf("inkling2_mtp: mmap %s: %w", mtpPath, err)
 	}
 
@@ -233,34 +200,23 @@ func LoadInkling2MTP(target *ModelRuntime, modelPath string, maxSeqLen int) (*In
 		b:           b,
 		ownsBackend: ownsBackend,
 		cfg:         mc,
+		store:       store,
 		mmapData:    mmapData,
-		mmapFile:    f,
+		mmapPtr:     mmapPtr,
 	}
 	cleanupOnErr := func() { d.Close() }
-
-	type mmapWrapper interface {
-		WrapMmap(data []byte) (tensor.DevicePtr, error)
-	}
-	if mw, ok := b.(mmapWrapper); ok {
-		ptr, err := mw.WrapMmap(mmapData)
-		if err != nil {
-			cleanupOnErr()
-			return nil, fmt.Errorf("inkling2_mtp: WrapMmap: %w", err)
-		}
-		d.mmapPtr = ptr
-	}
 
 	allocPerm := func(bytes int) tensor.DevicePtr {
 		p := allocPermanentBuf(b, bytes)
 		d.permAllocs = append(d.permAllocs, p)
 		return p
 	}
-	mustEntry := func(name string) (stTensorEntry, error) {
-		e, ok := tensors[name]
+	mustEntry := func(name string) (safetensors.TensorInfo, error) {
+		info, ok := store.Get(name)
 		if !ok {
-			return stTensorEntry{}, fmt.Errorf("inkling2_mtp: missing tensor %q", name)
+			return safetensors.TensorInfo{}, fmt.Errorf("inkling2_mtp: missing tensor %q", name)
 		}
-		return e, nil
+		return info, nil
 	}
 	zeroCopyPtr := func(name string) (tensor.DevicePtr, error) {
 		e, err := mustEntry(name)
@@ -268,10 +224,10 @@ func LoadInkling2MTP(target *ModelRuntime, modelPath string, maxSeqLen int) (*In
 			return tensor.DevicePtr{}, err
 		}
 		if !d.mmapPtr.IsNil() {
-			return tensor.DevicePtrOffset(d.mmapPtr, uintptr(e.absStart)), nil
+			return tensor.DevicePtrOffset(d.mmapPtr, uintptr(e.AbsStart)), nil
 		}
-		p := allocPerm(int(e.absEnd - e.absStart))
-		b.ToDevice(p, mmapData[e.absStart:e.absEnd])
+		p := allocPerm(int(e.ByteSize()))
+		b.ToDevice(p, mmapData[e.AbsStart:e.AbsEnd])
 		return p, nil
 	}
 	loadF32 := func(name string) (tensor.DevicePtr, error) {
@@ -279,24 +235,9 @@ func LoadInkling2MTP(target *ModelRuntime, modelPath string, maxSeqLen int) (*In
 		if err != nil {
 			return tensor.DevicePtr{}, err
 		}
-		raw := mmapData[e.absStart:e.absEnd]
-		var f32 []float32
-		switch e.DType {
-		case "BF16":
-			n := len(raw) / 2
-			f32 = make([]float32, n)
-			for i := 0; i < n; i++ {
-				u := binary.LittleEndian.Uint16(raw[i*2:])
-				f32[i] = math.Float32frombits(uint32(u) << 16)
-			}
-		case "F32":
-			n := len(raw) / 4
-			f32 = make([]float32, n)
-			for i := 0; i < n; i++ {
-				f32[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[i*4:]))
-			}
-		default:
-			return tensor.DevicePtr{}, fmt.Errorf("inkling2_mtp: unsupported dtype %s for %q", e.DType, name)
+		f32, err := safetensors.DecodeFloat32(mmapData[e.AbsStart:e.AbsEnd], e.DType)
+		if err != nil {
+			return tensor.DevicePtr{}, fmt.Errorf("inkling2_mtp: %q: %w", name, err)
 		}
 		p := allocPerm(len(f32) * 4)
 		b.ToDevice(p, unsafe.Slice((*byte)(unsafe.Pointer(&f32[0])), len(f32)*4))
@@ -309,7 +250,7 @@ func LoadInkling2MTP(target *ModelRuntime, modelPath string, maxSeqLen int) (*In
 		cleanupOnErr()
 		return nil, err
 	}
-	fuseRaw := mmapData[fuseEntry.absStart:fuseEntry.absEnd]
+	fuseRaw := mmapData[fuseEntry.AbsStart:fuseEntry.AbsEnd]
 	nRows := mc.NumLayers + 1
 	d.fuseAlpha = make([][4]float32, nRows)
 	for r := 0; r < nRows; r++ {
@@ -388,7 +329,7 @@ func LoadInkling2MTP(target *ModelRuntime, modelPath string, maxSeqLen int) (*In
 	if err != nil {
 		cleanupOnErr(); return nil, err
 	}
-	whRaw := mmapData[whEntry.absStart:whEntry.absEnd]
+	whRaw := mmapData[whEntry.AbsStart:whEntry.AbsEnd]
 	// Transpose W_h [H, rank] BF16 -> W_h^T [rank, H] BF16 so MatMulBF16(W_u_chunk [M, H], W_h^T [rank, H]) = W_u_chunk @ W_h!
 	whT := make([]uint16, rank*H)
 	for row := 0; row < H; row++ {
@@ -435,7 +376,7 @@ func LoadInkling2MTP(target *ModelRuntime, modelPath string, maxSeqLen int) (*In
 			n = vocab - start
 		}
 		idxOff := tensor.DevicePtrOffset(tokIdxBuf, uintptr(start*4))
-		inkOps.EmbeddingBF16(idxOff, target.inkling2.unembed, wuChunkF32, n, target.inkling2.embedVocab, H)
+		ops.EmbeddingBF16(idxOff, target.inkling2.unembed, wuChunkF32, n, target.inkling2.embedVocab, H)
 		if hasBatcher {
 			batcher.MemoryBarrier()
 		}
@@ -444,7 +385,7 @@ func LoadInkling2MTP(target *ModelRuntime, modelPath string, maxSeqLen int) (*In
 			batcher.MemoryBarrier()
 		}
 		dstOff := tensor.DevicePtrOffset(d.foldWeightF16, uintptr(start*rank*2))
-		mtpOps.ConvertF32ToF16(foldChunkF32, dstOff, n*rank)
+		ops.ConvertF32ToF16(foldChunkF32, dstOff, n*rank)
 		if hasBatcher {
 			batcher.MemoryBarrier()
 		}
@@ -580,9 +521,9 @@ func (d *Inkling2MTPDrafter) Close() {
 		_ = syscall.Munmap(d.mmapData)
 		d.mmapData = nil
 	}
-	if d.mmapFile != nil {
-		_ = d.mmapFile.Close()
-		d.mmapFile = nil
+	if d.store != nil {
+		d.store.Close()
+		d.store = nil
 	}
 }
 
@@ -626,8 +567,7 @@ func (d *Inkling2MTPDrafter) IngestAndProposeN(
 	attnScale := float32(1.0 / math.Sqrt(float64(headDim)))
 	kvHeadStride := d.draftKV.KVHeadStride()
 
-	mtpOps := d.b.(backend.Inkling2MTPOps)
-	inkOps := d.b.(backend.Inkling2Ops)
+	ops := d.b.(draftExecOps)
 	bf16Ops := d.b.(backend.QuantizedMatMul)
 	copier := d.b.(backend.BufferCopier)
 
@@ -636,7 +576,7 @@ func (d *Inkling2MTPDrafter) IngestAndProposeN(
 	d.b.ToDevice(d.tokBuf, unsafe.Slice((*byte)(unsafe.Pointer(&anchorInt32[0])), 4))
 	zeroState := make([]byte, rank*4)
 	d.b.ToDevice(d.rnnStateBuf, zeroState)
-	useCPUEmbed := len(iw.embedMmap) > 0
+	useCPUEmbed := iw.embedTable != nil
 	if useCPUEmbed {
 		embF32 := iw.LookupEmbedF32([]int{anchorToken})
 		d.b.ToDevice(d.hBuf, float32ToBytes(embF32))
@@ -656,18 +596,18 @@ func (d *Inkling2MTPDrafter) IngestAndProposeN(
 	if commitLen > 0 {
 		for i := 0; i < mc.NumLayers; i++ {
 			lw := &d.layers[i]
-			mtpOps.MTPMixRMSNorm(d.auxBuf, lw.dflareNorm, d.ctxBuf, d.fuseAlpha[i], auxSeqLen, commitOffset, commitLen, H, eps)
+			ops.MixRMSNorm4(d.auxBuf, lw.dflareNorm, d.ctxBuf, d.fuseAlpha[i], auxSeqLen, commitOffset, commitLen, H, eps)
 			barrier()
 			bf16Ops.MatMulBF16(d.ctxBuf, lw.wkCtx, d.kCtxBuf, commitLen, kvDim, H)
 			bf16Ops.MatMulBF16(d.ctxBuf, lw.wvCtx, d.vCtxBuf, commitLen, kvDim, H)
 			barrier()
-			mtpOps.MTPQKNormRoPE(d.kCtxBuf, lw.kNormCtx, d.kCtxBuf, commitLen, nKVHeads, headDim, commitStartPos, theta, eps)
+			ops.QKNormRoPE(d.kCtxBuf, lw.kNormCtx, d.kCtxBuf, commitLen, nKVHeads, headDim, commitStartPos, theta, eps)
 			barrier()
 			d.draftKV.AppendKV(i, d.kCtxBuf, d.vCtxBuf, tensor.Float32, commitLen)
 			barrier()
 		}
 		// f_rnn from the last committed position (commitOffset + commitLen - 1)
-		mtpOps.MTPMixRMSNorm(d.auxBuf, d.markovDFlareNorm, d.fRnnBuf, d.fuseAlpha[mc.NumLayers],
+		ops.MixRMSNorm4(d.auxBuf, d.markovDFlareNorm, d.fRnnBuf, d.fuseAlpha[mc.NumLayers],
 			auxSeqLen, commitOffset+commitLen-1, 1, H, eps)
 	}
 
@@ -675,7 +615,7 @@ func (d *Inkling2MTPDrafter) IngestAndProposeN(
 	//    row 0    = embed_norm(embed_tokens[anchorToken])
 	//    row 1..7 = mask_embed
 	if !useCPUEmbed {
-		inkOps.EmbeddingBF16(d.tokBuf, iw.embed, d.hBuf, 1, iw.embedVocab, H)
+		ops.EmbeddingBF16(d.tokBuf, iw.embed, d.hBuf, 1, iw.embedVocab, H)
 	}
 	for j := 1; j < blk; j++ {
 		copier.CopyBuffer(d.maskEmbed, 0, d.hBuf, j*H*4, H*4)
@@ -697,8 +637,8 @@ func (d *Inkling2MTPDrafter) IngestAndProposeN(
 		bf16Ops.MatMulBF16(d.normedBuf, lw.wv, d.vBlkBuf, blk, kvDim, H)
 		barrier()
 
-		mtpOps.MTPQKNormRoPE(d.qBuf, lw.qNorm, d.qBuf, blk, nHeads, headDim, anchorPos, theta, eps)
-		mtpOps.MTPQKNormRoPE(d.kBlkBuf, lw.kNorm, d.kBlkBuf, blk, nKVHeads, headDim, anchorPos, theta, eps)
+		ops.QKNormRoPE(d.qBuf, lw.qNorm, d.qBuf, blk, nHeads, headDim, anchorPos, theta, eps)
+		ops.QKNormRoPE(d.kBlkBuf, lw.kNorm, d.kBlkBuf, blk, nKVHeads, headDim, anchorPos, theta, eps)
 		barrier()
 
 		kCache, vCache, ctxLen := d.draftKV.GetKV(i)
@@ -706,7 +646,7 @@ func (d *Inkling2MTPDrafter) IngestAndProposeN(
 		if lw.isLocal {
 			swaWin = mc.SlidingWindowSize
 		}
-		mtpOps.MTPSDPAF16(d.qBuf, kCache, vCache, d.kBlkBuf, d.vBlkBuf, d.attnOutBuf,
+		ops.BidirectionalBlockSDPAF16(d.qBuf, kCache, vCache, d.kBlkBuf, d.vBlkBuf, d.attnOutBuf,
 			blk, ctxLen, nHeads, nKVHeads, headDim, kvHeadStride, swaWin, attnScale)
 		barrier()
 
@@ -740,14 +680,14 @@ func (d *Inkling2MTPDrafter) IngestAndProposeN(
 	draftOutPtr := tensor.DevicePtrOffset(d.tokBuf, 4)
 	rnnInDim := 2*rank + 2*H
 	for s := 0; s < maxDrafts; s++ {
-		mtpOps.MTPRNNInputs(d.rnnStateBuf, d.tokBuf, d.markovW1, draftHidden, d.fRnnBuf, d.rnnInpBuf,
+		ops.MarkovRNNInputs(d.rnnStateBuf, d.tokBuf, d.markovW1, draftHidden, d.fRnnBuf, d.rnnInpBuf,
 			s, s, rank, H)
 		barrier()
 		bf16Ops.MatMulBF16(d.rnnInpBuf, d.markovRNNProj, d.rnnProjBuf, 1, 3*rank, rnnInDim)
 		barrier()
-		mtpOps.MTPRNNGates(d.rnnProjBuf, d.markovRNNBias, d.rnnStateBuf, d.latentBuf, rank)
+		ops.MarkovRNNGates(d.rnnProjBuf, d.markovRNNBias, d.rnnStateBuf, d.latentBuf, rank)
 		barrier()
-		mtpOps.MTPMarkovArgmaxF16(d.latentBuf, d.foldWeightF16, d.foldBias, d.baseLogitsBuf,
+		ops.MarkovFoldArgmaxF16(d.latentBuf, d.foldWeightF16, d.foldBias, d.baseLogitsBuf,
 			d.partialVals, d.partialIdx, draftOutPtr, vocab, rank, s)
 		barrier()
 	}

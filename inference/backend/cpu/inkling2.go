@@ -318,8 +318,8 @@ func (b *CPUBackend) HeadL2ClipScale(x, channelScale, out tensor.DevicePtr, seqL
 	}
 }
 
-// SDPAInkling2F16 runs causal GQA over FP16 KV cache with relative-position bias and per-head sinks.
-func (b *CPUBackend) SDPAInkling2F16(q, kCache, vCache, relBias, sinks, out tensor.DevicePtr,
+// SDPARelBiasSinkF16 runs causal GQA over FP16 KV cache with relative-position bias and per-head sinks.
+func (b *CPUBackend) SDPARelBiasSinkF16(q, kCache, vCache, relBias, sinks, out tensor.DevicePtr,
 	seqLen, startPos, numQHeads, numKVHeads, headDim, kvHeadStride, relExtent, swaWindow int, scale float32) {
 	qData := ptrToF32Slice(q, seqLen*numQHeads*headDim)
 	kData := ptrToU16Slice(kCache, numKVHeads*kvHeadStride)
@@ -697,7 +697,11 @@ func (b *CPUBackend) ShortConvResidualCkpt(x, weight, dynamic, convState, out, c
 	}
 }
 
-var _ backend.Inkling2MTPOps = (*CPUBackend)(nil)
+var _ backend.NormOps = (*CPUBackend)(nil)
+var _ backend.EmbeddingOps = (*CPUBackend)(nil)
+var _ backend.AttnResOps = (*CPUBackend)(nil)
+var _ backend.AttentionExtOps = (*CPUBackend)(nil)
+var _ backend.BlockDraftOps = (*CPUBackend)(nil)
 
 func float32ToFP16Bits(f float32) uint16 {
 	bits := math.Float32bits(f)
@@ -713,7 +717,7 @@ func float32ToFP16Bits(f float32) uint16 {
 	return sign | uint16(exp<<10) | uint16(frac)
 }
 
-func (b *CPUBackend) MTPMixRMSNorm(aux, weight, out tensor.DevicePtr, alpha [4]float32, auxSeqLen, rowOffset, nTok, hiddenDim int, eps float32) {
+func (b *CPUBackend) MixRMSNorm4(aux, weight, out tensor.DevicePtr, alpha [4]float32, auxSeqLen, rowOffset, nTok, hiddenDim int, eps float32) {
 	aData := ptrToF32Slice(aux, 4*auxSeqLen*hiddenDim)
 	wData := ptrToF32Slice(weight, hiddenDim)
 	oData := ptrToF32Slice(out, nTok*hiddenDim)
@@ -738,7 +742,7 @@ func (b *CPUBackend) MTPMixRMSNorm(aux, weight, out tensor.DevicePtr, alpha [4]f
 	}
 }
 
-func (b *CPUBackend) MTPQKNormRoPE(x, weight, out tensor.DevicePtr, seqLen, numHeads, headDim, startPos int, theta, eps float32) {
+func (b *CPUBackend) QKNormRoPE(x, weight, out tensor.DevicePtr, seqLen, numHeads, headDim, startPos int, theta, eps float32) {
 	xData := ptrToF32Slice(x, seqLen*numHeads*headDim)
 	wData := ptrToF32Slice(weight, headDim)
 	oData := ptrToF32Slice(out, seqLen*numHeads*headDim)
@@ -770,7 +774,7 @@ func (b *CPUBackend) MTPQKNormRoPE(x, weight, out tensor.DevicePtr, seqLen, numH
 	}
 }
 
-func (b *CPUBackend) MTPSDPAF16(q, kCache, vCache, kBlk, vBlk, out tensor.DevicePtr,
+func (b *CPUBackend) BidirectionalBlockSDPAF16(q, kCache, vCache, kBlk, vBlk, out tensor.DevicePtr,
 	blockSize, ctxLen, numQHeads, numKVHeads, headDim, kvHeadStride, swaWindow int, scale float32) {
 	qData := ptrToF32Slice(q, blockSize*numQHeads*headDim)
 	kData := ptrToU16Slice(kCache, numKVHeads*kvHeadStride)
@@ -851,7 +855,7 @@ func (b *CPUBackend) MTPSDPAF16(q, kCache, vCache, kBlk, vBlk, out tensor.Device
 	}
 }
 
-func (b *CPUBackend) MTPRNNInputs(state, prevTokBuf, markovW1BF16, draftHidden, fRnn, out tensor.DevicePtr,
+func (b *CPUBackend) MarkovRNNInputs(state, prevTokBuf, markovW1BF16, draftHidden, fRnn, out tensor.DevicePtr,
 	prevTokIdx, stepIdx, rank, hiddenDim int) {
 	st := ptrToF32Slice(state, rank)
 	toks := ptrToI32Slice(prevTokBuf, prevTokIdx+1)
@@ -869,7 +873,7 @@ func (b *CPUBackend) MTPRNNInputs(state, prevTokBuf, markovW1BF16, draftHidden, 
 	copy(oData[2*rank+hiddenDim:2*rank+2*hiddenDim], fr)
 }
 
-func (b *CPUBackend) MTPRNNGates(proj, bias, state, latent tensor.DevicePtr, rank int) {
+func (b *CPUBackend) MarkovRNNGates(proj, bias, state, latent tensor.DevicePtr, rank int) {
 	p := ptrToF32Slice(proj, 3*rank)
 	bi := ptrToF32Slice(bias, 3*rank)
 	st := ptrToF32Slice(state, rank)
@@ -885,7 +889,7 @@ func (b *CPUBackend) MTPRNNGates(proj, bias, state, latent tensor.DevicePtr, ran
 	}
 }
 
-func (b *CPUBackend) MTPMarkovArgmaxF16(latent, foldWeightF16, foldBias, baseLogits, partialVals, partialIdx, draftTokens tensor.DevicePtr,
+func (b *CPUBackend) MarkovFoldArgmaxF16(latent, foldWeightF16, foldBias, baseLogits, partialVals, partialIdx, draftTokens tensor.DevicePtr,
 	vocab, rank, stepIdx int) {
 	lat := ptrToF32Slice(latent, rank)
 	fw := ptrToU16Slice(foldWeightF16, vocab*rank)

@@ -19,6 +19,7 @@ import (
 	"vexel/inference/cmd/vexel/internal"
 	"vexel/inference/memory"
 	"vexel/inference/pkg/gguf"
+	"vexel/inference/pkg/safetensors"
 	"vexel/inference/pkg/sampler"
 	"vexel/inference/pkg/tokenizer"
 	"vexel/inference/runtime"
@@ -34,9 +35,9 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose in
 		return nil, nil, nil, fmt.Errorf("--model flag is required")
 	}
 
-	// Direct HuggingFace safetensors directory path for Inkling 2 / Inkling 2 Loop.
-	if runtime.IsInkling2ModelPath(modelPath) {
-		return initInkling2Model(modelPath, tokenizerPath, maxTokens, verbose)
+	// Direct HuggingFace safetensors directory or file path (standard HF models & specialized archs).
+	if safetensors.IsSafetensorsPath(modelPath) {
+		return initSafetensorsModel(modelPath, tokenizerPath, maxTokens, verbose)
 	}
 
 	// Overlap Metal backend initialization with GGUF header parsing & tokenizer loading.
@@ -132,14 +133,11 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose in
 		return nil, nil, nil, fmt.Errorf("copy weights: %w", err)
 	}
 	model.CreateGPUKVCache(maxContextLen)
-	if modelCfg.HasHyperConnections() {
-		gpuBackend.PrewarmQwen4Pipelines()
-	}
+	gpuBackend.PrewarmArchPipelines(modelCfg.Architecture)
 
 	// Initialize GPU scratch allocator for decode & short-prompt prefill bump allocation.
-	// Hyper-connection models (Qwen 4) use pooled per-pass allocations directly and never
-	// call ScratchAlloc, so skip wiring a large unused buffer for them.
-	if os.Getenv("VEXEL_NO_SCRATCH") != "1" && !modelCfg.HasHyperConnections() {
+	// Architectures that use pooled per-pass allocations skip wiring an unused scratch buffer.
+	if os.Getenv("VEXEL_NO_SCRATCH") != "1" && !modelCfg.UsesPooledIntermediates() {
 		decodeScratchBytes := modelCfg.BlockScratchBytes(32) + 32*256
 		if err := gpuBackend.InitScratch(int(decodeScratchBytes)); err != nil {
 			log.Printf("[WARNING] GPU scratch allocator init failed, falling back to pool alloc: %v", err)
@@ -162,40 +160,34 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose in
 	return model, tok, gpuBackend, nil
 }
 
-// initInkling2Model loads an Inkling 2 / Inkling 2 Loop model directory directly
-// from HuggingFace safetensors with zero-copy Metal mmap.
-func initInkling2Model(modelPath string, tokenizerPath string, maxTokens int, verbose int) (*runtime.ModelRuntime, *tokenizer.Tokenizer, *metal.Backend, error) {
+// initSafetensorsModel loads any HuggingFace safetensors model directory or file
+// (standard decoder-only transformers and specialized architectures) with zero-copy Metal mmap.
+func initSafetensorsModel(modelPath string, tokenizerPath string, maxTokens int, verbose int) (*runtime.ModelRuntime, *tokenizer.Tokenizer, *metal.Backend, error) {
+	meta, err := runtime.LoadSafetensorsConfig(modelPath)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	modelCfg := meta.Config
+
 	type metalInitRes struct {
 		backend *metal.Backend
 		err     error
 	}
 	metalCh := make(chan metalInitRes, 1)
 	go func() {
-		// Inkling 2 (~19 GB weights + bundled MTP drafter) avoids macOS 27 Metal 4
-		// dual-residency-set validation stalls on Metal 3 (~2x faster MTP draft, identical M=1).
-		// Set VEXEL_METAL4=1 to explicitly force Metal 4.
 		var b *metal.Backend
 		var err error
-		if os.Getenv("VEXEL_METAL4") == "1" {
-			b, err = metal.NewBackend(0)
-		} else {
+		if meta.PreferMetal3 && os.Getenv("VEXEL_METAL4") != "1" {
 			b, err = metal.NewBackendMetal3(0)
+		} else {
+			b, err = metal.NewBackend(0)
 		}
 		metalCh <- metalInitRes{backend: b, err: err}
 	}()
 
-	modelCfg, err := runtime.LoadInkling2Config(modelPath)
-	if err != nil {
-		res := <-metalCh
-		if res.backend != nil {
-			res.backend.Close()
-		}
-		return nil, nil, nil, err
-	}
-
 	tokSrc := tokenizerPath
 	if tokSrc == "" {
-		tokSrc = filepath.Join(modelCfg.Inkling2.ModelDir, "tokenizer.json")
+		tokSrc = filepath.Join(meta.ModelDir, "tokenizer.json")
 	}
 	type tokInitRes struct {
 		tok *tokenizer.Tokenizer
@@ -205,10 +197,10 @@ func initInkling2Model(modelPath string, tokenizerPath string, maxTokens int, ve
 	go func() {
 		t, e := tokenizer.Load(tokSrc)
 		if e == nil {
-			if modelCfg.Inkling2.EOSTokenID > 0 {
-				t.SetEOS(modelCfg.Inkling2.EOSTokenID)
+			if meta.EOSTokenID > 0 {
+				t.SetEOS(meta.EOSTokenID)
 			}
-			t.SetAddBOS(false)
+			t.SetAddBOS(meta.AddBOS)
 		}
 		tokCh <- tokInitRes{tok: t, err: e}
 	}()
@@ -236,15 +228,22 @@ func initInkling2Model(modelPath string, tokenizerPath string, maxTokens int, ve
 		return nil, nil, nil, fmt.Errorf("create runtime: %w", err)
 	}
 	if verbose > 0 {
-		log.Printf("Loading Inkling 2 safetensors from %s...", modelPath)
+		log.Printf("Loading safetensors (%s) from %s...", modelCfg.Architecture, modelPath)
 	}
-	if err := model.LoadInkling2Safetensors(modelPath); err != nil {
+	if err := model.LoadSafetensors(modelPath); err != nil {
 		<-tokCh
 		gpuBackend.Close()
 		return nil, nil, nil, err
 	}
 	model.CreateGPUKVCache(maxContextLen)
-	gpuBackend.PrewarmInkling2Pipelines()
+	gpuBackend.PrewarmArchPipelines(modelCfg.Architecture)
+
+	if os.Getenv("VEXEL_NO_SCRATCH") != "1" && !modelCfg.UsesPooledIntermediates() {
+		decodeScratchBytes := modelCfg.BlockScratchBytes(32) + 32*256
+		if err := gpuBackend.InitScratch(int(decodeScratchBytes)); err != nil {
+			log.Printf("[WARNING] GPU scratch allocator init failed, falling back to pool alloc: %v", err)
+		}
+	}
 
 	tokRes := <-tokCh
 	if tokRes.err != nil {
@@ -305,7 +304,7 @@ func loadDraftModel(draftPath string, gpuBackend *metal.Backend, maxTokens int, 
 		return nil, nil, fmt.Errorf("copy draft weights: %w", err)
 	}
 	draft.CreateGPUKVCache(2048)
-	if os.Getenv("VEXEL_NO_SCRATCH") != "1" && !draftCfg.HasHyperConnections() {
+	if os.Getenv("VEXEL_NO_SCRATCH") != "1" && !draftCfg.UsesPooledIntermediates() {
 		draftScratchBytes := draftCfg.BlockScratchBytes(32) + 32*256
 		if err := draftBackend.InitScratch(int(draftScratchBytes)); err != nil {
 			log.Printf("[WARNING] Draft GPU scratch allocator init failed: %v", err)
@@ -450,29 +449,29 @@ func runGenerate(globals GlobalFlags, args []string) error {
 		runFunc = ss.Run
 		specMetricsFn = ss.SpecMetrics
 	} else if globals.Speculative || gf.Speculative {
-		if model.Config().HasInkling2() && model.Config().Inkling2.HasMTP() {
-			maxSeqLen := 4096
-			if gf.MaxTokens+1024 > maxSeqLen {
-				maxSeqLen = gf.MaxTokens + 1024
-			}
-			mtp, err := runtime.LoadInkling2MTP(model, globals.Model, maxSeqLen)
-			if err != nil {
-				return fmt.Errorf("load Inkling 2 MTP drafter: %w", err)
-			}
-			defer mtp.Close()
+		maxSeqLen := 4096
+		if gf.MaxTokens+1024 > maxSeqLen {
+			maxSeqLen = gf.MaxTokens + 1024
+		}
+		drafter, hasNative, err := runtime.LoadNativeDrafter(model, globals.Model, maxSeqLen)
+		if err != nil {
+			return fmt.Errorf("load native drafter: %w", err)
+		}
+		if hasNative {
+			defer drafter.Close()
 			if cache := model.GPUKVCache(); cache != nil {
-				cache.EnableSpeculativeCheckpoints(mtp.BlockSize())
+				cache.EnableSpeculativeCheckpoints(drafter.BlockSize())
 			}
-			ms, err := scheduler.NewInkling2MTPScheduler(model, mtp, tok, schedConfig)
+			bs, err := scheduler.NewBlockSpeculativeScheduler(model, drafter, tok, schedConfig)
 			if err != nil {
-				return fmt.Errorf("create Inkling 2 MTP scheduler: %w", err)
+				return fmt.Errorf("create block speculative scheduler: %w", err)
 			}
 			if globals.Verbose > 0 {
-				log.Printf("Using lossless Inkling 2 DSpark MTP speculative decoding (block=%d, gamma=%d)", mtp.BlockSize(), mtp.Gamma())
+				log.Printf("Using lossless %s speculative decoding (block=%d, gamma=%d)", drafter.Name(), drafter.BlockSize(), drafter.Gamma())
 			}
-			baseSched = ms.Scheduler
-			runFunc = ms.Run
-			specMetricsFn = ms.SpecMetrics
+			baseSched = bs.Scheduler
+			runFunc = bs.Run
+			specMetricsFn = bs.SpecMetrics
 		} else {
 			ns, err := scheduler.NewNGramSpeculativeScheduler(model, tok, schedConfig, 6)
 			if err != nil {

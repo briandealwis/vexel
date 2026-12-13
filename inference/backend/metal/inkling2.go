@@ -13,8 +13,11 @@ import (
 	"vexel/inference/tensor"
 )
 
-var _ backend.Inkling2Ops = (*Backend)(nil)
-var _ backend.Inkling2MTPOps = (*Backend)(nil)
+var _ backend.NormOps = (*Backend)(nil)
+var _ backend.EmbeddingOps = (*Backend)(nil)
+var _ backend.AttnResOps = (*Backend)(nil)
+var _ backend.AttentionExtOps = (*Backend)(nil)
+var _ backend.BlockDraftOps = (*Backend)(nil)
 
 type inkling2Pipelines struct {
 	embeddingBF16          unsafe.Pointer
@@ -125,6 +128,17 @@ func (b *Backend) PrewarmInkling2Pipelines() {
 	b.ensureBF16F32Pipelines()
 	b.ensureInkling2Pipelines()
 	b.ensureInkling2GroupScratch(256 * 2304 * 4)
+}
+
+// PrewarmArchPipelines pre-compiles specialized compute pipeline batches for known
+// architectures ahead of the first forward pass. No-op for standard transformer architectures.
+func (b *Backend) PrewarmArchPipelines(arch string) {
+	switch arch {
+	case "qwen4exp":
+		b.PrewarmQwen4Pipelines()
+	case "inkling2", "inkling2_loop":
+		b.PrewarmInkling2Pipelines()
+	}
 }
 
 func (b *Backend) releaseInkling2Pipelines() {
@@ -263,7 +277,7 @@ func (b *Backend) HeadL2ClipScale(x, channelScale, out tensor.DevicePtr, seqLen,
 		C.int(startPos), C.int(logFloor), C.float(logAlpha), C.int(hasScale))
 }
 
-func (b *Backend) SDPAInkling2F16(q, kCache, vCache, relBias, sinks, out tensor.DevicePtr,
+func (b *Backend) SDPARelBiasSinkF16(q, kCache, vCache, relBias, sinks, out tensor.DevicePtr,
 	seqLen, startPos, numQHeads, numKVHeads, headDim, kvHeadStride, relExtent, swaWindow int, scale float32) {
 	b.ensureInkling2Pipelines()
 	C.metal_sdpa_inkling2_f16(b.queue, b.inkling2.sdpaInkling2F16,
@@ -532,7 +546,7 @@ func (b *Backend) ShortConvResidualCkpt(x, weight, dynamic, convState, out, conv
 		C.int(seqLen), C.int(channels), C.int(numHeads), C.int(kernelSize), C.int(hasDyn), C.int(ckptStepFloats))
 }
 
-func (b *Backend) MTPMixRMSNorm(aux, weight, out tensor.DevicePtr, alpha [4]float32, auxSeqLen, rowOffset, nTok, hiddenDim int, eps float32) {
+func (b *Backend) MixRMSNorm4(aux, weight, out tensor.DevicePtr, alpha [4]float32, auxSeqLen, rowOffset, nTok, hiddenDim int, eps float32) {
 	b.ensureInkling2Pipelines()
 	C.metal_inkling2_mtp_mix_rmsnorm_f32(b.queue, b.inkling2.mtpMixRMSNorm,
 		unsafe.Pointer(aux.Addr()), C.uint64_t(aux.Offset()),
@@ -542,7 +556,7 @@ func (b *Backend) MTPMixRMSNorm(aux, weight, out tensor.DevicePtr, alpha [4]floa
 		C.int(auxSeqLen), C.int(rowOffset), C.int(nTok), C.int(hiddenDim), C.float(eps))
 }
 
-func (b *Backend) MTPQKNormRoPE(x, weight, out tensor.DevicePtr, seqLen, numHeads, headDim, startPos int, theta, eps float32) {
+func (b *Backend) QKNormRoPE(x, weight, out tensor.DevicePtr, seqLen, numHeads, headDim, startPos int, theta, eps float32) {
 	b.ensureInkling2Pipelines()
 	C.metal_inkling2_mtp_qknorm_rope_f32(b.queue, b.inkling2.mtpQKNormRoPE,
 		unsafe.Pointer(x.Addr()), C.uint64_t(x.Offset()),
@@ -551,7 +565,7 @@ func (b *Backend) MTPQKNormRoPE(x, weight, out tensor.DevicePtr, seqLen, numHead
 		C.int(seqLen), C.int(numHeads), C.int(headDim), C.int(startPos), C.float(theta), C.float(eps))
 }
 
-func (b *Backend) MTPSDPAF16(q, kCache, vCache, kBlk, vBlk, out tensor.DevicePtr,
+func (b *Backend) BidirectionalBlockSDPAF16(q, kCache, vCache, kBlk, vBlk, out tensor.DevicePtr,
 	blockSize, ctxLen, numQHeads, numKVHeads, headDim, kvHeadStride, swaWindow int, scale float32) {
 	b.ensureInkling2Pipelines()
 	C.metal_inkling2_mtp_sdpa_f16(b.queue, b.inkling2.mtpSDPAF16,
@@ -565,7 +579,7 @@ func (b *Backend) MTPSDPAF16(q, kCache, vCache, kBlk, vBlk, out tensor.DevicePtr
 		C.int(headDim), C.int(kvHeadStride), C.int(swaWindow), C.float(scale))
 }
 
-func (b *Backend) MTPRNNInputs(state, prevTokBuf, markovW1BF16, draftHidden, fRnn, out tensor.DevicePtr,
+func (b *Backend) MarkovRNNInputs(state, prevTokBuf, markovW1BF16, draftHidden, fRnn, out tensor.DevicePtr,
 	prevTokIdx, stepIdx, rank, hiddenDim int) {
 	b.ensureInkling2Pipelines()
 	C.metal_inkling2_mtp_rnn_inputs_f32(b.queue, b.inkling2.mtpRNNInputs,
@@ -578,7 +592,7 @@ func (b *Backend) MTPRNNInputs(state, prevTokBuf, markovW1BF16, draftHidden, fRn
 		C.int(prevTokIdx), C.int(stepIdx), C.int(rank), C.int(hiddenDim))
 }
 
-func (b *Backend) MTPRNNGates(proj, bias, state, latent tensor.DevicePtr, rank int) {
+func (b *Backend) MarkovRNNGates(proj, bias, state, latent tensor.DevicePtr, rank int) {
 	b.ensureInkling2Pipelines()
 	C.metal_inkling2_mtp_rnn_gates_f32(b.queue, b.inkling2.mtpRNNGates,
 		unsafe.Pointer(proj.Addr()), C.uint64_t(proj.Offset()),
@@ -588,7 +602,7 @@ func (b *Backend) MTPRNNGates(proj, bias, state, latent tensor.DevicePtr, rank i
 		C.int(rank))
 }
 
-func (b *Backend) MTPMarkovArgmaxF16(latent, foldWeightF16, foldBias, baseLogits, partialVals, partialIdx, draftTokens tensor.DevicePtr,
+func (b *Backend) MarkovFoldArgmaxF16(latent, foldWeightF16, foldBias, baseLogits, partialVals, partialIdx, draftTokens tensor.DevicePtr,
 	vocab, rank, stepIdx int) {
 	b.ensureInkling2Pipelines()
 	C.metal_inkling2_mtp_markov_argmax_f16(b.queue, b.inkling2.mtpMarkovArgmaxF16,

@@ -454,11 +454,8 @@ func (m *ModelRuntime) decodeWithGPUKV(tokens []int, pos int, greedy bool) (tens
 	if len(tokens) == 0 {
 		return tensor.Tensor{}, 0, nil
 	}
-	if m.config.HasHyperConnections() {
-		return m.decodeQwen4WithGPUKV(tokens, pos, greedy)
-	}
-	if m.config.HasInkling2() {
-		return m.decodeInkling2WithGPUKV(tokens, pos, greedy)
+	if m.archExecutor != nil {
+		return m.archExecutor.Decode(m, tokens, pos, greedy)
 	}
 
 	if m.gpuCache == nil {
@@ -1095,8 +1092,8 @@ func (m *ModelRuntime) DecodeWithGPUKVAndHidden(tokens []int, pos int) (logits t
 // - etc.
 // - logits[K] is for sampling a new token after all drafts are accepted
 func (m *ModelRuntime) VerifySpeculative(tokens []int, pos int) (tensor.Tensor, error) {
-	if m.config.HasHyperConnections() {
-		return m.verifyQwen4Speculative(tokens, pos)
+	if m.archExecutor != nil {
+		return m.archExecutor.VerifySpeculative(m, tokens, pos)
 	}
 	seqLen := len(tokens)
 	if seqLen == 0 {
@@ -1207,11 +1204,8 @@ func (m *ModelRuntime) VerifySpeculative(tokens []int, pos int) (tensor.Tensor, 
 // greedy argmax tokens for all len(tokens) positions on GPU inside a single command buffer.
 // Caller must invoke CommitSpeculative(acceptedIdx, len(tokens), pos+acceptedIdx+1) afterward.
 func (m *ModelRuntime) VerifySpeculativeGreedy(tokens []int, pos int) ([]int, error) {
-	if m.config.HasInkling2() {
-		return m.VerifyInkling2SpeculativeGreedy(tokens, pos, tensor.DevicePtr{})
-	}
-	if m.config.HasHyperConnections() {
-		return m.verifyQwen4SpeculativeGreedy(tokens, pos)
+	if m.archExecutor != nil {
+		return m.archExecutor.VerifySpeculativeGreedy(m, tokens, pos)
 	}
 	seqLen := len(tokens)
 	if seqLen == 0 {
