@@ -7,12 +7,34 @@ import (
 	"vexel/inference/tensor"
 )
 
+// ForwardRequest parameterizes a single GPU KV-cached forward pass across all
+// model architectures and callers (prefill, decode, greedy, speculative verify,
+// and hidden-state capture for drafters).
+type ForwardRequest struct {
+	Tokens       []int
+	Pos          int
+	AllPositions bool             // true: compute logits/argmax for all len(Tokens) rows; false: last row only
+	Greedy       bool             // true: fuse GPU argmax into the same command buffer
+	RecordCkpt   bool             // true: record per-step recurrent checkpoints for O(1) speculative rollback
+	ReturnHidden bool             // true: copy post-norm hidden states to CPU in ForwardResult.HiddenStates
+	MaxLayers    int              // >0: early-exit after MaxLayers layers (standard transformer stack only)
+	AuxOut       tensor.DevicePtr // optional GPU buffer for auxiliary layer taps (e.g. DSpark/EAGLE)
+}
+
+// ForwardResult holds the outputs of ModelRuntime.ForwardGPU.
+type ForwardResult struct {
+	Logits       tensor.Tensor // [1, vocab] or [len(Tokens), vocab]
+	GreedyToken  int           // argmax token for last row (when Greedy && !AllPositions)
+	GreedyTokens []int         // argmax tokens for all rows (when Greedy && AllPositions)
+	HiddenStates [][]float32   // post-norm hidden states per output row (when ReturnHidden)
+}
+
 // ArchExecutor encapsulates forward-pass execution and KV/recurrent-cache lifecycle hooks
 // for specialized model architectures whose layer graph differs from the standard
 // BlockRuntime transformer stack (e.g. Gated Hyper-Connections, Looped AttnRes MoE).
 //
 // Standard decoder-only transformers (LLaMA, Mistral, Qwen 2/3/3.5, Gemma, Phi) leave
-// ModelRuntime.archExecutor nil and execute through the default BlockRuntime loop.
+// ModelRuntime.archExecutor nil and execute through ModelRuntime.forwardStandardGPU.
 type ArchExecutor interface {
 	// Name returns a human-readable identifier for diagnostics.
 	Name() string
@@ -22,12 +44,8 @@ type ArchExecutor interface {
 	InitCache(cache *GPUKVCache, cfg *ModelConfig)
 	// Prewarm compiles any specialized backend compute pipelines ahead of the first forward pass.
 	Prewarm(b backend.Backend)
-	// Decode runs a forward pass over tokens starting at pos (greedy=true fuses GPU argmax).
-	Decode(m *ModelRuntime, tokens []int, pos int, greedy bool) (tensor.Tensor, int, error)
-	// VerifySpeculative runs multi-token verification returning [len(tokens), vocabSize] logits.
-	VerifySpeculative(m *ModelRuntime, tokens []int, startPos int) (tensor.Tensor, error)
-	// VerifySpeculativeGreedy runs multi-token verification with checkpoints and returns argmax token IDs.
-	VerifySpeculativeGreedy(m *ModelRuntime, tokens []int, startPos int) ([]int, error)
+	// Forward runs a unified GPU KV-cached forward pass for req.
+	Forward(m *ModelRuntime, req ForwardRequest) (ForwardResult, error)
 }
 
 // hyperConnExecutor runs multi-stream Gated Hyper-Connections models.
@@ -49,16 +67,22 @@ func (hyperConnExecutor) Prewarm(b backend.Backend) {
 	}
 }
 
-func (hyperConnExecutor) Decode(m *ModelRuntime, tokens []int, pos int, greedy bool) (tensor.Tensor, int, error) {
-	return m.decodeHyperConnWithGPUKV(tokens, pos, greedy)
-}
-
-func (hyperConnExecutor) VerifySpeculative(m *ModelRuntime, tokens []int, startPos int) (tensor.Tensor, error) {
-	return m.verifyHyperConnSpeculative(tokens, startPos)
-}
-
-func (hyperConnExecutor) VerifySpeculativeGreedy(m *ModelRuntime, tokens []int, startPos int) ([]int, error) {
-	return m.verifyHyperConnSpeculativeGreedy(tokens, startPos)
+func (hyperConnExecutor) Forward(m *ModelRuntime, req ForwardRequest) (ForwardResult, error) {
+	if req.ReturnHidden {
+		return ForwardResult{}, fmt.Errorf("hyper_connections: ReturnHidden is not supported")
+	}
+	if req.MaxLayers > 0 {
+		return ForwardResult{}, fmt.Errorf("hyper_connections: early-exit MaxLayers is not supported")
+	}
+	logits, tok, toks, err := m.runHyperConnWithGPUKV(req.Tokens, req.Pos, req.Greedy, req.AllPositions, req.RecordCkpt)
+	if err != nil {
+		return ForwardResult{}, err
+	}
+	return ForwardResult{
+		Logits:       logits,
+		GreedyToken:  tok,
+		GreedyTokens: toks,
+	}, nil
 }
 
 // loopAttnResExecutor runs Looped Attention-Residual + ShortConv + MoE models.
@@ -80,14 +104,29 @@ func (loopAttnResExecutor) Prewarm(b backend.Backend) {
 	}
 }
 
-func (loopAttnResExecutor) Decode(m *ModelRuntime, tokens []int, pos int, greedy bool) (tensor.Tensor, int, error) {
-	return m.decodeLoopAttnResWithGPUKV(tokens, pos, greedy)
-}
-
-func (loopAttnResExecutor) VerifySpeculative(_ *ModelRuntime, _ []int, _ int) (tensor.Tensor, error) {
-	return tensor.Tensor{}, fmt.Errorf("loop_attnres_moe: non-greedy VerifySpeculative not supported; use VerifySpeculativeGreedy")
-}
-
-func (loopAttnResExecutor) VerifySpeculativeGreedy(m *ModelRuntime, tokens []int, startPos int) ([]int, error) {
-	return m.VerifyLoopAttnResSpeculativeGreedy(tokens, startPos, tensor.DevicePtr{})
+func (loopAttnResExecutor) Forward(m *ModelRuntime, req ForwardRequest) (ForwardResult, error) {
+	if req.ReturnHidden {
+		return ForwardResult{}, fmt.Errorf("loop_attnres_moe: ReturnHidden is not supported")
+	}
+	if req.MaxLayers > 0 {
+		return ForwardResult{}, fmt.Errorf("loop_attnres_moe: early-exit MaxLayers is not supported")
+	}
+	if req.AllPositions && !req.Greedy {
+		return ForwardResult{}, fmt.Errorf("loop_attnres_moe: non-greedy VerifySpeculative not supported; use VerifySpeculativeGreedy")
+	}
+	saveCkpt := req.RecordCkpt && len(req.Tokens) > 1
+	if saveCkpt && m.gpuCache != nil {
+		m.gpuCache.EnableSpeculativeCheckpoints(len(req.Tokens))
+		m.gpuCache.SetCheckpointActive(true)
+		defer m.gpuCache.SetCheckpointActive(false)
+	}
+	logits, tok, toks, err := m.runLoopAttnResForward(req.Tokens, req.Pos, req.Greedy, req.AllPositions, saveCkpt, req.AuxOut)
+	if err != nil {
+		return ForwardResult{}, err
+	}
+	return ForwardResult{
+		Logits:       logits,
+		GreedyToken:  tok,
+		GreedyTokens: toks,
+	}, nil
 }

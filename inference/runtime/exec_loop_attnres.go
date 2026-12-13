@@ -9,18 +9,16 @@ import (
 	"vexel/inference/tensor"
 )
 
-// decodeLoopAttnResWithGPUKV executes a Looped Block Attention-Residual forward pass
-// (prefill or decode) in a single Metal 4 / Metal 3 command buffer batch.
-func (m *ModelRuntime) decodeLoopAttnResWithGPUKV(tokens []int, pos int, greedy bool) (tensor.Tensor, int, error) {
-	logits, greedyToken, _, err := m.runLoopAttnResForward(tokens, pos, greedy, false, false, tensor.DevicePtr{})
-	return logits, greedyToken, err
-}
-
 // DecodeLoopAttnResWithAux runs a forward pass (typically prefill) while also
 // capturing the 4 target aux hidden states [4, len(tokens), H] F32 for a DSpark block drafter.
 func (m *ModelRuntime) DecodeLoopAttnResWithAux(tokens []int, pos int, greedy bool, auxOut tensor.DevicePtr) (tensor.Tensor, int, error) {
-	logits, greedyToken, _, err := m.runLoopAttnResForward(tokens, pos, greedy, false, false, auxOut)
-	return logits, greedyToken, err
+	res, err := m.ForwardGPU(ForwardRequest{
+		Tokens: tokens,
+		Pos:    pos,
+		Greedy: greedy,
+		AuxOut: auxOut,
+	})
+	return res.Logits, res.GreedyToken, err
 }
 
 // VerifyLoopAttnResSpeculativeGreedy runs speculative verification on `tokens` starting at `pos`,
@@ -28,13 +26,15 @@ func (m *ModelRuntime) DecodeLoopAttnResWithAux(tokens []int, pos int, greedy bo
 // aux hidden states [4, len(tokens), H] F32 into auxOut (if non-nil), and returning greedy argmax
 // tokens for all len(tokens) positions.
 func (m *ModelRuntime) VerifyLoopAttnResSpeculativeGreedy(tokens []int, pos int, auxOut tensor.DevicePtr) ([]int, error) {
-	if len(tokens) > 1 && m.gpuCache != nil {
-		m.gpuCache.EnableSpeculativeCheckpoints(len(tokens))
-		m.gpuCache.SetCheckpointActive(true)
-		defer m.gpuCache.SetCheckpointActive(false)
-	}
-	_, _, greedyRows, err := m.runLoopAttnResForward(tokens, pos, true, true, len(tokens) > 1, auxOut)
-	return greedyRows, err
+	res, err := m.ForwardGPU(ForwardRequest{
+		Tokens:       tokens,
+		Pos:          pos,
+		AllPositions: true,
+		Greedy:       true,
+		RecordCkpt:   true,
+		AuxOut:       auxOut,
+	})
+	return res.GreedyTokens, err
 }
 
 func (m *ModelRuntime) runLoopAttnResForward(tokens []int, pos int, greedy bool, allPositions bool, saveCkpt bool, auxOut tensor.DevicePtr) (tensor.Tensor, int, []int, error) {

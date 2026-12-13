@@ -91,27 +91,6 @@ func (m *ModelRuntime) lookupPLEEmbeddings(tokens []int, prevTokens []int) ([]fl
 	return out, nil
 }
 
-// decodeHyperConnWithGPUKV runs a forward pass for Gated Hyper-Connections models
-// with optional PLE n-gram injection, hybrid Gated DeltaNet + Full Attention, and Sparse MoE.
-func (m *ModelRuntime) decodeHyperConnWithGPUKV(tokens []int, pos int, greedy bool) (tensor.Tensor, int, error) {
-	logits, tok, _, err := m.runHyperConnWithGPUKV(tokens, pos, greedy, false, false)
-	return logits, tok, err
-}
-
-// verifyHyperConnSpeculativeGreedy runs multi-token speculative verification with per-step
-// PLE + DeltaNet checkpoint recording and GPU-side batched greedy argmax across all positions.
-func (m *ModelRuntime) verifyHyperConnSpeculativeGreedy(tokens []int, pos int) ([]int, error) {
-	_, _, toks, err := m.runHyperConnWithGPUKV(tokens, pos, true, true, true)
-	return toks, err
-}
-
-// verifyHyperConnSpeculative runs multi-token speculative verification with per-step
-// PLE + DeltaNet checkpoint recording and returns logits [len(tokens), vocabSize] for all positions.
-func (m *ModelRuntime) verifyHyperConnSpeculative(tokens []int, pos int) (tensor.Tensor, error) {
-	logits, _, _, err := m.runHyperConnWithGPUKV(tokens, pos, false, true, true)
-	return logits, err
-}
-
 func (m *ModelRuntime) runHyperConnWithGPUKV(tokens []int, pos int, greedy, allPositions, recordCkpt bool) (tensor.Tensor, int, []int, error) {
 	seqLen := len(tokens)
 	if seqLen == 0 {

@@ -35,8 +35,13 @@ func (d *DSparkDrafter) Name() string {
 
 // PrefillWithAux runs target prefill while capturing the auxiliary hidden layers.
 func (d *DSparkDrafter) PrefillWithAux(target *ModelRuntime, tokens []int) (int, error) {
-	_, tok, err := target.DecodeLoopAttnResWithAux(tokens, 0, true, d.AuxBuffer(len(tokens)))
-	return tok, err
+	res, err := target.ForwardGPU(ForwardRequest{
+		Tokens: tokens,
+		Pos:    0,
+		Greedy: true,
+		AuxOut: d.AuxBuffer(len(tokens)),
+	})
+	return res.GreedyToken, err
 }
 
 // ProposeN ingests committed target aux rows and proposes up to maxDrafts draft tokens.
@@ -46,7 +51,15 @@ func (d *DSparkDrafter) ProposeN(auxSeqLen, commitOffset, commitLen, commitStart
 
 // VerifyWithAux runs greedy multi-token verification on target while capturing aux rows.
 func (d *DSparkDrafter) VerifyWithAux(target *ModelRuntime, tokens []int, startPos int) ([]int, error) {
-	return target.VerifyLoopAttnResSpeculativeGreedy(tokens, startPos, d.AuxBuffer(len(tokens)))
+	res, err := target.ForwardGPU(ForwardRequest{
+		Tokens:       tokens,
+		Pos:          startPos,
+		AllPositions: true,
+		Greedy:       true,
+		RecordCkpt:   true,
+		AuxOut:       d.AuxBuffer(len(tokens)),
+	})
+	return res.GreedyTokens, err
 }
 
 // LoadNativeDrafter loads a model-bundled native block drafter if the target model

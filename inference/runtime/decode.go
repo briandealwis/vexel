@@ -194,6 +194,9 @@ func bytesToFloat32(data []byte) []float32 {
 // DecodeStep performs a single decoding step using DevicePtr operations.
 // All tensors are allocated on the backend device.
 func (m *ModelRuntime) DecodeStep(inputs BatchRuntimeInputs) (tensor.Tensor, error) {
+	if m.archExecutor != nil {
+		return tensor.Tensor{}, fmt.Errorf("DecodeStep is not supported for %s", m.archExecutor.Name())
+	}
 	tokens := inputs.Tokens()
 	batchSize := len(tokens)
 	if batchSize == 0 {
@@ -322,6 +325,9 @@ func (m *ModelRuntime) DecodeStepWithPagedKV(inputs BatchRuntimeInputs) (tensor.
 // seqID: sequence ID in the paged cache
 // pos: current position in the sequence
 func (m *ModelRuntime) DecodeWithPagedKV(tokens []int, seqID int64, pos int) (tensor.Tensor, error) {
+	if m.archExecutor != nil {
+		return tensor.Tensor{}, fmt.Errorf("DecodeWithPagedKV is not supported for %s", m.archExecutor.Name())
+	}
 	if len(tokens) == 0 {
 		return tensor.Tensor{}, nil
 	}
@@ -434,99 +440,110 @@ func (m *ModelRuntime) DecodeWithPagedKV(tokens []int, seqID int64, pos int) (te
 	return logits, nil
 }
 
+// ForwardGPU is the single unified GPU KV-cached forward entry point used by prefill,
+// decode, greedy decode, early-exit decode, speculative verification, and hidden-state
+// capture. Specialized architectures dispatch through m.archExecutor; standard
+// transformers run forwardStandardGPU.
+func (m *ModelRuntime) ForwardGPU(req ForwardRequest) (ForwardResult, error) {
+	if len(req.Tokens) == 0 {
+		return ForwardResult{}, nil
+	}
+	if m.archExecutor != nil {
+		return m.archExecutor.Forward(m, req)
+	}
+	return m.forwardStandardGPU(req)
+}
+
 // DecodeWithGPUKV performs a forward pass using GPU-resident KV cache.
-// This is faster than DecodeWithPagedKV because it avoids CPU roundtrips.
-// pos: current position in the sequence
 func (m *ModelRuntime) DecodeWithGPUKV(tokens []int, pos int) (tensor.Tensor, error) {
-	logits, _, err := m.decodeWithGPUKV(tokens, pos, false)
-	return logits, err
+	res, err := m.ForwardGPU(ForwardRequest{Tokens: tokens, Pos: pos})
+	return res.Logits, err
 }
 
 // DecodeWithGPUKVGreedy performs a forward pass using GPU-resident KV cache and
 // encodes GPU argmax into the same command buffer, eliminating an extra GPU
 // submit/sync roundtrip for greedy sampling (temperature == 0).
 func (m *ModelRuntime) DecodeWithGPUKVGreedy(tokens []int, pos int) (int, error) {
-	_, tokenID, err := m.decodeWithGPUKV(tokens, pos, true)
-	return tokenID, err
+	res, err := m.ForwardGPU(ForwardRequest{Tokens: tokens, Pos: pos, Greedy: true})
+	return res.GreedyToken, err
 }
 
-func (m *ModelRuntime) decodeWithGPUKV(tokens []int, pos int, greedy bool) (tensor.Tensor, int, error) {
-	if len(tokens) == 0 {
-		return tensor.Tensor{}, 0, nil
+// forwardStandardGPU runs the unified standard BlockRuntime GPU forward pass for req.
+func (m *ModelRuntime) forwardStandardGPU(req ForwardRequest) (ForwardResult, error) {
+	tokens := req.Tokens
+	pos := req.Pos
+	seqLen := len(tokens)
+	if seqLen == 0 {
+		return ForwardResult{}, nil
 	}
-	if m.archExecutor != nil {
-		return m.archExecutor.Decode(m, tokens, pos, greedy)
-	}
-
 	if m.gpuCache == nil {
-		return tensor.Tensor{}, 0, fmt.Errorf("GPU KV cache not initialized")
+		return ForwardResult{}, fmt.Errorf("GPU KV cache not initialized")
 	}
-	if err := m.gpuCache.ValidateCapacity(pos, len(tokens)); err != nil {
-		return tensor.Tensor{}, 0, err
+	if err := m.gpuCache.ValidateCapacity(pos, seqLen); err != nil {
+		return ForwardResult{}, err
 	}
 
-	// Timing instrumentation
+	if req.RecordCkpt && m.gpuCache.HasRecurrentState() {
+		if m.gpuCache.HasSSMState() && !m.gpuCache.UseFP16SSM() {
+			return ForwardResult{}, fmt.Errorf("speculative verification requires FP16 SSM checkpointing on hybrid recurrent models")
+		}
+		m.gpuCache.EnableSpeculativeCheckpoints(seqLen)
+		m.gpuCache.SetCheckpointActive(true)
+		defer m.gpuCache.SetCheckpointActive(false)
+	}
+
+	// Timing instrumentation (single-row decode / prefill path)
+	trackTiming := !req.AllPositions && decodeTimingActive.Load()
 	var tStart time.Time
-	if decodeTimingActive.Load() {
+	if trackTiming {
 		tStart = time.Now()
 	}
 
-	// Check debug at runtime
-	debugNow := debugDecode
+	debugNow := debugDecode && !req.AllPositions
 	if debugNow {
-		fmt.Printf("[DECODE-GPU] ENTERING DecodeWithGPUKV tokens=%v pos=%d debugDecode=%v\n", tokens, pos, debugDecode)
+		fmt.Printf("[DECODE-GPU] ENTERING ForwardGPU tokens=%v pos=%d debugDecode=%v\n", tokens, pos, debugDecode)
 	}
 
-	// Reset buffer pool if the backend supports it
 	if pooler, ok := m.backend.(interface{ ResetPool() }); ok {
 		pooler.ResetPool()
 	}
 
-	batchSize := len(tokens)
 	hiddenSize := m.config.HiddenSize
 	vocabSize := m.config.VocabSize
 
 	if m.ctx == nil {
-		return tensor.Tensor{}, 0, fmt.Errorf("inference context not initialized")
+		return ForwardResult{}, fmt.Errorf("inference context not initialized")
 	}
-
 	arena := m.ctx.GetArena(memory.Scratch)
 	if arena == nil {
-		return tensor.Tensor{}, 0, fmt.Errorf("scratch arena not initialized")
+		return ForwardResult{}, fmt.Errorf("scratch arena not initialized")
 	}
-
 	m.ctx.ResetScratch()
-
-	allocPtr := func(bytes int) (tensor.DevicePtr, error) {
-		return arena.Alloc(bytes)
-	}
 
 	// 1. Copy token IDs to device
 	tokenBytes := int32ToBytes(tokens)
-	tokenPtr, err := allocPtr(len(tokenBytes))
+	tokenPtr, err := arena.Alloc(len(tokenBytes))
 	if err != nil {
-		return tensor.Tensor{}, 0, err
+		return ForwardResult{}, err
 	}
 	m.backend.ToDevice(tokenPtr, tokenBytes)
 
-	// 2. Allocate State [Batch, Hidden]
-	statePtr, err := allocPtr(batchSize * hiddenSize * 4)
+	// 2. Allocate State [seqLen, Hidden]
+	statePtr, err := arena.Alloc(seqLen * hiddenSize * 4)
 	if err != nil {
-		return tensor.Tensor{}, 0, err
+		return ForwardResult{}, err
 	}
-	state := tensor.NewTensor(tensor.NewShape(batchSize, hiddenSize), m.config.DType, statePtr)
+	state := tensor.NewTensor(tensor.NewShape(seqLen, hiddenSize), m.config.DType, statePtr)
 
 	// 3. Allocate Scratch for Layers (excludes logits, which are allocated separately)
-	scratchBytes := m.config.BlockScratchBytes(batchSize)
-	scratchPtr, err := allocPtr(int(scratchBytes))
+	scratchBytes := m.config.BlockScratchBytes(seqLen)
+	scratchPtr, err := arena.Alloc(int(scratchBytes))
 	if err != nil {
-		return tensor.Tensor{}, 0, err
+		return ForwardResult{}, err
 	}
 	scratch := tensor.NewTensor(tensor.NewShape(int(scratchBytes/4)), m.config.DType, scratchPtr)
 
-	// 4. Cross-layer batching: wrap embedding + all layers + output head in a single CB.
-	// Per-layer BeginBatch/EndBatch calls become nested (refcounted) no-ops,
-	// and the entire forward pass uses one CB with memory barriers between stages.
+	// 4. Cross-layer batching: wrap embedding + all layers + output head (+ optional argmax) in one CB
 	batcher, hasBatcher := m.backend.(backend.Batcher)
 	inBatch := false
 	if hasBatcher && !cachedGPUProfile {
@@ -539,105 +556,113 @@ func (m *ModelRuntime) decodeWithGPUKV(tokens []int, pos int, greedy bool) (tens
 		}()
 	}
 
-	// 5. Embedding Lookup (inside the single forward-pass command buffer)
-	m.embedTokens(tokenPtr, batchSize, statePtr, vocabSize, hiddenSize)
+	// 5. Embedding Lookup
+	m.embedTokens(tokenPtr, seqLen, statePtr, vocabSize, hiddenSize)
 	if inBatch {
 		batcher.MemoryBarrier()
 	}
-	if debugDecode {
+	if debugNow {
 		m.backend.Sync()
-		debugTensor("[GPU] After Embedding", m.backend, statePtr, batchSize*hiddenSize)
+		debugTensor("[GPU] After Embedding", m.backend, statePtr, seqLen*hiddenSize)
 	}
 
-	// Timing: mark end of setup, start of layer loop
 	var tLayersStart time.Time
-	if decodeTimingActive.Load() {
+	if trackTiming {
 		tLayersStart = time.Now()
 	}
 
-	if debugNow {
-		fmt.Printf("[DEBUG] debugNow=%v, debugDecode=%v, layers=%d\n", debugNow, debugDecode, len(m.layers))
+	numLayers := len(m.layers)
+	if req.MaxLayers > 0 && req.MaxLayers < numLayers {
+		numLayers = req.MaxLayers
 	}
-	for i, layer := range m.layers {
-		state, err = layer.ExecuteWithGPUKV(state, scratch, m.gpuCache, i, pos)
+	for i := 0; i < numLayers; i++ {
+		state, err = m.layers[i].ExecuteWithGPUKV(state, scratch, m.gpuCache, i, pos)
 		if err != nil {
-			return tensor.Tensor{}, 0, fmt.Errorf("layer %d: %w", i, err)
+			return ForwardResult{}, fmt.Errorf("layer %d: %w", i, err)
 		}
-		// Debug every layer to trace where values go wrong
 		if debugNow {
 			m.backend.Sync()
-			debugTensor(fmt.Sprintf("[GPU] After Layer %d", i), m.backend, state.DevicePtr(), batchSize*hiddenSize)
+			debugTensor(fmt.Sprintf("[GPU] After Layer %d", i), m.backend, state.DevicePtr(), seqLen*hiddenSize)
 		}
 	}
 
-	// Timing: mark end of layer loop
 	var tLayersEnd time.Time
-	if decodeTimingActive.Load() {
+	if trackTiming {
 		tLayersEnd = time.Now()
 	}
-
-	if debugDecode {
-		debugTensor("[GPU] After All Layers", m.backend, state.DevicePtr(), batchSize*hiddenSize)
+	if debugNow {
+		debugTensor("[GPU] After All Layers", m.backend, state.DevicePtr(), seqLen*hiddenSize)
 	}
 
-	// 6. For prefill (batchSize > 1), extract last token; for decode (batchSize = 1), use directly
-	// This optimization: (a) reduces compute, (b) enables Q6_K kernel for lm_head (M=1 only)
-	var lastStatePtr tensor.DevicePtr
-	if batchSize == 1 {
-		// Decode: state already has just one token
-		lastStatePtr = statePtr
-	} else {
-		// Prefill: extract last token's hidden state
-		lastStatePtr = m.backend.Alloc(hiddenSize * 4)
+	// 6. Select output rows: all seqLen rows (verify) vs last row only (prefill/decode)
+	outputRows := 1
+	headInPtr := statePtr
+	if req.AllPositions {
+		outputRows = seqLen
+	} else if seqLen > 1 {
+		headInPtr = m.backend.Alloc(hiddenSize * 4)
 		if copier, ok := m.backend.(backend.BufferCopier); ok {
 			if inBatch {
 				batcher.MemoryBarrier()
 			}
-			srcOffset := (batchSize - 1) * hiddenSize * 4
-			copier.CopyBuffer(statePtr, srcOffset, lastStatePtr, 0, hiddenSize*4)
+			srcOffset := (seqLen - 1) * hiddenSize * 4
+			copier.CopyBuffer(statePtr, srcOffset, headInPtr, 0, hiddenSize*4)
 			if inBatch {
 				batcher.MemoryBarrier()
 			}
 		} else if statePtr.Location() == tensor.CPU {
-			lastStatePtr = tensor.DevicePtrOffset(statePtr, uintptr((batchSize-1)*hiddenSize*4))
+			headInPtr = tensor.DevicePtrOffset(statePtr, uintptr((seqLen-1)*hiddenSize*4))
 		} else {
-			return tensor.Tensor{}, 0, fmt.Errorf("backend doesn't support BufferCopier interface")
+			return ForwardResult{}, fmt.Errorf("backend doesn't support BufferCopier interface")
 		}
 	}
 
-	// 7. Final Norm (only on last token)
-	m.applyFinalNorm(lastStatePtr, lastStatePtr, 1, hiddenSize)
-	if debugDecode {
+	// 7. Final Norm
+	m.applyFinalNorm(headInPtr, headInPtr, outputRows, hiddenSize)
+	if debugNow {
 		m.backend.Sync()
-		debugTensor("[GPU] After Final Norm", m.backend, lastStatePtr, hiddenSize)
+		debugTensor("[GPU] After Final Norm", m.backend, headInPtr, outputRows*hiddenSize)
 	}
 	if inBatch {
 		batcher.MemoryBarrier()
 	}
 
-	// 8. Compute Logits for last token only (M=1)
-	logitsPtr, err := allocPtr(vocabSize * 4)
+	// 8. Output Head MatMul -> [outputRows, vocabSize]
+	logitsPtr, err := arena.Alloc(outputRows * vocabSize * 4)
 	if err != nil {
-		return tensor.Tensor{}, 0, err
+		return ForwardResult{}, err
 	}
-	logits := tensor.NewTensor(tensor.NewShape(1, vocabSize), m.config.DType, logitsPtr)
+	logits := tensor.NewTensor(tensor.NewShape(outputRows, vocabSize), m.config.DType, logitsPtr)
+	m.outputHeadMatMul(headInPtr, logitsPtr, outputRows, vocabSize, hiddenSize)
 
-	m.outputHeadMatMul(lastStatePtr, logitsPtr, 1, vocabSize, hiddenSize)
-
-	// Optional fused GPU argmax in the exact same command buffer (eliminates 2nd CB submit+sync!)
+	// 9. Optional fused GPU argmax in the same command buffer
 	type batchedArgmax interface {
 		ArgmaxBatched(input tensor.DevicePtr, n int)
 		ReadArgmaxResult() int
 	}
-	var greedyToken int
+	type batchedRowsArgmax interface {
+		ArgmaxRowsBatched(input tensor.DevicePtr, rows, n int)
+		ReadArgmaxRowsResult(rows int) []int
+	}
 	usedBatchedArgmax := false
-	if greedy {
-		if ba, ok := m.backend.(batchedArgmax); ok {
-			if inBatch {
-				batcher.MemoryBarrier()
+	usedBatchedRows := false
+	if req.Greedy {
+		if req.AllPositions {
+			if ba, ok := m.backend.(batchedRowsArgmax); ok {
+				if inBatch {
+					batcher.MemoryBarrier()
+				}
+				ba.ArgmaxRowsBatched(logitsPtr, outputRows, vocabSize)
+				usedBatchedRows = true
 			}
-			ba.ArgmaxBatched(logitsPtr, vocabSize)
-			usedBatchedArgmax = true
+		} else {
+			if ba, ok := m.backend.(batchedArgmax); ok {
+				if inBatch {
+					batcher.MemoryBarrier()
+				}
+				ba.ArgmaxBatched(logitsPtr, vocabSize)
+				usedBatchedArgmax = true
+			}
 		}
 	}
 
@@ -647,27 +672,64 @@ func (m *ModelRuntime) decodeWithGPUKV(tokens []int, pos int, greedy bool) (tens
 	}
 	m.backend.Sync()
 
-	if greedy {
-		if usedBatchedArgmax {
-			greedyToken = m.backend.(batchedArgmax).ReadArgmaxResult()
-		} else if am, ok := m.backend.(backend.ArgmaxOps); ok {
-			greedyToken = am.Argmax(logitsPtr, vocabSize)
+	res := ForwardResult{Logits: logits}
+
+	// 10. Optional post-norm hidden-state readback (headInPtr is untouched by outputHeadMatMul)
+	if req.ReturnHidden {
+		hiddenBytes := make([]byte, outputRows*hiddenSize*4)
+		m.backend.ToHost(hiddenBytes, headInPtr)
+		res.HiddenStates = make([][]float32, outputRows)
+		for r := 0; r < outputRows; r++ {
+			start := r * hiddenSize * 4
+			res.HiddenStates[r] = bytesToFloat32(hiddenBytes[start : start+hiddenSize*4])
+		}
+	}
+
+	// 11. Read greedy argmax result(s)
+	if req.Greedy {
+		if req.AllPositions {
+			if usedBatchedRows {
+				res.GreedyTokens = m.backend.(batchedRowsArgmax).ReadArgmaxRowsResult(outputRows)
+			} else {
+				res.GreedyTokens = make([]int, outputRows)
+				rowBytes := vocabSize * 4
+				buf := make([]byte, rowBytes)
+				for r := 0; r < outputRows; r++ {
+					rowPtr := tensor.DevicePtrOffset(logitsPtr, uintptr(r*rowBytes))
+					m.backend.ToHost(buf, rowPtr)
+					bestIdx := 0
+					bestVal := float32(-math.MaxFloat32)
+					for j := 0; j < vocabSize; j++ {
+						v := math.Float32frombits(binary.LittleEndian.Uint32(buf[j*4:]))
+						if v > bestVal {
+							bestVal = v
+							bestIdx = j
+						}
+					}
+					res.GreedyTokens[r] = bestIdx
+				}
+			}
 		} else {
-			data := make([]byte, vocabSize*4)
-			m.backend.ToHost(data, logitsPtr)
-			vals := bytesToFloat32(data)
-			bestVal := float32(-math.MaxFloat32)
-			for i, v := range vals {
-				if v > bestVal {
-					bestVal = v
-					greedyToken = i
+			if usedBatchedArgmax {
+				res.GreedyToken = m.backend.(batchedArgmax).ReadArgmaxResult()
+			} else if am, ok := m.backend.(backend.ArgmaxOps); ok {
+				res.GreedyToken = am.Argmax(logitsPtr, vocabSize)
+			} else {
+				data := make([]byte, vocabSize*4)
+				m.backend.ToHost(data, logitsPtr)
+				vals := bytesToFloat32(data)
+				bestVal := float32(-math.MaxFloat32)
+				for i, v := range vals {
+					if v > bestVal {
+						bestVal = v
+						res.GreedyToken = i
+					}
 				}
 			}
 		}
 	}
 
-	// Timing: record all sections
-	if decodeTimingActive.Load() {
+	if trackTiming {
 		tEnd := time.Now()
 		decodeTimingCount.Add(1)
 		decodeTimingSetup.Add(tLayersStart.Sub(tStart).Nanoseconds())
@@ -675,12 +737,11 @@ func (m *ModelRuntime) decodeWithGPUKV(tokens []int, pos int, greedy bool) (tens
 		decodeTimingPost.Add(tEnd.Sub(tLayersEnd).Nanoseconds())
 		decodeTimingTotal.Add(tEnd.Sub(tStart).Nanoseconds())
 	}
-
-	if debugDecode {
+	if debugNow {
 		debugLogits(m.backend, logitsPtr, vocabSize)
 	}
 
-	return logits, greedyToken, nil
+	return res, nil
 }
 
 // DecodeEarlyExit runs the model on tokens but exits after only `maxLayers` transformer
@@ -689,134 +750,24 @@ func (m *ModelRuntime) decodeWithGPUKV(tokens []int, pos int, greedy bool) (tens
 // target (all layers). The KV cache entries are written for all executed layers.
 // Note: KV cache entries for layers beyond maxLayers are NOT populated.
 func (m *ModelRuntime) DecodeEarlyExit(tokens []int, pos int, maxLayers int) (tensor.Tensor, error) {
-	if len(tokens) == 0 {
-		return tensor.Tensor{}, nil
-	}
-	if m.gpuCache == nil {
-		return tensor.Tensor{}, fmt.Errorf("GPU KV cache not initialized")
-	}
-	if err := m.gpuCache.ValidateCapacity(pos, len(tokens)); err != nil {
-		return tensor.Tensor{}, err
-	}
 	if maxLayers <= 0 || maxLayers > len(m.layers) {
 		maxLayers = len(m.layers)
 	}
-
-	// Reset buffer pool
-	if pooler, ok := m.backend.(interface{ ResetPool() }); ok {
-		pooler.ResetPool()
-	}
-
-	batchSize := len(tokens)
-	hiddenSize := m.config.HiddenSize
-	vocabSize := m.config.VocabSize
-
-	if m.ctx == nil {
-		return tensor.Tensor{}, fmt.Errorf("inference context not initialized")
-	}
-
-	arena := m.ctx.GetArena(memory.Scratch)
-	if arena == nil {
-		return tensor.Tensor{}, fmt.Errorf("scratch arena not initialized")
-	}
-	m.ctx.ResetScratch()
-
-	allocPtr := func(bytes int) (tensor.DevicePtr, error) {
-		return arena.Alloc(bytes)
-	}
-
-	// 1. Embedding
-	tokenBytes := int32ToBytes(tokens)
-	tokenPtr, err := allocPtr(len(tokenBytes))
-	if err != nil {
-		return tensor.Tensor{}, err
-	}
-	m.backend.ToDevice(tokenPtr, tokenBytes)
-
-	statePtr, err := allocPtr(batchSize * hiddenSize * 4)
-	if err != nil {
-		return tensor.Tensor{}, err
-	}
-	state := tensor.NewTensor(tensor.NewShape(batchSize, hiddenSize), m.config.DType, statePtr)
-
-	m.embedTokens(tokenPtr, batchSize, statePtr, vocabSize, hiddenSize)
-
-	// 2. Scratch
-	scratchBytes := m.config.ScratchBytes(batchSize)
-	scratchPtr, err := allocPtr(int(scratchBytes))
-	if err != nil {
-		return tensor.Tensor{}, err
-	}
-	scratch := tensor.NewTensor(tensor.NewShape(int(scratchBytes/4)), m.config.DType, scratchPtr)
-
-	// 3. Layer Loop — only run first maxLayers
-	// Cross-layer batching: single CB for all layers
-	batcher, hasBatcher := m.backend.(backend.Batcher)
-	inBatch := false
-	if hasBatcher && !cachedGPUProfile {
-		batcher.BeginBatch()
-		inBatch = true
-		defer func() {
-			if inBatch {
-				batcher.EndBatch()
-			}
-		}()
-	}
-	for i := 0; i < maxLayers; i++ {
-		state, err = m.layers[i].ExecuteWithGPUKV(state, scratch, m.gpuCache, i, pos)
-		if err != nil {
-			return tensor.Tensor{}, fmt.Errorf("layer %d: %w", i, err)
-		}
-	}
-
-	// 4. Extract last token for decode
-	var lastStatePtr tensor.DevicePtr
-	if batchSize == 1 {
-		lastStatePtr = statePtr
-	} else {
-		lastStatePtr = m.backend.Alloc(hiddenSize * 4)
-		if copier, ok := m.backend.(backend.BufferCopier); ok {
-			if inBatch {
-				batcher.MemoryBarrier()
-			}
-			srcOffset := (batchSize - 1) * hiddenSize * 4
-			copier.CopyBuffer(statePtr, srcOffset, lastStatePtr, 0, hiddenSize*4)
-			if inBatch {
-				batcher.MemoryBarrier()
-			}
-		} else if statePtr.Location() == tensor.CPU {
-			lastStatePtr = tensor.DevicePtrOffset(statePtr, uintptr((batchSize-1)*hiddenSize*4))
-		} else {
-			return tensor.Tensor{}, fmt.Errorf("backend doesn't support BufferCopier interface")
-		}
-	}
-
-	// 5. Final Norm + Output Head
-	m.applyFinalNorm(lastStatePtr, lastStatePtr, 1, hiddenSize)
-	if inBatch {
-		batcher.MemoryBarrier()
-	}
-
-	logitsPtr, err := allocPtr(vocabSize * 4)
-	if err != nil {
-		return tensor.Tensor{}, err
-	}
-	logits := tensor.NewTensor(tensor.NewShape(1, vocabSize), m.config.DType, logitsPtr)
-	m.outputHeadMatMul(lastStatePtr, logitsPtr, 1, vocabSize, hiddenSize)
-
-	if inBatch {
-		batcher.EndBatch()
-		inBatch = false
-	}
-	m.backend.Sync()
-
-	return logits, nil
+	res, err := m.ForwardGPU(ForwardRequest{
+		Tokens:    tokens,
+		Pos:       pos,
+		MaxLayers: maxLayers,
+	})
+	return res.Logits, err
 }
 
 // PrefillWithPagedKV processes multiple tokens in a single forward pass.
 // This version uses DevicePtr operations for GPU execution.
 // Returns logits only for the LAST token.
 func (m *ModelRuntime) PrefillWithPagedKV(tokens []int, seqID int64, startPos int) (tensor.Tensor, error) {
+	if m.archExecutor != nil {
+		return tensor.Tensor{}, fmt.Errorf("PrefillWithPagedKV is not supported for %s", m.archExecutor.Name())
+	}
 	seqLen := len(tokens)
 	if seqLen == 0 {
 		return tensor.Tensor{}, nil
@@ -952,406 +903,45 @@ func (m *ModelRuntime) PrefillWithPagedKV(tokens []int, seqID int64, startPos in
 }
 
 // DecodeWithGPUKVAndHidden performs decode and returns both logits and the post-norm hidden state.
-// This is used for Medusa training to capture (hidden_state, next_token) pairs.
-// The hidden state is the output of the last transformer layer AFTER final norm,
-// matching what lm_head sees, so Medusa heads initialized from lm_head work correctly.
 func (m *ModelRuntime) DecodeWithGPUKVAndHidden(tokens []int, pos int) (logits tensor.Tensor, hidden []float32, err error) {
-	if len(tokens) == 0 {
-		return tensor.Tensor{}, nil, nil
-	}
-
-	if m.gpuCache == nil {
-		return tensor.Tensor{}, nil, fmt.Errorf("GPU KV cache not initialized")
-	}
-
-	// Reset buffer pool if the backend supports it
-	if pooler, ok := m.backend.(interface{ ResetPool() }); ok {
-		pooler.ResetPool()
-	}
-
-	batchSize := len(tokens)
-	hiddenSize := m.config.HiddenSize
-	vocabSize := m.config.VocabSize
-
-	if m.ctx == nil {
-		return tensor.Tensor{}, nil, fmt.Errorf("inference context not initialized")
-	}
-
-	arena := m.ctx.GetArena(memory.Scratch)
-	if arena == nil {
-		return tensor.Tensor{}, nil, fmt.Errorf("scratch arena not initialized")
-	}
-
-	m.ctx.ResetScratch()
-
-	allocPtr := func(bytes int) (tensor.DevicePtr, error) {
-		return arena.Alloc(bytes)
-	}
-
-	// 1. Copy token IDs to device
-	tokenBytes := int32ToBytes(tokens)
-	tokenPtr, err := allocPtr(len(tokenBytes))
+	res, err := m.ForwardGPU(ForwardRequest{Tokens: tokens, Pos: pos, ReturnHidden: true})
 	if err != nil {
 		return tensor.Tensor{}, nil, err
 	}
-	m.backend.ToDevice(tokenPtr, tokenBytes)
-
-	// 2. Allocate State [Batch, Hidden]
-	statePtr, err := allocPtr(batchSize * hiddenSize * 4)
-	if err != nil {
-		return tensor.Tensor{}, nil, err
+	if len(res.HiddenStates) > 0 {
+		hidden = res.HiddenStates[0]
 	}
-	state := tensor.NewTensor(tensor.NewShape(batchSize, hiddenSize), m.config.DType, statePtr)
-
-	// 3. Embedding Lookup
-	m.embedTokens(tokenPtr, batchSize, statePtr, vocabSize, hiddenSize)
-
-	// 4. Allocate Scratch for Layers (excludes logits, which are allocated separately)
-	scratchBytes := m.config.BlockScratchBytes(batchSize)
-	scratchPtr, err := allocPtr(int(scratchBytes))
-	if err != nil {
-		return tensor.Tensor{}, nil, err
-	}
-	scratch := tensor.NewTensor(tensor.NewShape(int(scratchBytes/4)), m.config.DType, scratchPtr)
-
-	// 5. Layer Loop using ExecuteWithGPUKV
-	// Cross-layer batching: single CB for all layers
-	batcher, hasBatcher := m.backend.(backend.Batcher)
-	inBatch := false
-	if hasBatcher && !cachedGPUProfile {
-		batcher.BeginBatch()
-		inBatch = true
-		defer func() {
-			if inBatch {
-				batcher.EndBatch()
-			}
-		}()
-	}
-	for i, layer := range m.layers {
-		state, err = layer.ExecuteWithGPUKV(state, scratch, m.gpuCache, i, pos)
-		if err != nil {
-			return tensor.Tensor{}, nil, fmt.Errorf("layer %d: %w", i, err)
-		}
-	}
-
-	// 6. Extract hidden state BEFORE final norm (for Medusa training)
-	// For prefill (batchSize > 1), extract last token's hidden state
-	var lastStatePtr tensor.DevicePtr
-	if batchSize == 1 {
-		lastStatePtr = statePtr
-	} else {
-		lastStatePtr = m.backend.Alloc(hiddenSize * 4)
-		if copier, ok := m.backend.(backend.BufferCopier); ok {
-			if inBatch {
-				batcher.MemoryBarrier()
-			}
-			srcOffset := (batchSize - 1) * hiddenSize * 4
-			copier.CopyBuffer(statePtr, srcOffset, lastStatePtr, 0, hiddenSize*4)
-			if inBatch {
-				batcher.MemoryBarrier()
-			}
-		} else {
-			return tensor.Tensor{}, nil, fmt.Errorf("backend doesn't support BufferCopier interface")
-		}
-	}
-
-	// 7. Final Norm (only on last token)
-	m.applyFinalNorm(lastStatePtr, lastStatePtr, 1, hiddenSize)
-
-	// Copy POST-NORM hidden state to CPU for training
-	// This matches what lm_head sees, so Medusa heads initialized from lm_head will work correctly
-	m.backend.Sync()
-	hiddenBytes := make([]byte, hiddenSize*4)
-	m.backend.ToHost(hiddenBytes, lastStatePtr)
-	m.backend.Sync()
-	hidden = bytesToFloat32(hiddenBytes)
-
-	// 8. Compute Logits for last token only (M=1)
-	logitsPtr, err := allocPtr(vocabSize * 4)
-	if err != nil {
-		return tensor.Tensor{}, nil, err
-	}
-	logits = tensor.NewTensor(tensor.NewShape(1, vocabSize), m.config.DType, logitsPtr)
-
-	m.outputHeadMatMul(lastStatePtr, logitsPtr, 1, vocabSize, hiddenSize)
-
-	if inBatch {
-		batcher.EndBatch()
-		inBatch = false
-	}
-	m.backend.Sync()
-
-	return logits, hidden, nil
+	return res.Logits, hidden, nil
 }
 
 // VerifySpeculative runs the model on a sequence of tokens and returns logits for ALL positions.
-// This is used for speculative decoding verification where we need to compare the target model's
-// predictions at each position with the draft model's sampled tokens.
-//
-// tokens: [input_token, draft_token_0, draft_token_1, ..., draft_token_K-1]
-// pos: starting position in the sequence
-// Returns: logits tensor of shape [len(tokens), vocabSize]
-//
-// The logits[i] predicts the token at position i+1, so:
-// - logits[0] should match draft_token_0
-// - logits[1] should match draft_token_1
-// - etc.
-// - logits[K] is for sampling a new token after all drafts are accepted
 func (m *ModelRuntime) VerifySpeculative(tokens []int, pos int) (tensor.Tensor, error) {
-	if m.archExecutor != nil {
-		return m.archExecutor.VerifySpeculative(m, tokens, pos)
-	}
-	seqLen := len(tokens)
-	if seqLen == 0 {
-		return tensor.Tensor{}, nil
-	}
-
-	if m.gpuCache == nil {
-		return tensor.Tensor{}, fmt.Errorf("GPU KV cache not initialized")
-	}
-	if err := m.gpuCache.ValidateCapacity(pos, seqLen); err != nil {
-		return tensor.Tensor{}, err
-	}
-	if m.gpuCache.HasRecurrentState() {
-		if m.gpuCache.HasSSMState() && !m.gpuCache.UseFP16SSM() {
-			return tensor.Tensor{}, fmt.Errorf("VerifySpeculative requires FP16 SSM checkpointing on hybrid recurrent models")
-		}
-		m.gpuCache.EnableSpeculativeCheckpoints(seqLen)
-		m.gpuCache.SetCheckpointActive(true)
-		defer m.gpuCache.SetCheckpointActive(false)
-	}
-
-	// Reset buffer pool if the backend supports it
-	if pooler, ok := m.backend.(interface{ ResetPool() }); ok {
-		pooler.ResetPool()
-	}
-
-	hiddenSize := m.config.HiddenSize
-	vocabSize := m.config.VocabSize
-
-	if m.ctx == nil {
-		return tensor.Tensor{}, fmt.Errorf("inference context not initialized")
-	}
-
-	arena := m.ctx.GetArena(memory.Scratch)
-	if arena == nil {
-		return tensor.Tensor{}, fmt.Errorf("scratch arena not initialized")
-	}
-
-	m.ctx.ResetScratch()
-
-	allocPtr := func(bytes int) (tensor.DevicePtr, error) {
-		return arena.Alloc(bytes)
-	}
-
-	// 1. Copy token IDs to device
-	tokenBytes := int32ToBytes(tokens)
-	tokenPtr, err := allocPtr(len(tokenBytes))
-	if err != nil {
-		return tensor.Tensor{}, err
-	}
-	m.backend.ToDevice(tokenPtr, tokenBytes)
-
-	// 2. Allocate State [seqLen, Hidden]
-	statePtr, err := allocPtr(seqLen * hiddenSize * 4)
-	if err != nil {
-		return tensor.Tensor{}, err
-	}
-	state := tensor.NewTensor(tensor.NewShape(seqLen, hiddenSize), m.config.DType, statePtr)
-
-	// 3. Embedding Lookup
-	m.embedTokens(tokenPtr, seqLen, statePtr, vocabSize, hiddenSize)
-
-	// 4. Allocate scratch tensor
-	scratchPtr, err := allocPtr(int(m.config.BlockScratchBytes(seqLen)))
-	if err != nil {
-		return tensor.Tensor{}, err
-	}
-	scratch := tensor.NewTensor(tensor.NewShape(seqLen, hiddenSize), m.config.DType, scratchPtr)
-
-	// 5. Run through all layers using GPU KV cache
-	// Cross-layer batching: single CB for all layers
-	batcher, hasBatcher := m.backend.(backend.Batcher)
-	inBatch := false
-	if hasBatcher && !cachedGPUProfile {
-		batcher.BeginBatch()
-		inBatch = true
-		defer func() {
-			if inBatch {
-				batcher.EndBatch()
-			}
-		}()
-	}
-	for i := 0; i < m.config.NumHiddenLayers; i++ {
-		layer := m.layers[i]
-		state, err = layer.ExecuteWithGPUKV(state, scratch, m.gpuCache, i, pos)
-		if err != nil {
-			return tensor.Tensor{}, err
-		}
-	}
-
-	// 6. Final Norm - apply to all positions
-	m.applyFinalNorm(statePtr, statePtr, seqLen, hiddenSize)
-	if inBatch {
-		batcher.MemoryBarrier()
-	}
-
-	// 7. Compute Logits for ALL tokens
-	// Output: [seqLen, vocabSize]
-	logitsPtr, err := allocPtr(seqLen * vocabSize * 4)
-	if err != nil {
-		return tensor.Tensor{}, err
-	}
-	logits := tensor.NewTensor(tensor.NewShape(seqLen, vocabSize), m.config.DType, logitsPtr)
-
-	// Run output projection for all positions
-	m.outputHeadMatMul(statePtr, logitsPtr, seqLen, vocabSize, hiddenSize)
-
-	if inBatch {
-		batcher.EndBatch()
-		inBatch = false
-	}
-	m.backend.Sync()
-
-	return logits, nil
+	res, err := m.ForwardGPU(ForwardRequest{
+		Tokens:       tokens,
+		Pos:          pos,
+		AllPositions: true,
+		RecordCkpt:   true,
+	})
+	return res.Logits, err
 }
 
 // VerifySpeculativeGreedy runs speculative verification on `tokens` starting at `pos`,
-// records per-step DeltaNet checkpoints (for O(1) rollback on hybrid models), and computes
+// records per-step recurrent checkpoints (for O(1) rollback on hybrid models), and computes
 // greedy argmax tokens for all len(tokens) positions on GPU inside a single command buffer.
 // Caller must invoke CommitSpeculative(acceptedIdx, len(tokens), pos+acceptedIdx+1) afterward.
 func (m *ModelRuntime) VerifySpeculativeGreedy(tokens []int, pos int) ([]int, error) {
-	if m.archExecutor != nil {
-		return m.archExecutor.VerifySpeculativeGreedy(m, tokens, pos)
-	}
-	seqLen := len(tokens)
-	if seqLen == 0 {
-		return nil, nil
-	}
-	if m.gpuCache == nil {
-		return nil, fmt.Errorf("GPU KV cache not initialized")
-	}
-	if err := m.gpuCache.ValidateCapacity(pos, seqLen); err != nil {
-		return nil, err
-	}
-	if m.gpuCache.HasSSMState() && !m.gpuCache.UseFP16SSM() {
-		return nil, fmt.Errorf("VerifySpeculativeGreedy requires FP16 SSM checkpointing on hybrid recurrent models")
-	}
-	if m.ctx == nil {
-		return nil, fmt.Errorf("inference context not initialized")
-	}
-	arena := m.ctx.GetArena(memory.Scratch)
-	if arena == nil {
-		return nil, fmt.Errorf("scratch arena not initialized")
-	}
-
-	m.gpuCache.EnableSpeculativeCheckpoints(seqLen)
-	m.gpuCache.SetCheckpointActive(true)
-	defer m.gpuCache.SetCheckpointActive(false)
-
-	if pooler, ok := m.backend.(interface{ ResetPool() }); ok {
-		pooler.ResetPool()
-	}
-	m.ctx.ResetScratch()
-
-	hiddenSize := m.config.HiddenSize
-	vocabSize := m.config.VocabSize
-
-	tokenBytes := int32ToBytes(tokens)
-	tokenPtr, err := arena.Alloc(len(tokenBytes))
-	if err != nil {
-		return nil, err
-	}
-	m.backend.ToDevice(tokenPtr, tokenBytes)
-
-	statePtr, err := arena.Alloc(seqLen * hiddenSize * 4)
-	if err != nil {
-		return nil, err
-	}
-	state := tensor.NewTensor(tensor.NewShape(seqLen, hiddenSize), m.config.DType, statePtr)
-	m.embedTokens(tokenPtr, seqLen, statePtr, vocabSize, hiddenSize)
-
-	scratchPtr, err := arena.Alloc(int(m.config.BlockScratchBytes(seqLen)))
-	if err != nil {
-		return nil, err
-	}
-	scratch := tensor.NewTensor(tensor.NewShape(seqLen, hiddenSize), m.config.DType, scratchPtr)
-
-	batcher, hasBatcher := m.backend.(backend.Batcher)
-	inBatch := false
-	if hasBatcher && !cachedGPUProfile {
-		batcher.BeginBatch()
-		inBatch = true
-		defer func() {
-			if inBatch {
-				batcher.EndBatch()
-			}
-		}()
-	}
-
-	for i := 0; i < m.config.NumHiddenLayers; i++ {
-		state, err = m.layers[i].ExecuteWithGPUKV(state, scratch, m.gpuCache, i, pos)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	m.applyFinalNorm(statePtr, statePtr, seqLen, hiddenSize)
-	if inBatch {
-		batcher.MemoryBarrier()
-	}
-
-	logitsPtr, err := arena.Alloc(seqLen * vocabSize * 4)
-	if err != nil {
-		return nil, err
-	}
-	m.outputHeadMatMul(statePtr, logitsPtr, seqLen, vocabSize, hiddenSize)
-
-	type batchedRowsArgmax interface {
-		ArgmaxRowsBatched(input tensor.DevicePtr, rows, n int)
-		ReadArgmaxRowsResult(rows int) []int
-	}
-	ba, hasBatchedRows := m.backend.(batchedRowsArgmax)
-	if hasBatchedRows {
-		if inBatch {
-			batcher.MemoryBarrier()
-		}
-		ba.ArgmaxRowsBatched(logitsPtr, seqLen, vocabSize)
-	}
-
-	if inBatch {
-		batcher.EndBatch()
-		inBatch = false
-	}
-	m.backend.Sync()
-
-	if hasBatchedRows {
-		return ba.ReadArgmaxRowsResult(seqLen), nil
-	}
-
-	// Fallback: CPU argmax
-	out := make([]int, seqLen)
-	rowBytes := vocabSize * 4
-	buf := make([]byte, rowBytes)
-	for r := 0; r < seqLen; r++ {
-		rowPtr := tensor.DevicePtrOffset(logitsPtr, uintptr(r*rowBytes))
-		m.backend.ToHost(buf, rowPtr)
-		bestIdx := 0
-		bestVal := float32(-math.MaxFloat32)
-		for j := 0; j < vocabSize; j++ {
-			v := math.Float32frombits(binary.LittleEndian.Uint32(buf[j*4:]))
-			if v > bestVal {
-				bestVal = v
-				bestIdx = j
-			}
-		}
-		out[r] = bestIdx
-	}
-	return out, nil
+	res, err := m.ForwardGPU(ForwardRequest{
+		Tokens:       tokens,
+		Pos:          pos,
+		AllPositions: true,
+		Greedy:       true,
+		RecordCkpt:   true,
+	})
+	return res.GreedyTokens, err
 }
 
-// CommitSpeculative commits acceptedIdx (0..totalM-1) from the last VerifySpeculativeGreedy call,
-// restoring DeltaNet recurrent states if needed and truncating the KV cache to newSeqLen.
+// CommitSpeculative commits acceptedIdx (0..totalM-1) from the last VerifySpeculative/VerifySpeculativeGreedy call,
+// restoring recurrent states if needed and truncating the KV cache to newSeqLen.
 func (m *ModelRuntime) CommitSpeculative(acceptedIdx, totalM, newSeqLen int) {
 	if m.gpuCache != nil {
 		m.gpuCache.CommitSpeculativeCheckpoint(acceptedIdx, totalM, newSeqLen)
@@ -1359,112 +949,13 @@ func (m *ModelRuntime) CommitSpeculative(acceptedIdx, totalM, newSeqLen int) {
 }
 
 // VerifySpeculativeWithHidden is like VerifySpeculative but also returns post-norm hidden states.
-// This allows the caller to get hidden states for Medusa training without an extra decode call.
-// The hidden states are POST-norm (after RMSNorm), matching what lm_head sees.
-// Returns:
-// - logits: [seqLen, vocabSize] logits for all positions
-// - hiddenStates: slice of [hiddenSize] float32 slices, one per position (post-norm)
-// - error if any
 func (m *ModelRuntime) VerifySpeculativeWithHidden(tokens []int, pos int) (tensor.Tensor, [][]float32, error) {
-	seqLen := len(tokens)
-	if seqLen == 0 {
-		return tensor.Tensor{}, nil, nil
-	}
-
-	if m.gpuCache == nil {
-		return tensor.Tensor{}, nil, fmt.Errorf("GPU KV cache not initialized")
-	}
-
-	// Reset buffer pool if the backend supports it
-	if pooler, ok := m.backend.(interface{ ResetPool() }); ok {
-		pooler.ResetPool()
-	}
-
-	hiddenSize := m.config.HiddenSize
-	vocabSize := m.config.VocabSize
-
-	if m.ctx == nil {
-		return tensor.Tensor{}, nil, fmt.Errorf("inference context not initialized")
-	}
-
-	arena := m.ctx.GetArena(memory.Scratch)
-	if arena == nil {
-		return tensor.Tensor{}, nil, fmt.Errorf("scratch arena not initialized")
-	}
-
-	m.ctx.ResetScratch()
-
-	allocPtr := func(bytes int) (tensor.DevicePtr, error) {
-		return arena.Alloc(bytes)
-	}
-
-	// 1. Copy token IDs to device
-	tokenBytes := int32ToBytes(tokens)
-	tokenPtr, err := allocPtr(len(tokenBytes))
-	if err != nil {
-		return tensor.Tensor{}, nil, err
-	}
-	m.backend.ToDevice(tokenPtr, tokenBytes)
-
-	// 2. Allocate State [seqLen, Hidden]
-	statePtr, err := allocPtr(seqLen * hiddenSize * 4)
-	if err != nil {
-		return tensor.Tensor{}, nil, err
-	}
-	state := tensor.NewTensor(tensor.NewShape(seqLen, hiddenSize), m.config.DType, statePtr)
-
-	// 3. Embedding Lookup
-	m.embedTokens(tokenPtr, seqLen, statePtr, vocabSize, hiddenSize)
-
-	// 4. Allocate scratch tensor
-	scratchPtr, err := allocPtr(int(m.config.BlockScratchBytes(seqLen)))
-	if err != nil {
-		return tensor.Tensor{}, nil, err
-	}
-	scratch := tensor.NewTensor(tensor.NewShape(seqLen, hiddenSize), m.config.DType, scratchPtr)
-
-	// 5. Run through all layers using GPU KV cache
-	// Cross-layer batching: single CB for all layers
-	if batcher, ok := m.backend.(backend.Batcher); ok && os.Getenv("VEXEL_GPU_PROFILE") != "1" {
-		batcher.BeginBatch()
-		defer batcher.EndBatch()
-	}
-	for i := 0; i < m.config.NumHiddenLayers; i++ {
-		layer := m.layers[i]
-		state, err = layer.ExecuteWithGPUKV(state, scratch, m.gpuCache, i, pos)
-		if err != nil {
-			return tensor.Tensor{}, nil, err
-		}
-	}
-
-	// 6. Final Norm - apply to all positions
-	m.applyFinalNorm(statePtr, statePtr, seqLen, hiddenSize)
-
-	// 7. Extract POST-NORM hidden states for training
-	// This matches what lm_head sees, so Medusa heads initialized from lm_head will work correctly
-	m.backend.Sync()
-	hiddenBytes := make([]byte, seqLen*hiddenSize*4)
-	m.backend.ToHost(hiddenBytes, statePtr)
-
-	// Convert to [][]float32
-	hiddenStates := make([][]float32, seqLen)
-	for i := 0; i < seqLen; i++ {
-		start := i * hiddenSize * 4
-		end := start + hiddenSize*4
-		hiddenStates[i] = bytesToFloat32(hiddenBytes[start:end])
-	}
-
-	// 8. Compute Logits for ALL tokens
-	logitsPtr, err := allocPtr(seqLen * vocabSize * 4)
-	if err != nil {
-		return tensor.Tensor{}, nil, err
-	}
-	logits := tensor.NewTensor(tensor.NewShape(seqLen, vocabSize), m.config.DType, logitsPtr)
-
-	// Run output projection for all positions
-	m.outputHeadMatMul(statePtr, logitsPtr, seqLen, vocabSize, hiddenSize)
-
-	m.backend.Sync()
-
-	return logits, hiddenStates, nil
+	res, err := m.ForwardGPU(ForwardRequest{
+		Tokens:       tokens,
+		Pos:          pos,
+		AllPositions: true,
+		RecordCkpt:   true,
+		ReturnHidden: true,
+	})
+	return res.Logits, res.HiddenStates, err
 }
