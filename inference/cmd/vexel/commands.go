@@ -48,16 +48,56 @@ func computeMaxContextLen(cfg runtime.ModelConfig, maxTokens int) int {
 	return ctxLen
 }
 
+// computeServeKVBlocks chooses the number of 16-token FP16 paged KV blocks for continuous
+// batched serving, balancing concurrency with a safe UMA memory ceiling (~2 GiB KV budget).
+func computeServeKVBlocks(cfg runtime.ModelConfig, maxBatchSize, maxTokens, explicitBlocks int) int {
+	if explicitBlocks > 0 {
+		return explicitBlocks
+	}
+	const blockSize = 16
+	perSeqTokens := maxTokens * 2
+	if perSeqTokens < 1024 {
+		perSeqTokens = 1024
+	}
+	wantBlocks := (maxBatchSize*perSeqTokens + blockSize - 1) / blockSize
+	if wantBlocks < 64 {
+		wantBlocks = 64
+	}
+	// Compute bytes per physical block across all own-KV layers (FP16 K + V).
+	var bytesPerBlock int64
+	for il := 0; il < cfg.NumHiddenLayers; il++ {
+		if cfg.LayerKVSource(il) != il {
+			continue
+		}
+		bytesPerBlock += int64(2 * blockSize * cfg.LayerNumKVHeads(il) * cfg.LayerHeadDim(il) * 2)
+	}
+	if bytesPerBlock > 0 {
+		const maxKVBytes int64 = 2 << 30 // 2 GiB cap
+		capBlocks := int(maxKVBytes / bytesPerBlock)
+		if capBlocks < 32 {
+			capBlocks = 32
+		}
+		if wantBlocks > capBlocks {
+			wantBlocks = capBlocks
+		}
+	}
+	return wantBlocks
+}
+
 // initModel loads the model from a GGUF file and returns the runtime, tokenizer, and backend.
 // This is shared setup used by serve, generate, and chat subcommands.
 func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose int) (*runtime.ModelRuntime, *tokenizer.Tokenizer, *metal.Backend, error) {
+	return initModelWithLogitsRows(modelPath, tokenizerPath, maxTokens, 16, verbose)
+}
+
+func initModelWithLogitsRows(modelPath string, tokenizerPath string, maxTokens int, maxLogitsRows int, verbose int) (*runtime.ModelRuntime, *tokenizer.Tokenizer, *metal.Backend, error) {
 	if modelPath == "" {
 		return nil, nil, nil, fmt.Errorf("--model flag is required")
 	}
 
 	// Direct HuggingFace safetensors directory or file path (standard HF models & specialized archs).
 	if safetensors.IsSafetensorsPath(modelPath) {
-		return initSafetensorsModel(modelPath, tokenizerPath, maxTokens, verbose)
+		return initSafetensorsModel(modelPath, tokenizerPath, maxTokens, maxLogitsRows, verbose)
 	}
 
 	// Overlap Metal backend initialization with GGUF header parsing & tokenizer loading.
@@ -127,7 +167,7 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose in
 	}
 
 	memCtx := memory.NewInferenceContext(tensor.Metal)
-	totalScratch := modelCfg.GPUKVArenaBytes(maxBatchSize)
+	totalScratch := modelCfg.GPUKVArenaBytesForBatch(maxBatchSize, maxLogitsRows)
 	memCtx.AddArenaWithBackend(memory.Scratch, int(totalScratch), gpuBackend.Alloc)
 
 	model, err := runtime.NewModelRuntime(gpuBackend, memCtx, nil, modelCfg)
@@ -183,7 +223,7 @@ func initModel(modelPath string, tokenizerPath string, maxTokens int, verbose in
 
 // initSafetensorsModel loads any HuggingFace safetensors model directory or file
 // (standard decoder-only transformers and specialized architectures) with zero-copy Metal mmap.
-func initSafetensorsModel(modelPath string, tokenizerPath string, maxTokens int, verbose int) (*runtime.ModelRuntime, *tokenizer.Tokenizer, *metal.Backend, error) {
+func initSafetensorsModel(modelPath string, tokenizerPath string, maxTokens int, maxLogitsRows int, verbose int) (*runtime.ModelRuntime, *tokenizer.Tokenizer, *metal.Backend, error) {
 	meta, err := runtime.LoadSafetensorsConfig(modelPath)
 	if err != nil {
 		return nil, nil, nil, err
@@ -241,7 +281,7 @@ func initSafetensorsModel(modelPath string, tokenizerPath string, maxTokens int,
 		maxBatchSize = maxTokens
 	}
 	memCtx := memory.NewInferenceContext(tensor.Metal)
-	totalScratch := modelCfg.GPUKVArenaBytes(maxBatchSize)
+	totalScratch := modelCfg.GPUKVArenaBytesForBatch(maxBatchSize, maxLogitsRows)
 	memCtx.AddArenaWithBackend(memory.Scratch, int(totalScratch), gpuBackend.Alloc)
 
 	model, err := runtime.NewModelRuntime(gpuBackend, memCtx, nil, modelCfg)
@@ -429,12 +469,30 @@ func runServe(globals GlobalFlags, args []string) error {
 		return err
 	}
 
-	model, tok, gpuBackend, err := initModel(globals.Model, globals.Tokenizer, sf.MaxTokens, globals.Verbose)
+	logitsRows := sf.MaxBatchSize
+	if logitsRows < 16 {
+		logitsRows = 16
+	}
+	model, tok, gpuBackend, err := initModelWithLogitsRows(globals.Model, globals.Tokenizer, sf.MaxTokens, logitsRows, globals.Verbose)
 	if err != nil {
 		return err
 	}
 	defer model.Close()
 	defer gpuBackend.Close()
+
+	// Enable FP16 paged continuous batching when serving concurrent batches on supported models
+	// (skip when single-sequence speculative decoding or --max-batch-size=1 is requested).
+	hasSpec := globals.Speculative || globals.DraftModel != ""
+	batchMode := "single-sequence GPUKVCache"
+	if sf.MaxBatchSize > 1 && !hasSpec && model.SupportsPagedBatching() {
+		kvBlocks := computeServeKVBlocks(model.Config(), sf.MaxBatchSize, sf.MaxTokens, sf.KVBlocks)
+		if pool, perr := model.EnablePagedBatching(16, kvBlocks); perr == nil {
+			batchMode = fmt.Sprintf("FP16 paged continuous batching (max_batch=%d, blocks=%d x 16 tok = %d KV slots)",
+				sf.MaxBatchSize, pool.MaxBlocks(), pool.MaxBlocks()*pool.BlockSize())
+		} else {
+			log.Printf("[WARNING] Continuous batching init failed, falling back to GPUKVCache: %v", perr)
+		}
+	}
 
 	schedConfig := scheduler.Config{
 		MaxBatchSize:  sf.MaxBatchSize,
@@ -485,10 +543,12 @@ func runServe(globals GlobalFlags, args []string) error {
 		httpServer.Close()
 	}()
 
-	log.Printf("Vexel server listening on http://localhost%s", addr)
-	log.Printf("  POST /generate  — blocking text generation")
-	log.Printf("  POST /stream    — SSE token streaming")
-	log.Printf("  GET  /health    — health check")
+	log.Printf("Vexel server listening on http://localhost%s (%s)", addr, batchMode)
+	log.Printf("  POST /generate        — blocking text generation")
+	log.Printf("  POST /stream          — SSE token streaming")
+	log.Printf("  POST /v1/completions  — OpenAI-compatible completions (blocking & stream)")
+	log.Printf("  GET  /metrics         — scheduler throughput & KV block stats")
+	log.Printf("  GET  /health          — health check")
 	if err := httpServer.ListenAndServe(); err != http.ErrServerClosed {
 		return fmt.Errorf("server: %w", err)
 	}

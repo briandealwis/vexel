@@ -433,8 +433,8 @@ type PagedKVOps interface {
 type PagedBatchOps interface {
 	// RoPEBatched applies Rotary Position Embeddings in-place to Q [batchSize, numQHeads, headDim]
 	// and K [batchSize, numKVHeads, headDim] using per-token positions [batchSize] int32.
-	// If freqs is non-nil, divides frequencies by freqs[pair] [headDim/2] F32 (like RoPEWithFreqs);
-	// otherwise rotates the first ropeDim dimensions using theta.
+	// If freqs is non-nil, uses pre-computed inverse frequencies freqs[pair] [headDim/2] F32
+	// directly (matching RoPEWithFreqs); otherwise rotates the first ropeDim dims using theta.
 	RoPEBatched(q, k, positions, freqs tensor.DevicePtr, headDim, numQHeads, numKVHeads, batchSize, ropeDim int, theta float32, ropeNeox bool)
 
 	// ReshapePagedKVF16 scatters K and V [numTokens, numKVHeads, headDim] F32 into an FP16 paged

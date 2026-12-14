@@ -73,15 +73,16 @@ func (m SchedulerMetrics) AverageTTFT() time.Duration {
 //   - KV cache management (via PagedKVCache or simple GPU cache).
 //   - Metrics tracking (throughput, latency).
 type Scheduler struct {
-	mu         sync.RWMutex
-	runtime    *runtime.ModelRuntime
-	tokenizer  *tokenizer.Tokenizer
-	sampler    *sampler.Sampler
-	config     Config
-	sequences  map[SequenceID]*Sequence
-	metrics    SchedulerMetrics
-	speculator Speculator
-	signal     chan struct{} // Event channel to wake up the scheduler loop
+	mu            sync.RWMutex
+	runtime       *runtime.ModelRuntime
+	tokenizer     *tokenizer.Tokenizer
+	sampler       *sampler.Sampler
+	config        Config
+	sequences     map[SequenceID]*Sequence
+	pendingFreeKV []int64 // GPUBlockPool seqIDs queued for deletion on the scheduler goroutine
+	metrics       SchedulerMetrics
+	speculator    Speculator
+	signal        chan struct{} // Event channel to wake up the scheduler loop
 }
 
 // NewScheduler creates a new Scheduler instance.
@@ -161,12 +162,58 @@ func (s *Scheduler) emitSpeculativeTokens(seq *Sequence, tokens []int, decodeDur
 
 func (s *Scheduler) failBatch(batch []*Sequence, err error) {
 	log.Printf("[scheduler] step error (failing %d sequence(s)): %v", len(batch), err)
+	pool := (*runtime.GPUBlockPool)(nil)
+	if s.runtime != nil {
+		pool = s.runtime.GetGPUBlockPool()
+	}
 	for _, seq := range batch {
+		if pool != nil && seq.KVSeqID() != 0 {
+			pool.DeleteSequence(seq.KVSeqID())
+			seq.SetKVSeqID(0)
+		}
 		if seq.State() != StateFinished {
 			seq.SetState(StateFinished)
 			seq.Close()
 		}
 	}
+}
+
+func (s *Scheduler) usePagedBatch() bool {
+	if s.runtime == nil {
+		return false
+	}
+	pool := s.runtime.GetGPUBlockPool()
+	return pool != nil && pool.IsFP16()
+}
+
+func (s *Scheduler) drainPendingFreeKV() {
+	s.mu.Lock()
+	if len(s.pendingFreeKV) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	ids := s.pendingFreeKV
+	s.pendingFreeKV = nil
+	s.mu.Unlock()
+
+	if s.runtime != nil {
+		if pool := s.runtime.GetGPUBlockPool(); pool != nil {
+			for _, id := range ids {
+				pool.DeleteSequence(id)
+			}
+		}
+	}
+}
+
+// BlockPoolStats returns GPU paged block pool statistics (0,0,0 if not using paged batching).
+func (s *Scheduler) BlockPoolStats() (totalBlocks, freeBlocks, sharedBlocks int) {
+	if s.runtime == nil {
+		return 0, 0, 0
+	}
+	if pool := s.runtime.GetGPUBlockPool(); pool != nil {
+		return pool.BlockStats()
+	}
+	return 0, 0, 0
 }
 
 // wakeUp triggers the scheduler loop to run a step immediately.
@@ -207,7 +254,11 @@ func (s *Scheduler) emitGeneratedToken(seq *Sequence, tokenID int) (finished boo
 	}
 	seq.PushToken(tokenID, text)
 
-	if s.config.MaxTokens > 0 && len(seq.GeneratedTokens()) >= s.config.MaxTokens {
+	maxTok := s.config.MaxTokens
+	if seq.MaxTokens() > 0 {
+		maxTok = seq.MaxTokens()
+	}
+	if maxTok > 0 && len(seq.GeneratedTokens()) >= maxTok {
 		seq.SetState(StateFinished)
 		seq.Close()
 		return true
@@ -269,6 +320,9 @@ func (s *Scheduler) Run(ctx context.Context) error {
 
 // step performs a single scheduling iteration.
 func (s *Scheduler) step(ctx context.Context) error {
+	// 0. Reclaim KV blocks from any sequences removed/canceled by HTTP callers
+	s.drainPendingFreeKV()
+
 	// 1. Collect ready sequences
 	ready := s.collectReady()
 
@@ -347,6 +401,49 @@ func (s *Scheduler) formBatches(ready []*Sequence) []*Sequence {
 		return nil
 	}
 
+	// Continuous batching with FP16 GPUBlockPool: keep all active decoding sequences
+	// (up to MaxBatchSize) and admit pending arrivals whenever free KV blocks allow.
+	if s.usePagedBatch() {
+		pool := s.runtime.GetGPUBlockPool()
+		maxBatch := s.config.MaxBatchSize
+		if maxBatch <= 0 {
+			maxBatch = 1
+		}
+		batch := make([]*Sequence, 0, maxBatch)
+		var pending []*Sequence
+		for _, seq := range ready {
+			if seq.State() == StateDecoding || seq.State() == StatePrefill {
+				if len(batch) < maxBatch {
+					batch = append(batch, seq)
+				}
+			} else if seq.State() == StatePending {
+				pending = append(pending, seq)
+			}
+		}
+
+		maxPoolTokens := pool.MaxBlocks() * pool.BlockSize()
+		freeBlocks := pool.FreeBlocks()
+		for _, seq := range pending {
+			if len(batch) >= maxBatch {
+				break
+			}
+			promptLen := len(seq.PromptTokens())
+			if promptLen > maxPoolTokens {
+				s.failBatch([]*Sequence{seq}, fmt.Errorf("prompt length %d exceeds paged KV pool capacity %d", promptLen, maxPoolTokens))
+				continue
+			}
+			needBlocks := (promptLen + pool.BlockSize()) / pool.BlockSize()
+			if needBlocks < 1 {
+				needBlocks = 1
+			}
+			if freeBlocks >= needBlocks {
+				batch = append(batch, seq)
+				freeBlocks -= needBlocks
+			}
+		}
+		return batch
+	}
+
 	// Single-sequence GPUKVCache serialization: never mix two sequences into one
 	// single-sequence GPUKVCache or reset the cache while an in-flight sequence is decoding.
 	if s.runtime != nil && s.runtime.GPUKVCache() != nil {
@@ -365,10 +462,146 @@ func (s *Scheduler) formBatches(ready []*Sequence) []*Sequence {
 	return ready[:s.config.MaxBatchSize]
 }
 
+// runPagedBatchStep executes one iteration of continuous batching over an FP16 GPUBlockPool:
+// newly admitted pending sequences are prefilled into the block pool (emitting their first
+// token immediately), and all currently decoding sequences run together in ONE batched
+// DecodeBatchPagedF16 forward pass so model weights are read only once for the whole batch.
+func (s *Scheduler) runPagedBatchStep(batch []*Sequence) error {
+	pool := s.runtime.GetGPUBlockPool()
+	vocabSize := s.runtime.Config().VocabSize
+
+	// Partition into newly admitted prefills vs already-active decode sequences
+	var prefillSeqs []*Sequence
+	var decodeSeqs []*Sequence
+	for _, seq := range batch {
+		if seq.IsCanceled() || seq.State() == StateFinished {
+			continue
+		}
+		if seq.State() == StatePending && (!seq.IsPrefillComplete() || seq.KVSeqID() == 0) {
+			prefillSeqs = append(prefillSeqs, seq)
+		} else if seq.State() == StateDecoding || (seq.State() == StatePending && seq.IsPrefillComplete()) {
+			decodeSeqs = append(decodeSeqs, seq)
+		}
+	}
+
+	// 1. Prefill new arrivals (isolated per sequence so one error never breaks active decodes)
+	for _, seq := range prefillSeqs {
+		promptToks := seq.PromptTokens()
+		if len(promptToks) == 0 {
+			promptToks = []int{1}
+		}
+		kvID := seq.KVSeqID()
+		if kvID == 0 {
+			kvID = int64(seq.ID())
+			if kvID == 0 {
+				kvID = 1
+			}
+			seq.SetKVSeqID(kvID)
+		}
+		pool.CreateSequence(kvID)
+
+		t0 := time.Now()
+		logits, err := s.runtime.PrefillPagedF16(promptToks, kvID, 0)
+		prefillDur := time.Since(t0)
+		if err != nil {
+			s.failBatch([]*Sequence{seq}, err)
+			continue
+		}
+
+		logitsData := s.getLogitsOnCPU(logits, vocabSize)
+		if logitsData == nil {
+			s.failBatch([]*Sequence{seq}, fmt.Errorf("failed to read prefill logits"))
+			continue
+		}
+		samp := s.sampler
+		if seq.Sampler() != nil {
+			samp = seq.Sampler()
+		}
+		tokenID := samp.Sample(logitsData)
+
+		seq.SetPrefillComplete(len(promptToks))
+		seq.SetState(StateDecoding)
+		finished := s.emitGeneratedToken(seq, tokenID)
+		if finished {
+			pool.DeleteSequence(kvID)
+			seq.SetKVSeqID(0)
+		}
+
+		s.mu.Lock()
+		s.metrics.PrefillTokens += len(promptToks)
+		s.metrics.PrefillTime += prefillDur
+		s.metrics.TotalTokens++
+		s.mu.Unlock()
+	}
+
+	// 2. Single-pass batched decode across all active decoding sequences
+	if len(decodeSeqs) == 0 {
+		return nil
+	}
+
+	B := len(decodeSeqs)
+	tokens := make([]int, B)
+	positions := make([]int, B)
+	seqIDs := make([]int64, B)
+	for i, seq := range decodeSeqs {
+		tok, pos, ok := seq.NextInputToken()
+		if !ok {
+			tok = 1
+			pos = 0
+		}
+		tokens[i] = tok
+		positions[i] = pos
+		seqIDs[i] = seq.KVSeqID()
+	}
+
+	t0 := time.Now()
+	logits, err := s.runtime.DecodeBatchPagedF16(tokens, positions, seqIDs)
+	decodeDur := time.Since(t0)
+	if err != nil {
+		return err
+	}
+
+	allLogits := s.getLogitsOnCPU(logits, B*vocabSize)
+	if allLogits == nil {
+		return fmt.Errorf("failed to read batched decode logits (%d rows)", B)
+	}
+
+	for i, seq := range decodeSeqs {
+		seq.AdvancePosition()
+		if seq.State() == StatePending {
+			seq.SetState(StateDecoding)
+		}
+		row := allLogits[i*vocabSize : (i+1)*vocabSize]
+		samp := s.sampler
+		if seq.Sampler() != nil {
+			samp = seq.Sampler()
+		}
+		tokenID := samp.Sample(row)
+		if s.emitGeneratedToken(seq, tokenID) {
+			if kvID := seq.KVSeqID(); kvID != 0 {
+				pool.DeleteSequence(kvID)
+				seq.SetKVSeqID(0)
+			}
+		}
+	}
+
+	s.mu.Lock()
+	s.metrics.DecodeTokens += B
+	s.metrics.DecodeTime += decodeDur
+	s.metrics.TotalTokens += B
+	s.mu.Unlock()
+	return nil
+}
+
 // runDecodeStep orchestrates the model execution for a batch of sequences.
 func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error {
 	if len(batch) == 0 {
 		return nil
+	}
+
+	// Continuous batching over FP16 GPUBlockPool (interleaved prefill + single-pass batched decode)
+	if s.usePagedBatch() {
+		return s.runPagedBatchStep(batch)
 	}
 
 	// Check which KV cache we have
@@ -769,12 +1002,23 @@ func (s *Scheduler) RemoveSequence(id SequenceID) {
 	s.metrics.CompletedSequences++
 	s.mu.Unlock()
 
-	// Clean up GPU block pool (must come before PagedKVCache cleanup)
-	if pool := s.runtime.GetGPUBlockPool(); pool != nil && seq.KVSeqID() != 0 {
-		pool.DeleteSequence(seq.KVSeqID())
+	// Queue GPU block pool cleanup onto the scheduler goroutine so in-flight GPU work
+	// never races with block deallocation.
+	seq.Cancel()
+	if kvID := seq.KVSeqID(); kvID != 0 {
+		if s.usePagedBatch() {
+			s.mu.Lock()
+			s.pendingFreeKV = append(s.pendingFreeKV, kvID)
+			s.mu.Unlock()
+			seq.SetKVSeqID(0)
+			s.wakeUp()
+		} else if pool := s.runtime.GetGPUBlockPool(); pool != nil {
+			pool.DeleteSequence(kvID)
+			seq.SetKVSeqID(0)
+		}
 	}
 
-	// Clean up KV cache
+	// Clean up CPU PagedKVCache
 	if cache := s.runtime.PagedKVCache(); cache != nil && seq.KVSeqID() != 0 {
 		cache.DeleteSequence(seq.KVSeqID())
 	}

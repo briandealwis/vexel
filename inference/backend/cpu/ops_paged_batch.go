@@ -34,9 +34,11 @@ func (b *CPUBackend) RoPEBatched(q, k, positions, freqs tensor.DevicePtr, headDi
 
 	rotate := func(vec []float32, pos int) {
 		for p := 0; p < halfDim; p++ {
-			invFreq := 1.0 / math.Pow(float64(theta), float64(2*p)/float64(ropeDim))
-			if freqSlice != nil && p < len(freqSlice) && freqSlice[p] != 0 {
-				invFreq /= float64(freqSlice[p])
+			var invFreq float64
+			if freqSlice != nil && p < len(freqSlice) {
+				invFreq = float64(freqSlice[p])
+			} else {
+				invFreq = 1.0 / math.Pow(float64(theta), float64(2*p)/float64(ropeDim))
 			}
 			angle := float64(pos) * invFreq
 			c := float32(math.Cos(angle))

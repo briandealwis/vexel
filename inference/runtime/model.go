@@ -118,6 +118,10 @@ func (m *ModelRuntime) Close() error {
 		m.pleTableMmap = nil
 		m.pleTableRaw = nil
 	}
+	if m.gpuPool != nil {
+		m.gpuPool.Close()
+		m.gpuPool = nil
+	}
 	if m.dualAttn != nil {
 		m.dualAttn.free(m.backend)
 		m.dualAttn = nil
@@ -177,9 +181,9 @@ func (m *ModelRuntime) SetupRoPEFreqs() {
 		return
 	}
 
-	// Upload frequency buffer to device
+	// Upload frequency buffer to device (permanent so ResetPool never reclaims it)
 	sizeBytes := halfDim * 4
-	freqBuf := m.backend.Alloc(sizeBytes)
+	freqBuf := allocPermanentOnBackend(m.backend, sizeBytes)
 	if freqBuf.IsNil() {
 		fmt.Printf("[WARNING] Failed to allocate %d bytes for RoPE freq buffer\n", sizeBytes)
 		return

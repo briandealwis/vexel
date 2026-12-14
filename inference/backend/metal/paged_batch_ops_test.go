@@ -93,9 +93,9 @@ func TestPagedBatchOpsParity(t *testing.T) {
 					freqs = make([]float32, tc.hd/2)
 					for i := range freqs {
 						if i < tc.hd/8 {
-							freqs[i] = 1.0
+							freqs[i] = float32(1.0 / math.Pow(1000000.0, float64(2*i)/float64(tc.hd)))
 						} else {
-							freqs[i] = 1e30
+							freqs[i] = 0.0
 						}
 					}
 				}

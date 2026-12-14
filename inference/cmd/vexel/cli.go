@@ -123,6 +123,7 @@ type ServeFlags struct {
 	GRPCPort       int // Port for gRPC server (default 9090)
 	MaxTokens      int
 	MaxBatchSize   int
+	KVBlocks       int    // Number of 16-token FP16 paged KV blocks (0 = auto)
 	GRPCTLSCert    string // Path to TLS certificate for gRPC server
 	GRPCTLSKey     string // Path to TLS private key for gRPC server
 	RequestTimeout int    // Request timeout in seconds (0 = no timeout)
@@ -135,7 +136,8 @@ func parseServeFlags(args []string) (ServeFlags, error) {
 	fs.IntVar(&sf.Port, "port", 8080, "HTTP port to listen on")
 	fs.IntVar(&sf.GRPCPort, "grpc-port", 9090, "gRPC port to listen on")
 	fs.IntVar(&sf.MaxTokens, "max-tokens", 256, "Max tokens to generate per request")
-	fs.IntVar(&sf.MaxBatchSize, "max-batch-size", 1, "Max batch size for scheduler")
+	fs.IntVar(&sf.MaxBatchSize, "max-batch-size", 8, "Max concurrent batch size for continuous batching")
+	fs.IntVar(&sf.KVBlocks, "kv-blocks", 0, "Number of 16-token FP16 paged KV blocks (0 = auto)")
 	fs.StringVar(&sf.GRPCTLSCert, "grpc-tls-cert", "", "Path to TLS certificate for gRPC server")
 	fs.StringVar(&sf.GRPCTLSKey, "grpc-tls-key", "", "Path to TLS private key for gRPC server")
 	fs.IntVar(&sf.RequestTimeout, "timeout", 120, "Request timeout in seconds (0 = no timeout)")

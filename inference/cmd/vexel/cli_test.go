@@ -333,8 +333,8 @@ func TestServeFlagsDefaults(t *testing.T) {
 	if sf.MaxTokens != 256 {
 		t.Errorf("default max-tokens: got %d, want 256", sf.MaxTokens)
 	}
-	if sf.MaxBatchSize != 1 {
-		t.Errorf("default max-batch-size: got %d, want 1", sf.MaxBatchSize)
+	if sf.MaxBatchSize != 8 {
+		t.Errorf("default max-batch-size: got %d, want 8", sf.MaxBatchSize)
 	}
 }
 

@@ -16268,11 +16268,7 @@ kernel void rope_batched_f32(
     int p = flat % halfDim;
     int pos = positions[b];
 
-    float invFreq = pow(theta, -float(2 * p) / float(ropeDim));
-    if (hasFreqs != 0) {
-        float ff = freqs[p];
-        if (ff != 0.0f) invFreq /= ff;
-    }
+    float invFreq = (hasFreqs != 0) ? freqs[p] : pow(theta, -float(2 * p) / float(ropeDim));
     float angle = float(pos) * invFreq;
     float c = cos(angle);
     float s = sin(angle);

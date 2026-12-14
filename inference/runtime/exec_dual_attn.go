@@ -420,11 +420,6 @@ func (m *ModelRuntime) runDualAttnForward(tokens []int, pos int, greedy, allPosi
 		return tensor.Tensor{}, 0, nil, err
 	}
 
-	type dualAttnBackendOps interface {
-		backend.NormOps
-		backend.AttentionExtOps
-		backend.GELUOps
-	}
 	dOps, ok := m.backend.(dualAttnBackendOps)
 	if !ok {
 		return tensor.Tensor{}, 0, nil, fmt.Errorf("dual_attn: backend missing NormOps/AttentionExtOps/GELUOps")
