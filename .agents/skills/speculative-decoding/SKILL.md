@@ -26,9 +26,10 @@ Vexel supports three lossless speculative strategies plugged directly into `*sch
    - Wire CLI selection strictly inside `configureSpeculator()` in [commands.go](file:///Users/bdealwis/Projects/Vexel/repo-vexel/inference/cmd/vexel/commands.go).
 2. **Isolate Draft / Drafter Metal Residency Sets:**
    - Never share a 20+ GB target model's `MTLResidencySet` / command queue with a small draft model or native `BlockDrafter` (causes ~15–20× draft slowdown from residency re-validation).
-   - Allocate a child backend via `gpuBackend.NewChildBackend()` (zero pipeline recompilation; independent queue & residency set).
+   - Allocate a child backend via `gpuBackend.NewChildBackend()`, which shares `device`, `library`, and already-compiled specialized pipeline groups (`core`, `bf16F32`, `extra`, `hcMoE`, `attnRes`, `dualAttn`, `pagedBatch`) while owning an independent `VexelQueue` with per-queue residency dirty tracking and isolated scratch buffers.
    - Close child backends/drafters **before** closing the parent `gpuBackend` (`defer gpuBackend.Close()` before `defer specCleanup()`).
    - Track `mmapOwnedByBackend` when wrapping `mmap` files via `WrapMmap` so `Close()` never double-`munmap`s.
+   - Note: `vexel serve` automatically uses single-sequence `GPUKVCache` instead of FP16 paged continuous batching when `--speculative` or `--draft-model` is enabled.
 3. **Preserve Strict Position & Checkpoint Invariants:**
    - All full target forward passes enforce `GPUKVCache.ValidateAppend(pos, seqLen)` (`pos == cache.SeqLen()`). Always call `target.CommitSpeculative(acceptedIdx, totalM, pos+1+acceptedIdx)` (or `Truncate`) before the next step.
    - Any hybrid/recurrent model state must register a `RecurrentState` module on `GPUKVCache` ([recurrent_state.go](file:///Users/bdealwis/Projects/Vexel/repo-vexel/inference/runtime/recurrent_state.go)) using `AllocPermanent` checkpoint buffers (never `Arena.Alloc` / pooled buffers).
@@ -37,7 +38,7 @@ Vexel supports three lossless speculative strategies plugged directly into `*sch
 4. **Keep Target-Draft Synchronization Exact:**
    - **External draft model all-K accept:** When all `K` draft tokens are accepted, the draft model has not yet processed `draftTokens[K-1]`. Fold `[draftTokens[K-1], bonusToken]` as an `M=2` step on the next round via `hasPendingDraft bool` (zero-value safe).
    - **External draft model KV sizing:** Ensure draft `maxContextLen >= targetMaxSeqLen` so long prompts never overflow the draft KV cache.
-   - **Native `BlockDrafter` aux capture:** Pass `AuxOut: d.AuxBuffer(len(tokens))` in `ForwardRequest` through `target.ForwardGPU(...)` so target prefill/verify captures auxiliary hidden layers inside the same Metal command buffer with zero extra passes.
+   - **Native `BlockDrafter` aux capture:** Pass `AuxOut: d.AuxBuffer(len(tokens))` (and `AuxLayers: []int{...}` on standard `BlockRuntime` transformers!) in `ForwardRequest` through `target.ForwardGPU(...)` so target prefill/verify captures auxiliary hidden layers inside the same Metal command buffer with zero extra passes.
 
 ## Lossless Verification Rules
 
@@ -54,16 +55,15 @@ Vexel supports three lossless speculative strategies plugged directly into `*sch
 ## Mandatory Verification Checklist
 
 Run with `DEVELOPER_DIR=/Library/Developer/CommandLineTools`:
-1. **Scheduler, mock drafter, race, & stochastic distribution tests:**
+1. **Scheduler, serve, Medusa, & stochastic distribution race tests:**
    ```bash
-   go test -count=1 -race -gcflags=all=-d=checkptr=0 ./inference/scheduler \
-     -run "TestBlockSpeculative|TestSchedulerSetSpeculator|TestSpeculativeSchedulers|TestVerifyDraft|TestSchedulerSerializes"
+   go test -count=1 -race -gcflags=all=-d=checkptr=0 ./inference/scheduler ./inference/serve ./inference/medusa
    ```
-   Confirm `TestVerifyDraftStochasticLosslessDistribution` (20K-trial Monte Carlo parity) passes.
-2. **Live Metal rollback & drafter parity across hybrid/recurrent architectures:**
+   Confirm `TestVerifyDraftStochasticLosslessDistribution` (20K-trial Monte Carlo parity) passes with zero data races.
+2. **Live Metal rollback & drafter parity across architectures:**
    ```bash
    CGO_ENABLED=1 go test -v -count=1 -tags "metal darwin cgo" ./inference/runtime \
-     -run "TestQwen35SpeculativeVerifyRollbackParity|TestQwen4SpeculativeVerifyRollbackParity|TestInkling2SpeculativeVerifyRollbackParity|TestInkling2MTPDraftAndGenerateParity"
+     -run "TestQwen35SpeculativeVerifyRollbackParity|TestQwen4SpeculativeVerifyRollbackParity|TestInkling2SpeculativeVerifyRollbackParity|TestInkling2MTPDraftAndGenerateParity|TestGemma4E2BPrefillVsSequentialAndSpecRollback"
    ```
 3. **End-to-end CLI greedy parity & wall-clock speedup:**
    ```bash

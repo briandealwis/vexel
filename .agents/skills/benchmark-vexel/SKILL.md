@@ -42,6 +42,21 @@ Useful env knobs:
 - `VEXEL_BLOCK_SPEC_K=<N>` — pin native `BlockDrafter` verification width instead of adaptive width.
 - `VEXEL_DECODE_TIMING=1` — print per-phase (`setup`, `layers`, `post`) average decode latencies.
 
+## Continuous Batching & HTTP Serving Benchmarks
+
+For concurrent batched throughput (`B=1, 4, 8`) on non-recurrent models (`BlockRuntime` and Gemma 4 `dualAttnExecutor`):
+1. **Direct runtime parity + `B=1/4/8` scaling:**
+   ```bash
+   DEVELOPER_DIR=/Library/Developer/CommandLineTools CGO_ENABLED=1 \
+     go test -v -count=1 -tags "metal darwin cgo" ./inference/runtime \
+     -run TestContinuousBatchingParityAndThroughput
+   ```
+2. **Live HTTP `vexel serve` concurrency benchmark:**
+   ```bash
+   ./vexel --model models/gemma-4/gemma-4-E2B_q4_0-it.gguf serve --port 18089 --max-batch-size 8 --max-tokens 32
+   ```
+   Send concurrent `POST /v1/completions` (or `/generate` / `/stream`) requests and inspect `GET /metrics` for `decode_tok_s`, `prefill_tok_s`, `avg_ttft_ms`, and `kv_blocks_free == kv_blocks_total` (confirming zero block leaks after requests finish or disconnect).
+
 ## Diagnosing Sudden Stalls or Unexpected Slowdowns
 
 1. **Check per-phase timing:** Run with `VEXEL_DECODE_TIMING=1` (prints `setup`, `layers`, `post` = `EndBatch+Sync` averages).
@@ -52,7 +67,7 @@ Useful env knobs:
    A spike in `Compressions`/`Decompressions`/`Pageins` during decode means the wired `MTLResidencySet` footprint is pushing against physical RAM (~22+ GB on a 36 GB Mac).
 3. **Check `MTLResidencySet` / blit traps:**
    - ~130–170 ms stalls on `CopyBuffer` inside Metal 4 batches indicate `MTLStageBlit` transitions instead of `memcpy_compute`.
-   - ~500 ms periodic stalls during `EndBatch()` indicate either per-token `AllocPermanent` dirtying `g_pendingResidencySet`, or a small draft model sharing a 20+ GB target model's `MTLResidencySet`/queue (must use `NewChildBackend()`).
+   - ~500 ms periodic stalls during `EndBatch()` indicate either per-token `AllocPermanent` dirtying the queue's `MTLResidencySet` (`vq->residencyDirty`), or a small draft model sharing a 20+ GB target model's `MTLResidencySet`/queue (must use `NewChildBackend()`).
 
 ## Before/After Commit Comparisons
 
