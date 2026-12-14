@@ -557,16 +557,23 @@ func (c ModelConfig) UsesPooledIntermediates() bool {
 }
 
 // GPUKVArenaBytes calculates the exact arena capacity needed by DecodeWithGPUKV and
-// VerifySpeculative (up to 8 tokens) without reserving [maxBatchSize, VocabSize] logits
+// VerifySpeculative (up to 16 tokens) without reserving [maxBatchSize, VocabSize] logits
 // (which wastes ~2 GB on 248K-vocab models like Qwen 3.5-0.8B).
 func (c ModelConfig) GPUKVArenaBytes(maxBatchSize int) int64 {
-	tokenBytes := int64(maxBatchSize) * 4
-	logitsRows := int64(8) // covers VerifySpeculative(M<=8) and single-row DecodeWithGPUKV
-	if int64(maxBatchSize) < logitsRows {
-		logitsRows = int64(maxBatchSize)
-	}
+	return c.GPUKVArenaBytesForBatch(maxBatchSize, 16)
+}
+
+// GPUKVArenaBytesForBatch calculates the scratch arena capacity for up to maxSeqTokens
+// tokens per forward pass and up to maxLogitsRows output logit rows (for batched decode,
+// speculative verification with K+1 > 16, or multi-slot decision canvases).
+func (c ModelConfig) GPUKVArenaBytesForBatch(maxSeqTokens, maxLogitsRows int) int64 {
+	tokenBytes := int64(maxSeqTokens) * 4
+	logitsRows := int64(maxLogitsRows)
 	if logitsRows < 1 {
 		logitsRows = 1
+	}
+	if int64(maxSeqTokens) < logitsRows {
+		logitsRows = int64(maxSeqTokens)
 	}
 	logitsBytes := logitsRows * int64(c.VocabSize) * 4
 
@@ -575,8 +582,8 @@ func (c ModelConfig) GPUKVArenaBytes(maxBatchSize int) int64 {
 		return total + total/10
 	}
 
-	stateBytes := int64(maxBatchSize) * int64(c.HiddenSize) * 4
-	scratchBytes := c.BlockScratchBytes(maxBatchSize)
+	stateBytes := int64(maxSeqTokens) * int64(c.HiddenSize) * 4
+	scratchBytes := c.BlockScratchBytes(maxSeqTokens)
 	total := tokenBytes + stateBytes + scratchBytes + logitsBytes
 	return total + total/10
 }

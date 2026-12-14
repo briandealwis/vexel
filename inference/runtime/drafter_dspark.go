@@ -458,6 +458,35 @@ func (d *DSparkDrafter) AuxBuffer(seqLen int) tensor.DevicePtr {
 	if seqLen > d.auxCap {
 		H := d.cfg.HiddenSize
 		kvDim := d.cfg.NumKVHeads * d.cfg.HeadDim
+
+		// Release previously allocated growth buffers immediately after syncing both backends.
+		if !d.auxBuf.IsNil() || !d.ctxBuf.IsNil() {
+			if d.b != nil {
+				d.b.Sync()
+			}
+			if d.target != nil && d.target.backend != nil {
+				d.target.backend.Sync()
+			}
+			freeAndRemove := func(be backend.Backend, list *[]tensor.DevicePtr, ptr tensor.DevicePtr) {
+				if ptr.IsNil() || be == nil {
+					return
+				}
+				be.Free(ptr)
+				s := *list
+				for i, p := range s {
+					if p == ptr {
+						s[i] = s[len(s)-1]
+						*list = s[:len(s)-1]
+						break
+					}
+				}
+			}
+			freeAndRemove(d.target.backend, &d.targetAllocs, d.auxBuf)
+			freeAndRemove(d.b, &d.permAllocs, d.ctxBuf)
+			freeAndRemove(d.b, &d.permAllocs, d.kCtxBuf)
+			freeAndRemove(d.b, &d.permAllocs, d.vCtxBuf)
+		}
+
 		d.auxCap = seqLen
 		d.auxBuf = allocPermanentBuf(d.target.backend, 4*d.auxCap*H*4)
 		d.targetAllocs = append(d.targetAllocs, d.auxBuf)

@@ -456,10 +456,17 @@ func runServe(globals GlobalFlags, args []string) error {
 	}
 	defer specCleanup()
 
+	schedDone := make(chan struct{})
 	go func() {
+		defer close(schedDone)
 		if err := sched.Run(ctx); err != nil {
 			log.Printf("Scheduler stopped: %v", err)
 		}
+	}()
+	// Ensure scheduler exits cleanly before deferred specCleanup / model.Close / gpuBackend.Close run.
+	defer func() {
+		cancel()
+		<-schedDone
 	}()
 
 	srvCfg := serve.Config{
@@ -530,10 +537,16 @@ func runGenerate(globals GlobalFlags, args []string) error {
 	}
 	defer specCleanup()
 
+	schedDone := make(chan struct{})
 	go func() {
+		defer close(schedDone)
 		if err := sched.Run(ctx); err != nil && err != context.Canceled {
 			log.Printf("Scheduler stopped: %v", err)
 		}
+	}()
+	defer func() {
+		cancel()
+		<-schedDone
 	}()
 
 	genStart := time.Now()
@@ -609,10 +622,16 @@ func runChat(globals GlobalFlags, args []string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	schedDone := make(chan struct{})
 	go func() {
+		defer close(schedDone)
 		if err := sched.Run(ctx); err != nil && err != context.Canceled {
 			log.Printf("Scheduler stopped: %v", err)
 		}
+	}()
+	defer func() {
+		cancel()
+		<-schedDone
 	}()
 
 	config := internal.REPLConfig{

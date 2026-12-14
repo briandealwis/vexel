@@ -167,6 +167,9 @@ func (b *Backend) releaseAttnResPipelines() {
 			*p = nil
 		}
 	}
+}
+
+func (b *Backend) releaseAttnResScratch() {
 	for _, dp := range []*tensor.DevicePtr{
 		&b.attnRes.grpUniqueExperts,
 		&b.attnRes.grpExpOffsets,

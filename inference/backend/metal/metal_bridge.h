@@ -54,8 +54,8 @@ void metal_create_pipelines_batch(void* device, void* library,
 
 // Residency set management (macOS 15+) for untracked buffers & unretained command buffers.
 void* metal_create_residency_set(void* device, void* queue);
-void metal_residency_add(void* resSet, void* buffer);
-void metal_residency_remove(void* resSet, void* buffer);
+void metal_residency_add(void* resSet, void* queue, void* buffer);
+void metal_residency_remove(void* resSet, void* queue, void* buffer);
 void metal_destroy_residency_set(void* resSet, void* queue);
 
 // Synchronization

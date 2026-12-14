@@ -410,6 +410,13 @@ func getTokenProbability(logits []float32, tokenID int, s *sampler.Sampler) floa
 	if logits == nil || tokenID < 0 || tokenID >= len(logits) {
 		return 0
 	}
+	if s != nil {
+		dist := s.Probabilities(logits)
+		if tokenID < len(dist) {
+			return dist[tokenID]
+		}
+		return 0
+	}
 
 	// Apply softmax to get probabilities
 	// First find max for numerical stability

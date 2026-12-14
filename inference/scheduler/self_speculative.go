@@ -11,10 +11,11 @@ import (
 // Draft generation runs the model with early exit (only first N layers),
 // while verification runs all layers. This avoids needing a separate draft model.
 type SelfSpeculativeDecoder struct {
-	model   *runtime.ModelRuntime
-	sampler *sampler.Sampler
-	config  SelfSpeculativeConfig
-	metrics SpeculativeMetrics
+	model          *runtime.ModelRuntime
+	sampler        *sampler.Sampler
+	config         SelfSpeculativeConfig
+	metrics        SpeculativeMetrics
+	lastDraftDists [][]float32
 }
 
 // NewSelfSpeculativeDecoder creates a self-speculative decoder.
@@ -48,6 +49,7 @@ func (sd *SelfSpeculativeDecoder) GenerateDraftTokens(inputToken int, startPos i
 	currentToken := inputToken
 	currentPos := startPos
 
+	sd.lastDraftDists = sd.lastDraftDists[:0]
 	for i := 0; i < sd.config.NumDraftTokens; i++ {
 		// Run model with early exit (only DraftLayers layers)
 		logits, err := sd.model.DecodeEarlyExit([]int{currentToken}, currentPos, sd.config.DraftLayers)
@@ -60,8 +62,20 @@ func (sd *SelfSpeculativeDecoder) GenerateDraftTokens(inputToken int, startPos i
 			break
 		}
 
-		tokenID := sd.sampler.Sample(logitsData)
-		tokenProb := getTokenProbability(logitsData, tokenID, sd.sampler)
+		var tokenID int
+		var tokenProb float32
+		if sd.sampler.IsGreedy() {
+			tokenID = sampler.Argmax(logitsData)
+			tokenProb = 1.0
+			sd.lastDraftDists = append(sd.lastDraftDists, nil)
+		} else {
+			dist := sd.sampler.Probabilities(logitsData)
+			tokenID = sd.sampler.SampleFromDistribution(dist)
+			if tokenID >= 0 && tokenID < len(dist) {
+				tokenProb = dist[tokenID]
+			}
+			sd.lastDraftDists = append(sd.lastDraftDists, dist)
+		}
 
 		draftTokens = append(draftTokens, tokenID)
 		draftProbs = append(draftProbs, tokenProb)
@@ -104,8 +118,8 @@ func (sd *SelfSpeculativeDecoder) VerifyDraftTokens(
 	verifyTokens[0] = inputToken
 	copy(verifyTokens[1:], draftTokens)
 
-	// Run full model (all layers)
-	logits, err := sd.model.DecodeWithGPUKV(verifyTokens, startPos)
+	// Run full model (all layers) returning logits for ALL verification positions
+	logits, err := sd.model.VerifySpeculative(verifyTokens, startPos)
 	if err != nil {
 		return 0, 0, nil, err
 	}
@@ -118,23 +132,9 @@ func (sd *SelfSpeculativeDecoder) VerifyDraftTokens(
 		return 0, 0, nil, nil
 	}
 
-	// Verify each draft token
-	for i, draftToken := range draftTokens {
-		targetLogits := allLogits[i*vocabSize : (i+1)*vocabSize]
-		targetProb := getTokenProbability(targetLogits, draftToken, sd.sampler)
-		targetToken := sd.sampler.Sample(targetLogits)
-
-		if draftToken == targetToken || targetProb >= draftProbs[i] {
-			numAccepted++
-			sd.metrics.DraftTokensAccepted++
-		} else {
-			return numAccepted, targetToken, targetLogits, nil
-		}
-	}
-
-	// All accepted — sample one more from the last position
-	finalLogits = allLogits[len(draftTokens)*vocabSize:]
-	finalToken = sd.sampler.Sample(finalLogits)
-
+	numAccepted, finalToken, finalLogits = verifyDraftWithDistributions(
+		allLogits, draftTokens, draftProbs, sd.lastDraftDists, vocabSize, sd.sampler,
+	)
+	sd.metrics.DraftTokensAccepted += numAccepted
 	return numAccepted, finalToken, finalLogits, nil
 }

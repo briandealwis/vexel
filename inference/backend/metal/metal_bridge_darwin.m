@@ -16277,6 +16277,10 @@ typedef struct VexelQueue {
     id<MTLCommandBuffer> lastUnwaited3;
     int batchRefCount;
     bool batchDirtySinceBarrier;
+
+    // Per-queue residency set tracking (avoids cross-queue commits and global state)
+    id residencySet;                   // non-owning id<MTLResidencySet>
+    bool residencyDirty;
 } VexelQueue;
 
 void* metal_create_command_queue_ex(void* device, bool allowMetal4) {
@@ -16427,14 +16431,14 @@ void* metal_alloc_buffer_nocopy(void* device, void* ptr, size_t size) {
 // Residency set management (macOS 15+)
 // Keeps all untracked buffers resident on the command queue so Metal 4 GPU addresses
 // and Metal 3 unretained command buffers work without per-dispatch residency scanning.
-static id g_pendingResidencySet = nil;
-
-static inline void flush_residency_if_needed(void) {
-    if (__builtin_expect(g_pendingResidencySet != nil, 0)) {
+// Dirty state is tracked strictly per-VexelQueue so parent and child queues never
+// cross-trigger residency commits.
+static inline void flush_residency_if_needed(VexelQueue* vq) {
+    if (__builtin_expect(vq != NULL && vq->residencyDirty && vq->residencySet != nil, 0)) {
         if (@available(macOS 15.0, *)) {
-            [(id<MTLResidencySet>)g_pendingResidencySet commit];
+            [(id<MTLResidencySet>)vq->residencySet commit];
         }
-        g_pendingResidencySet = nil;
+        vq->residencyDirty = false;
     }
 }
 
@@ -16457,6 +16461,8 @@ void* metal_create_residency_set(void* device, void* queuePtr) {
         }
         [resSet requestResidency];
         if (vq) {
+            vq->residencySet = resSet;
+            vq->residencyDirty = false;
             if (vq->isMetal4) {
                 if (@available(macOS 26.0, *)) {
                     [(id<MTL4CommandQueue>)vq->queue4 addResidencySet:resSet];
@@ -16470,29 +16476,35 @@ void* metal_create_residency_set(void* device, void* queuePtr) {
     return nil;
 }
 
-void metal_residency_add(void* resSetPtr, void* bufferPtr) {
+void metal_residency_add(void* resSetPtr, void* queuePtr, void* bufferPtr) {
     if (!resSetPtr || !bufferPtr) return;
     if (@available(macOS 15.0, *)) {
         id<MTLResidencySet> resSet = (__bridge id<MTLResidencySet>)resSetPtr;
         id<MTLAllocation> alloc = (__bridge id<MTLAllocation>)bufferPtr;
-        if (g_pendingResidencySet != nil && g_pendingResidencySet != resSet) {
-            [(id<MTLResidencySet>)g_pendingResidencySet commit];
-        }
         [resSet addAllocation:alloc];
-        g_pendingResidencySet = resSet;
+        if (queuePtr) {
+            VexelQueue* vq = (VexelQueue*)queuePtr;
+            vq->residencySet = resSet;
+            vq->residencyDirty = true;
+        } else {
+            [resSet commit];
+        }
     }
 }
 
-void metal_residency_remove(void* resSetPtr, void* bufferPtr) {
+void metal_residency_remove(void* resSetPtr, void* queuePtr, void* bufferPtr) {
     if (!resSetPtr || !bufferPtr) return;
     if (@available(macOS 15.0, *)) {
         id<MTLResidencySet> resSet = (__bridge id<MTLResidencySet>)resSetPtr;
         id<MTLAllocation> alloc = (__bridge id<MTLAllocation>)bufferPtr;
         [resSet removeAllocation:alloc];
-        if (g_pendingResidencySet != nil && g_pendingResidencySet != resSet) {
-            [(id<MTLResidencySet>)g_pendingResidencySet commit];
+        if (queuePtr) {
+            VexelQueue* vq = (VexelQueue*)queuePtr;
+            vq->residencySet = resSet;
+            vq->residencyDirty = true;
+        } else {
+            [resSet commit];
         }
-        g_pendingResidencySet = resSet;
     }
 }
 
@@ -16500,12 +16512,15 @@ void metal_destroy_residency_set(void* resSetPtr, void* queuePtr) {
     if (!resSetPtr) return;
     if (@available(macOS 15.0, *)) {
         id<MTLResidencySet> resSet = (__bridge id<MTLResidencySet>)resSetPtr;
-        if (g_pendingResidencySet == resSet) {
-            [resSet commit];
-            g_pendingResidencySet = nil;
-        }
         if (queuePtr) {
             VexelQueue* vq = (VexelQueue*)queuePtr;
+            if (vq->residencySet == resSet) {
+                if (vq->residencyDirty) {
+                    [resSet commit];
+                }
+                vq->residencySet = nil;
+                vq->residencyDirty = false;
+            }
             if (vq->isMetal4) {
                 if (@available(macOS 26.0, *)) {
                     [(id<MTL4CommandQueue>)vq->queue4 removeResidencySet:resSet];
@@ -16583,7 +16598,7 @@ static id metal4_begin_cb(VexelQueue* vq) {
 
 static void metal4_commit_cb(VexelQueue* vq, bool wait) {
     if (@available(macOS 26.0, *)) {
-        flush_residency_if_needed();
+        flush_residency_if_needed(vq);
         int slot = vq->activeSlot;
         id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)vq->cmdBufs[slot];
         [cb endCommandBuffer];
@@ -16621,7 +16636,7 @@ void metal_copy_buffer(void* queuePtr, void* srcBuffer, size_t srcOffset,
         }
     }
 
-    flush_residency_if_needed();
+    flush_residency_if_needed(vq);
     id<MTLCommandBuffer> commandBuffer = [vq->queue3 commandBufferWithUnretainedReferences];
     id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
     [blit copyFromBuffer:src sourceOffset:srcOffset toBuffer:dst destinationOffset:dstOffset size:size];
@@ -16814,7 +16829,7 @@ void metal_sync(void* commandQueue) {
         }
     } else {
         if (vq->batchEnc3 != nil) {
-            flush_residency_if_needed();
+            flush_residency_if_needed(vq);
             [vq->batchEnc3 endEncoding];
             [vq->batchEnc3 release];
             vq->batchEnc3 = nil;
@@ -16825,7 +16840,7 @@ void metal_sync(void* commandQueue) {
             track_unwaited_cmdbuf3(vq, nil);
             g_gpuBatchCount++;
 
-            flush_residency_if_needed();
+            flush_residency_if_needed(vq);
             vq->batchCmdBuf3 = [[vq->queue3 commandBufferWithUnretainedReferences] retain];
             vq->batchEnc3 = [[vq->batchCmdBuf3 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] retain];
             vq->batchDirtySinceBarrier = false;
@@ -16868,7 +16883,7 @@ void metal_begin_batch(void* queuePtr) {
     if (vq->isMetal4) {
         vq->batchEnc4 = [metal4_begin_cb(vq) retain];
     } else {
-        flush_residency_if_needed();
+        flush_residency_if_needed(vq);
         vq->batchCmdBuf3 = [[vq->queue3 commandBufferWithUnretainedReferences] retain];
         vq->batchEnc3 = [[vq->batchCmdBuf3 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] retain];
     }
@@ -16913,7 +16928,7 @@ void metal_end_batch(void* queuePtr) {
             metal4_commit_cb(vq, waitMode != 0);
         }
     } else {
-        flush_residency_if_needed();
+        flush_residency_if_needed(vq);
         [vq->batchEnc3 endEncoding];
         [vq->batchEnc3 release];
         vq->batchEnc3 = nil;
@@ -16992,7 +17007,7 @@ static inline VexelEncoder get_encoder(VexelQueue* vq) {
         vq->batchDirtySinceBarrier = true;
         return e;
     }
-    flush_residency_if_needed();
+    flush_residency_if_needed(vq);
     e.cmdBuf3 = [vq->queue3 commandBufferWithUnretainedReferences];
     e.enc3 = [e.cmdBuf3 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
     e.shouldCommit = true;

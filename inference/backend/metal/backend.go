@@ -285,6 +285,11 @@ type Backend struct {
 	nwgCountersBuf  unsafe.Pointer // atomic counter buffer for TG coordination
 	nwgPartialsSize int            // current allocation size in bytes
 	nwgCountersSize int            // current allocation size in bytes
+
+	// Pipeline inheritance flags for child backends (skip releasing parent-owned pipelines on Close)
+	inheritedHCMoE    bool
+	inheritedAttnRes  bool
+	inheritedDualAttn bool
 }
 
 var (
@@ -397,11 +402,48 @@ func (b *Backend) NewChildBackend() (*Backend, error) {
 	for i := range childBF {
 		*childBF[i].dst = *parentBF[i].dst
 	}
+	if len(parentBF) > 0 && *parentBF[0].dst != nil {
+		child.bf16F32PipeOnce.Do(func() {})
+	}
 	for i := range childExtra {
 		*childExtra[i].dst = *parentExtra[i].dst
 	}
+	if len(parentExtra) > 0 && *parentExtra[0].dst != nil {
+		child.extraPipeOnce.Do(func() {})
+	}
 	child.bf16F32PipeSpecs = childBF
 	child.extraPipeSpecs = childExtra
+
+	// Share already-compiled specialized pipeline groups with the child backend
+	// so draft / native block drafters incur zero shader recompilation.
+	if b.hcMoE.moeRouterTopK != nil {
+		child.hcMoE = b.hcMoE
+		child.hcMoEPipeOnce.Do(func() {})
+		child.inheritedHCMoE = true
+	}
+	if b.attnRes.embeddingBF16 != nil {
+		child.attnRes = b.attnRes
+		// Clear per-backend grouped-MoE scratch pointers so the child allocates its own isolated buffers.
+		child.attnRes.grpUniqueExperts = tensor.DevicePtr{}
+		child.attnRes.grpExpOffsets = tensor.DevicePtr{}
+		child.attnRes.grpSortedTok = tensor.DevicePtr{}
+		child.attnRes.grpSortedSlot = tensor.DevicePtr{}
+		child.attnRes.grpSortedW = tensor.DevicePtr{}
+		child.attnRes.grpExpOut = tensor.DevicePtr{}
+		child.attnRes.grpExpOutCap = 0
+		child.attnRes.grpReady = false
+		child.attnRes.grpIdxAddr = 0
+		child.attnRes.grpIdxOff = 0
+		child.attnRes.grpSeqLen = 0
+		child.attnRes.grpTopK = 0
+		child.attnResPipeOnce.Do(func() {})
+		child.inheritedAttnRes = true
+	}
+	if b.dualAttn.sdpaGeneralF16 != nil {
+		child.dualAttn = b.dualAttn
+		child.dualAttnPipeOnce.Do(func() {})
+		child.inheritedDualAttn = true
+	}
 	return child, nil
 }
 
@@ -416,7 +458,7 @@ func (b *Backend) NewChildBackendInterface() (backend.Backend, error) {
 // MTLResidencySet without pulling in the owner backend's full residency set.
 func (b *Backend) AddBufferToResidency(ptr tensor.DevicePtr) {
 	if b.residencySet != nil && !ptr.IsNil() {
-		C.metal_residency_add(b.residencySet, unsafe.Pointer(ptr.Addr()))
+		C.metal_residency_add(b.residencySet, b.queue, unsafe.Pointer(ptr.Addr()))
 	}
 }
 
@@ -690,9 +732,16 @@ func (b *Backend) Close() {
 		C.metal_release(b.argmaxResultBuf)
 		b.argmaxResultBuf = nil
 	}
-	b.releaseHCMoEPipelines()
-	b.releaseAttnResPipelines()
-	b.releaseDualAttnPipelines()
+	if !b.inheritedHCMoE {
+		b.releaseHCMoEPipelines()
+	}
+	b.releaseAttnResScratch()
+	if !b.inheritedAttnRes {
+		b.releaseAttnResPipelines()
+	}
+	if !b.inheritedDualAttn {
+		b.releaseDualAttnPipelines()
+	}
 	if b.queue != nil {
 		C.metal_destroy_command_queue(b.queue)
 		b.queue = nil
@@ -771,7 +820,7 @@ func (b *Backend) ScratchReset() {
 func (b *Backend) allocRawBuffer(bytes int) unsafe.Pointer {
 	buf := C.metal_alloc_buffer(b.device, C.size_t(bytes))
 	if buf != nil && b.residencySet != nil {
-		C.metal_residency_add(b.residencySet, buf)
+		C.metal_residency_add(b.residencySet, b.queue, buf)
 	}
 	return buf
 }
@@ -859,7 +908,7 @@ func (b *Backend) WrapMmap(data []byte) (tensor.DevicePtr, error) {
 		return tensor.DevicePtr{}, fmt.Errorf("WrapMmap: newBufferWithBytesNoCopy returned nil for %d bytes", len(data))
 	}
 	if b.residencySet != nil {
-		C.metal_residency_add(b.residencySet, buf)
+		C.metal_residency_add(b.residencySet, b.queue, buf)
 	}
 	b.bufMu.Lock()
 	b.liveBuffers[buf] = struct{}{}
@@ -896,7 +945,7 @@ func (b *Backend) Free(ptr tensor.DevicePtr) {
 	// Ensure any unretained in-flight command buffer completes before releasing the buffer.
 	C.metal_sync_if_pending(b.queue)
 	if b.residencySet != nil {
-		C.metal_residency_remove(b.residencySet, buf)
+		C.metal_residency_remove(b.residencySet, b.queue, buf)
 	}
 	C.metal_release(buf)
 	if hasMmap {
@@ -2455,7 +2504,7 @@ func (b *Backend) SDPAF16(q, k, v, out tensor.DevicePtr, kvLen, numQHeads, numKV
 			if b.nwgPartialsBuf != nil {
 				C.metal_sync_if_pending(b.queue)
 				if b.residencySet != nil {
-					C.metal_residency_remove(b.residencySet, b.nwgPartialsBuf)
+					C.metal_residency_remove(b.residencySet, b.queue, b.nwgPartialsBuf)
 				}
 				C.metal_release(b.nwgPartialsBuf)
 			}
@@ -2466,7 +2515,7 @@ func (b *Backend) SDPAF16(q, k, v, out tensor.DevicePtr, kvLen, numQHeads, numKV
 			if b.nwgCountersBuf != nil {
 				C.metal_sync_if_pending(b.queue)
 				if b.residencySet != nil {
-					C.metal_residency_remove(b.residencySet, b.nwgCountersBuf)
+					C.metal_residency_remove(b.residencySet, b.queue, b.nwgCountersBuf)
 				}
 				C.metal_release(b.nwgCountersBuf)
 			}
