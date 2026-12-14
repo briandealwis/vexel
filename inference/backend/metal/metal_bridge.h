@@ -1225,6 +1225,43 @@ void metal_moe_expert_down_weighted_accum_q4_0_f32(
     void* out, uint64_t outOff,
     int seqLen, int topK, int nFF, int nOut, int hasScale);
 
+// Paged FP16 KV & Continuous-Batching Kernels
+void metal_rope_batched_f32(
+    void* queue, void* pipeline,
+    void* q, uint64_t qOff,
+    void* k, uint64_t kOff,
+    void* positions, uint64_t positionsOff,
+    void* freqs, uint64_t freqsOff,
+    int headDim, int numQHeads, int numKVHeads, int batchSize,
+    int ropeDim, float theta, int ropeNeox, int hasFreqs);
+void metal_reshape_paged_kv_f16(
+    void* queue, void* pipeline,
+    void* srcK, uint64_t srcKOff,
+    void* srcV, uint64_t srcVOff,
+    void* kvPool, uint64_t kvPoolOff,
+    void* blockIndices, uint64_t blockIndicesOff,
+    void* blockOffsets, uint64_t blockOffsetsOff,
+    int numTokens, int numKVHeads, int headDim, int blockSize);
+void metal_sdpa_paged_decode_batched_f16(
+    void* queue, void* pipeline,
+    void* q, uint64_t qOff,
+    void* kvPool, uint64_t kvPoolOff,
+    void* blockTables, uint64_t blockTablesOff,
+    void* seqLens, uint64_t seqLensOff,
+    void* out, uint64_t outOff,
+    int batchSize, int maxBlocksPerSeq, int blockSize,
+    int numQHeads, int numKVHeads, int headDim,
+    float scale, int swaWindow, float softCap);
+void metal_sdpa_paged_prefill_f16(
+    void* queue, void* pipeline,
+    void* q, uint64_t qOff,
+    void* kvPool, uint64_t kvPoolOff,
+    void* blockTable, uint64_t blockTableOff,
+    void* out, uint64_t outOff,
+    int seqLen, int startPos, int blockSize,
+    int numQHeads, int numKVHeads, int headDim,
+    float scale, int swaWindow, float softCap);
+
 #ifdef __cplusplus
 }
 #endif

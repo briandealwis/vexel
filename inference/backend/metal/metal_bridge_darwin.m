@@ -16235,6 +16235,324 @@ kernel void moe_expert_down_weighted_accum_q4_0_f32(
         if (hasR1) out[outBase + (ulong)r1] = tot1;
     }
 }
+
+// =============================================================================
+// Paged FP16 KV & Continuous-Batching Kernels
+// =============================================================================
+
+// Batched RoPE with per-token position indices [batchSize] int32.
+// Handles both Q [batchSize, numQHeads, headDim] and optional K [batchSize, numKVHeads, headDim],
+// optional per-pair freqs [headDim/2], NeoX (split-half) or LLaMA (interleaved) pairing.
+kernel void rope_batched_f32(
+    device float* Q [[buffer(0)]],
+    device float* K [[buffer(1)]],
+    device const int* positions [[buffer(2)]],
+    device const float* freqs [[buffer(3)]],
+    constant int& headDim [[buffer(4)]],
+    constant int& numQHeads [[buffer(5)]],
+    constant int& numKVHeads [[buffer(6)]],
+    constant int& batchSize [[buffer(7)]],
+    constant int& ropeDim [[buffer(8)]],
+    constant float& theta [[buffer(9)]],
+    constant int& ropeNeox [[buffer(10)]],
+    constant int& hasFreqs [[buffer(11)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    int halfDim = ropeDim >> 1;
+    int totalHeads = numQHeads + numKVHeads;
+    int flat = (int)gid.x;
+    int b = (int)gid.y;
+    if (b >= batchSize || flat >= totalHeads * halfDim) return;
+
+    int headIdx = flat / halfDim;
+    int p = flat % halfDim;
+    int pos = positions[b];
+
+    float invFreq = pow(theta, -float(2 * p) / float(ropeDim));
+    if (hasFreqs != 0) {
+        float ff = freqs[p];
+        if (ff != 0.0f) invFreq /= ff;
+    }
+    float angle = float(pos) * invFreq;
+    float c = cos(angle);
+    float s = sin(angle);
+
+    int i0 = (ropeNeox != 0) ? p : (2 * p);
+    int i1 = (ropeNeox != 0) ? (p + halfDim) : (2 * p + 1);
+
+    device float* vec;
+    if (headIdx < numQHeads) {
+        vec = Q + ((size_t)b * (size_t)numQHeads + (size_t)headIdx) * (size_t)headDim;
+    } else {
+        int kh = headIdx - numQHeads;
+        vec = K + ((size_t)b * (size_t)numKVHeads + (size_t)kh) * (size_t)headDim;
+    }
+    float v0 = vec[i0];
+    float v1 = vec[i1];
+    vec[i0] = v0 * c - v1 * s;
+    vec[i1] = v0 * s + v1 * c;
+}
+
+// Fused K+V FP32 -> FP16 scatter into paged block pool:
+// Block layout: [maxBlocks, 2 (K then V), blockSize, numKVHeads, headDim] half.
+kernel void reshape_paged_kv_f16(
+    device const float* srcK [[buffer(0)]],
+    device const float* srcV [[buffer(1)]],
+    device half* kvPool [[buffer(2)]],
+    device const int* blockIndices [[buffer(3)]],
+    device const int* blockOffsets [[buffer(4)]],
+    constant int& numTokens [[buffer(5)]],
+    constant int& numKVHeads [[buffer(6)]],
+    constant int& headDim [[buffer(7)]],
+    constant int& blockSize [[buffer(8)]],
+    uint gid [[thread_position_in_grid]])
+{
+    int tokElems = numKVHeads * headDim;
+    int total = numTokens * tokElems;
+    int idx = (int)gid;
+    if (idx >= total) return;
+
+    int t = idx / tokElems;
+    int rem = idx % tokElems;
+    int pb = blockIndices[t];
+    int bo = blockOffsets[t];
+
+    size_t partElems = (size_t)blockSize * (size_t)tokElems;
+    size_t blkElems = 2 * partElems;
+    size_t kDst = (size_t)pb * blkElems + (size_t)bo * (size_t)tokElems + (size_t)rem;
+    kvPool[kDst] = half(srcK[idx]);
+    kvPool[kDst + partElems] = half(srcV[idx]);
+}
+
+// Shared online-softmax GQA paged attention core over FP16 block pool for 1 simdgroup (32 lanes).
+static inline void sdpa_paged_attend_f16_core(
+    device const float* qPtr,
+    device const half* kvPool,
+    device const int* blockTable,
+    device float* outPtr,
+    int kStart, int kEnd, int blockSize, int kvH,
+    int numKVHeads, int headDim, float scale, float softCap,
+    uint lane)
+{
+    if (kStart > kEnd) {
+        for (int d = (int)lane; d < headDim; d += 32) outPtr[d] = 0.0f;
+        return;
+    }
+
+    size_t tokElems = (size_t)numKVHeads * (size_t)headDim;
+    size_t partElems = (size_t)blockSize * tokElems;
+    size_t blkElems = 2 * partElems;
+    size_t headOff = (size_t)kvH * (size_t)headDim;
+
+    if (headDim == 128) {
+        float4 q0 = *(device const float4*)(qPtr + (size_t)lane * 4);
+        float maxVal = -INFINITY;
+        float denom = 0.0f;
+        float4 a0 = float4(0.0f);
+        for (int kp = kStart; kp <= kEnd; kp++) {
+            int pb = blockTable[kp / blockSize];
+            int bo = kp % blockSize;
+            size_t kBase = (size_t)pb * blkElems + (size_t)bo * tokElems + headOff;
+            float4 k0 = float4(*(device const half4*)(kvPool + kBase + (size_t)lane * 4));
+            float score = simd_sum(dot(q0, k0)) * scale;
+            if (softCap > 0.0f) score = softCap * tanh(score / softCap);
+            float newMax = max(maxVal, score);
+            float rescale = (denom > 0.0f) ? exp(maxVal - newMax) : 0.0f;
+            float w = exp(score - newMax);
+            denom = denom * rescale + w;
+            float4 v0 = float4(*(device const half4*)(kvPool + kBase + partElems + (size_t)lane * 4));
+            a0 = a0 * rescale + w * v0;
+            maxVal = newMax;
+        }
+        *(device float4*)(outPtr + (size_t)lane * 4) = a0 * (1.0f / denom);
+        return;
+    }
+
+    if (headDim == 256) {
+        float4 q0 = *(device const float4*)(qPtr + (size_t)lane * 4);
+        float4 q1 = *(device const float4*)(qPtr + 128 + (size_t)lane * 4);
+        float maxVal = -INFINITY;
+        float denom = 0.0f;
+        float4 a0 = float4(0.0f), a1 = float4(0.0f);
+        for (int kp = kStart; kp <= kEnd; kp++) {
+            int pb = blockTable[kp / blockSize];
+            int bo = kp % blockSize;
+            size_t kBase = (size_t)pb * blkElems + (size_t)bo * tokElems + headOff;
+            float4 k0 = float4(*(device const half4*)(kvPool + kBase + (size_t)lane * 4));
+            float4 k1 = float4(*(device const half4*)(kvPool + kBase + 128 + (size_t)lane * 4));
+            float score = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
+            if (softCap > 0.0f) score = softCap * tanh(score / softCap);
+            float newMax = max(maxVal, score);
+            float rescale = (denom > 0.0f) ? exp(maxVal - newMax) : 0.0f;
+            float w = exp(score - newMax);
+            denom = denom * rescale + w;
+            size_t vBase = kBase + partElems;
+            float4 v0 = float4(*(device const half4*)(kvPool + vBase + (size_t)lane * 4));
+            float4 v1 = float4(*(device const half4*)(kvPool + vBase + 128 + (size_t)lane * 4));
+            a0 = a0 * rescale + w * v0;
+            a1 = a1 * rescale + w * v1;
+            maxVal = newMax;
+        }
+        float invD = 1.0f / denom;
+        *(device float4*)(outPtr + (size_t)lane * 4) = a0 * invD;
+        *(device float4*)(outPtr + 128 + (size_t)lane * 4) = a1 * invD;
+        return;
+    }
+
+    if (headDim == 512) {
+        float4 q0 = *(device const float4*)(qPtr + (size_t)lane * 4);
+        float4 q1 = *(device const float4*)(qPtr + 128 + (size_t)lane * 4);
+        float4 q2 = *(device const float4*)(qPtr + 256 + (size_t)lane * 4);
+        float4 q3 = *(device const float4*)(qPtr + 384 + (size_t)lane * 4);
+        float maxVal = -INFINITY;
+        float denom = 0.0f;
+        float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f);
+        for (int kp = kStart; kp <= kEnd; kp++) {
+            int pb = blockTable[kp / blockSize];
+            int bo = kp % blockSize;
+            size_t kBase = (size_t)pb * blkElems + (size_t)bo * tokElems + headOff;
+            float4 k0 = float4(*(device const half4*)(kvPool + kBase + (size_t)lane * 4));
+            float4 k1 = float4(*(device const half4*)(kvPool + kBase + 128 + (size_t)lane * 4));
+            float4 k2 = float4(*(device const half4*)(kvPool + kBase + 256 + (size_t)lane * 4));
+            float4 k3 = float4(*(device const half4*)(kvPool + kBase + 384 + (size_t)lane * 4));
+            float score = simd_sum(dot(q0, k0) + dot(q1, k1) + dot(q2, k2) + dot(q3, k3)) * scale;
+            if (softCap > 0.0f) score = softCap * tanh(score / softCap);
+            float newMax = max(maxVal, score);
+            float rescale = (denom > 0.0f) ? exp(maxVal - newMax) : 0.0f;
+            float w = exp(score - newMax);
+            denom = denom * rescale + w;
+            size_t vBase = kBase + partElems;
+            float4 v0 = float4(*(device const half4*)(kvPool + vBase + (size_t)lane * 4));
+            float4 v1 = float4(*(device const half4*)(kvPool + vBase + 128 + (size_t)lane * 4));
+            float4 v2 = float4(*(device const half4*)(kvPool + vBase + 256 + (size_t)lane * 4));
+            float4 v3 = float4(*(device const half4*)(kvPool + vBase + 384 + (size_t)lane * 4));
+            a0 = a0 * rescale + w * v0;
+            a1 = a1 * rescale + w * v1;
+            a2 = a2 * rescale + w * v2;
+            a3 = a3 * rescale + w * v3;
+            maxVal = newMax;
+        }
+        float invD = 1.0f / denom;
+        *(device float4*)(outPtr + (size_t)lane * 4) = a0 * invD;
+        *(device float4*)(outPtr + 128 + (size_t)lane * 4) = a1 * invD;
+        *(device float4*)(outPtr + 256 + (size_t)lane * 4) = a2 * invD;
+        *(device float4*)(outPtr + 384 + (size_t)lane * 4) = a3 * invD;
+        return;
+    }
+
+    // Generic fallback for any headDim <= 512 (e.g. 64, 96, 192)
+    float qRegs[16];
+    float accRegs[16];
+    int nChunks = (headDim + 31) / 32;
+    for (int i = 0; i < nChunks; i++) {
+        int d = (int)lane + i * 32;
+        qRegs[i] = (d < headDim) ? qPtr[d] : 0.0f;
+        accRegs[i] = 0.0f;
+    }
+    float maxVal = -INFINITY;
+    float denom = 0.0f;
+    for (int kp = kStart; kp <= kEnd; kp++) {
+        int pb = blockTable[kp / blockSize];
+        int bo = kp % blockSize;
+        size_t kBase = (size_t)pb * blkElems + (size_t)bo * tokElems + headOff;
+        float part = 0.0f;
+        for (int i = 0; i < nChunks; i++) {
+            int d = (int)lane + i * 32;
+            if (d < headDim) part += qRegs[i] * float(kvPool[kBase + (size_t)d]);
+        }
+        float score = simd_sum(part) * scale;
+        if (softCap > 0.0f) score = softCap * tanh(score / softCap);
+        float newMax = max(maxVal, score);
+        float rescale = (denom > 0.0f) ? exp(maxVal - newMax) : 0.0f;
+        float w = exp(score - newMax);
+        denom = denom * rescale + w;
+        size_t vBase = kBase + partElems;
+        for (int i = 0; i < nChunks; i++) {
+            int d = (int)lane + i * 32;
+            float vv = (d < headDim) ? float(kvPool[vBase + (size_t)d]) : 0.0f;
+            accRegs[i] = accRegs[i] * rescale + w * vv;
+        }
+        maxVal = newMax;
+    }
+    float invD = 1.0f / denom;
+    for (int i = 0; i < nChunks; i++) {
+        int d = (int)lane + i * 32;
+        if (d < headDim) outPtr[d] = accRegs[i] * invD;
+    }
+}
+
+// Batched paged decode attention: Grid (numQHeads, batchSize, 1), TG (32, 1, 1).
+kernel void sdpa_paged_decode_batched_f16(
+    device const float* Q [[buffer(0)]],
+    device const half* kvPool [[buffer(1)]],
+    device const int* blockTables [[buffer(2)]],
+    device const int* seqLens [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant int& batchSize [[buffer(5)]],
+    constant int& maxBlocksPerSeq [[buffer(6)]],
+    constant int& blockSize [[buffer(7)]],
+    constant int& numQHeads [[buffer(8)]],
+    constant int& numKVHeads [[buffer(9)]],
+    constant int& headDim [[buffer(10)]],
+    constant float& scale [[buffer(11)]],
+    constant int& swaWindow [[buffer(12)]],
+    constant float& softCap [[buffer(13)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    int h = (int)tgid.x;
+    int b = (int)tgid.y;
+    if (h >= numQHeads || b >= batchSize) return;
+
+    int gqaRatio = numQHeads / numKVHeads;
+    int kvH = h / gqaRatio;
+    int sl = seqLens[b];
+    int kEnd = sl - 1;
+    int kStart = 0;
+    if (swaWindow > 0 && sl - swaWindow > kStart) {
+        kStart = sl - swaWindow;
+    }
+
+    size_t qBase = ((size_t)b * (size_t)numQHeads + (size_t)h) * (size_t)headDim;
+    device const int* bt = blockTables + (size_t)b * (size_t)maxBlocksPerSeq;
+    sdpa_paged_attend_f16_core(Q + qBase, kvPool, bt, out + qBase,
+        kStart, kEnd, blockSize, kvH, numKVHeads, headDim, scale, softCap, lane);
+}
+
+// Paged causal prefill/continuation attention: Grid (numQHeads, seqLen, 1), TG (32, 1, 1).
+kernel void sdpa_paged_prefill_f16(
+    device const float* Q [[buffer(0)]],
+    device const half* kvPool [[buffer(1)]],
+    device const int* blockTable [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant int& seqLen [[buffer(4)]],
+    constant int& startPos [[buffer(5)]],
+    constant int& blockSize [[buffer(6)]],
+    constant int& numQHeads [[buffer(7)]],
+    constant int& numKVHeads [[buffer(8)]],
+    constant int& headDim [[buffer(9)]],
+    constant float& scale [[buffer(10)]],
+    constant int& swaWindow [[buffer(11)]],
+    constant float& softCap [[buffer(12)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    int h = (int)tgid.x;
+    int t = (int)tgid.y;
+    if (h >= numQHeads || t >= seqLen) return;
+
+    int gqaRatio = numQHeads / numKVHeads;
+    int kvH = h / gqaRatio;
+    int posQ = startPos + t;
+    int kStart = 0;
+    if (swaWindow > 0 && posQ - swaWindow + 1 > kStart) {
+        kStart = posQ - swaWindow + 1;
+    }
+
+    size_t qBase = ((size_t)t * (size_t)numQHeads + (size_t)h) * (size_t)headDim;
+    sdpa_paged_attend_f16_core(Q + qBase, kvPool, blockTable, out + qBase,
+        kStart, posQ, blockSize, kvH, numKVHeads, headDim, scale, softCap, lane);
+}
 )";
 
 // Device and queue management
@@ -22438,5 +22756,129 @@ void metal_moe_expert_down_weighted_accum_q4_0_f32(
     enc_set_bytes(encoder, &hasScale, sizeof(hasScale), 10);
     NSUInteger gx = (NSUInteger)((nOut + 3) / 4);
     enc_dispatch_tgs(encoder, MTLSizeMake(gx, (NSUInteger)seqLen, 1), MTLSizeMake(64, 1, 1));
+    finish_encode(encoder);
+}
+
+void metal_rope_batched_f32(
+    void* queuePtr, void* pipelinePtr,
+    void* q, uint64_t qOff,
+    void* k, uint64_t kOff,
+    void* positions, uint64_t positionsOff,
+    void* freqs, uint64_t freqsOff,
+    int headDim, int numQHeads, int numKVHeads, int batchSize,
+    int ropeDim, float theta, int ropeNeox, int hasFreqs) {
+    if (batchSize <= 0 || ropeDim <= 0) return;
+    int totalX = (numQHeads + numKVHeads) * (ropeDim / 2);
+    if (totalX <= 0) return;
+    VexelQueue* queue = (VexelQueue*)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+    VexelEncoder encoder = get_encoder(queue);
+    enc_set_pso(encoder, pipeline);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)q, qOff, 0);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)k, kOff, 1);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)positions, positionsOff, 2);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)freqs, freqsOff, 3);
+    enc_set_bytes(encoder, &headDim, sizeof(headDim), 4);
+    enc_set_bytes(encoder, &numQHeads, sizeof(numQHeads), 5);
+    enc_set_bytes(encoder, &numKVHeads, sizeof(numKVHeads), 6);
+    enc_set_bytes(encoder, &batchSize, sizeof(batchSize), 7);
+    enc_set_bytes(encoder, &ropeDim, sizeof(ropeDim), 8);
+    enc_set_bytes(encoder, &theta, sizeof(theta), 9);
+    enc_set_bytes(encoder, &ropeNeox, sizeof(ropeNeox), 10);
+    enc_set_bytes(encoder, &hasFreqs, sizeof(hasFreqs), 11);
+    NSUInteger tgX = (NSUInteger)(totalX < 256 ? totalX : 256);
+    enc_dispatch_threads(encoder, MTLSizeMake((NSUInteger)totalX, (NSUInteger)batchSize, 1), MTLSizeMake(tgX, 1, 1));
+    finish_encode(encoder);
+}
+
+void metal_reshape_paged_kv_f16(
+    void* queuePtr, void* pipelinePtr,
+    void* srcK, uint64_t srcKOff,
+    void* srcV, uint64_t srcVOff,
+    void* kvPool, uint64_t kvPoolOff,
+    void* blockIndices, uint64_t blockIndicesOff,
+    void* blockOffsets, uint64_t blockOffsetsOff,
+    int numTokens, int numKVHeads, int headDim, int blockSize) {
+    int total = numTokens * numKVHeads * headDim;
+    if (total <= 0) return;
+    VexelQueue* queue = (VexelQueue*)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+    VexelEncoder encoder = get_encoder(queue);
+    enc_set_pso(encoder, pipeline);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)srcK, srcKOff, 0);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)srcV, srcVOff, 1);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)kvPool, kvPoolOff, 2);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)blockIndices, blockIndicesOff, 3);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)blockOffsets, blockOffsetsOff, 4);
+    enc_set_bytes(encoder, &numTokens, sizeof(numTokens), 5);
+    enc_set_bytes(encoder, &numKVHeads, sizeof(numKVHeads), 6);
+    enc_set_bytes(encoder, &headDim, sizeof(headDim), 7);
+    enc_set_bytes(encoder, &blockSize, sizeof(blockSize), 8);
+    NSUInteger tg = (NSUInteger)(total < 256 ? total : 256);
+    enc_dispatch_threads(encoder, MTLSizeMake((NSUInteger)total, 1, 1), MTLSizeMake(tg, 1, 1));
+    finish_encode(encoder);
+}
+
+void metal_sdpa_paged_decode_batched_f16(
+    void* queuePtr, void* pipelinePtr,
+    void* q, uint64_t qOff,
+    void* kvPool, uint64_t kvPoolOff,
+    void* blockTables, uint64_t blockTablesOff,
+    void* seqLens, uint64_t seqLensOff,
+    void* out, uint64_t outOff,
+    int batchSize, int maxBlocksPerSeq, int blockSize,
+    int numQHeads, int numKVHeads, int headDim,
+    float scale, int swaWindow, float softCap) {
+    if (batchSize <= 0 || numQHeads <= 0) return;
+    VexelQueue* queue = (VexelQueue*)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+    VexelEncoder encoder = get_encoder(queue);
+    enc_set_pso(encoder, pipeline);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)q, qOff, 0);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)kvPool, kvPoolOff, 1);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)blockTables, blockTablesOff, 2);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)seqLens, seqLensOff, 3);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)out, outOff, 4);
+    enc_set_bytes(encoder, &batchSize, sizeof(batchSize), 5);
+    enc_set_bytes(encoder, &maxBlocksPerSeq, sizeof(maxBlocksPerSeq), 6);
+    enc_set_bytes(encoder, &blockSize, sizeof(blockSize), 7);
+    enc_set_bytes(encoder, &numQHeads, sizeof(numQHeads), 8);
+    enc_set_bytes(encoder, &numKVHeads, sizeof(numKVHeads), 9);
+    enc_set_bytes(encoder, &headDim, sizeof(headDim), 10);
+    enc_set_bytes(encoder, &scale, sizeof(scale), 11);
+    enc_set_bytes(encoder, &swaWindow, sizeof(swaWindow), 12);
+    enc_set_bytes(encoder, &softCap, sizeof(softCap), 13);
+    enc_dispatch_tgs(encoder, MTLSizeMake((NSUInteger)numQHeads, (NSUInteger)batchSize, 1), MTLSizeMake(32, 1, 1));
+    finish_encode(encoder);
+}
+
+void metal_sdpa_paged_prefill_f16(
+    void* queuePtr, void* pipelinePtr,
+    void* q, uint64_t qOff,
+    void* kvPool, uint64_t kvPoolOff,
+    void* blockTable, uint64_t blockTableOff,
+    void* out, uint64_t outOff,
+    int seqLen, int startPos, int blockSize,
+    int numQHeads, int numKVHeads, int headDim,
+    float scale, int swaWindow, float softCap) {
+    if (seqLen <= 0 || numQHeads <= 0) return;
+    VexelQueue* queue = (VexelQueue*)queuePtr;
+    id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)pipelinePtr;
+    VexelEncoder encoder = get_encoder(queue);
+    enc_set_pso(encoder, pipeline);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)q, qOff, 0);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)kvPool, kvPoolOff, 1);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)blockTable, blockTableOff, 2);
+    enc_set_buffer(encoder, (__bridge id<MTLBuffer>)out, outOff, 3);
+    enc_set_bytes(encoder, &seqLen, sizeof(seqLen), 4);
+    enc_set_bytes(encoder, &startPos, sizeof(startPos), 5);
+    enc_set_bytes(encoder, &blockSize, sizeof(blockSize), 6);
+    enc_set_bytes(encoder, &numQHeads, sizeof(numQHeads), 7);
+    enc_set_bytes(encoder, &numKVHeads, sizeof(numKVHeads), 8);
+    enc_set_bytes(encoder, &headDim, sizeof(headDim), 9);
+    enc_set_bytes(encoder, &scale, sizeof(scale), 10);
+    enc_set_bytes(encoder, &swaWindow, sizeof(swaWindow), 11);
+    enc_set_bytes(encoder, &softCap, sizeof(softCap), 12);
+    enc_dispatch_tgs(encoder, MTLSizeMake((NSUInteger)numQHeads, (NSUInteger)seqLen, 1), MTLSizeMake(32, 1, 1));
     finish_encode(encoder);
 }

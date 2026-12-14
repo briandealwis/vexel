@@ -84,8 +84,10 @@ type Backend struct {
 	attnRes         attnResPipelines
 
 	// Lazy compilation for Dual-Geometry Attention & Q4_0 GeGLU MoE pipelines
-	dualAttnPipeOnce sync.Once
-	dualAttn         dualAttnPipelines
+	dualAttnPipeOnce   sync.Once
+	dualAttn           dualAttnPipelines
+	pagedBatchPipeOnce sync.Once
+	pagedBatch         pagedBatchPipelines
 
 	// Buffer pool for temporary allocations
 	pool *bufferPool
@@ -287,9 +289,10 @@ type Backend struct {
 	nwgCountersSize int            // current allocation size in bytes
 
 	// Pipeline inheritance flags for child backends (skip releasing parent-owned pipelines on Close)
-	inheritedHCMoE    bool
-	inheritedAttnRes  bool
-	inheritedDualAttn bool
+	inheritedHCMoE      bool
+	inheritedAttnRes    bool
+	inheritedDualAttn   bool
+	inheritedPagedBatch bool
 }
 
 var (
@@ -443,6 +446,11 @@ func (b *Backend) NewChildBackend() (*Backend, error) {
 		child.dualAttn = b.dualAttn
 		child.dualAttnPipeOnce.Do(func() {})
 		child.inheritedDualAttn = true
+	}
+	if b.pagedBatch.sdpaPagedDecodeBatched != nil {
+		child.pagedBatch = b.pagedBatch
+		child.pagedBatchPipeOnce.Do(func() {})
+		child.inheritedPagedBatch = true
 	}
 	return child, nil
 }
@@ -741,6 +749,9 @@ func (b *Backend) Close() {
 	}
 	if !b.inheritedDualAttn {
 		b.releaseDualAttnPipelines()
+	}
+	if !b.inheritedPagedBatch {
+		b.releasePagedBatchPipelines()
 	}
 	if b.queue != nil {
 		C.metal_destroy_command_queue(b.queue)

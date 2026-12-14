@@ -428,6 +428,38 @@ type PagedKVOps interface {
 	SDPAPagedDecode(q, kvPool, blockTable, out tensor.DevicePtr, numBlocks, blockSize, numQHeads, numKVHeads, headDim int, scale float32, tokensInLastBlock int)
 }
 
+// PagedBatchOps is an optional interface for FP16 paged KV pools and continuous-batching
+// GPU operations (per-sequence RoPE positions, fused FP16 K+V scatter, and batched/prefill paged SDPA).
+type PagedBatchOps interface {
+	// RoPEBatched applies Rotary Position Embeddings in-place to Q [batchSize, numQHeads, headDim]
+	// and K [batchSize, numKVHeads, headDim] using per-token positions [batchSize] int32.
+	// If freqs is non-nil, divides frequencies by freqs[pair] [headDim/2] F32 (like RoPEWithFreqs);
+	// otherwise rotates the first ropeDim dimensions using theta.
+	RoPEBatched(q, k, positions, freqs tensor.DevicePtr, headDim, numQHeads, numKVHeads, batchSize, ropeDim int, theta float32, ropeNeox bool)
+
+	// ReshapePagedKVF16 scatters K and V [numTokens, numKVHeads, headDim] F32 into an FP16 paged
+	// block pool ([maxBlocks, 2, blockSize, numKVHeads, headDim] F16) in a single dispatch.
+	ReshapePagedKVF16(srcK, srcV, kvPool, blockIndices, blockOffsets tensor.DevicePtr,
+		numTokens, numKVHeads, headDim, blockSize int)
+
+	// SDPAPagedDecodeBatchedF16 computes GQA paged decode attention for batchSize sequences in one dispatch.
+	// Q, out: [batchSize, numQHeads, headDim] F32
+	// kvPool: [maxBlocks, 2, blockSize, numKVHeads, headDim] F16
+	// blockTables: [batchSize, maxBlocksPerSeq] int32
+	// seqLens: [batchSize] int32 (total KV length for each sequence)
+	SDPAPagedDecodeBatchedF16(q, kvPool, blockTables, seqLens, out tensor.DevicePtr,
+		batchSize, maxBlocksPerSeq, blockSize, numQHeads, numKVHeads, headDim int,
+		scale float32, swaWindow int, softCap float32)
+
+	// SDPAPagedPrefillF16 computes causal GQA attention for seqLen contiguous tokens of a single
+	// sequence starting at startPos against its FP16 paged KV blocks in kvPool.
+	// Q, out: [seqLen, numQHeads, headDim] F32
+	// blockTable: [numBlocks] int32
+	SDPAPagedPrefillF16(q, kvPool, blockTable, out tensor.DevicePtr,
+		seqLen, startPos, blockSize, numQHeads, numKVHeads, headDim int,
+		scale float32, swaWindow int, softCap float32)
+}
+
 // HybridAttnOps is an optional interface for backends that support hybrid
 // full-attention + Gated DeltaNet operations (Qwen 3.5 / Qwen 4).
 type HybridAttnOps interface {
