@@ -338,7 +338,7 @@ func (m *ModelRuntime) LoadWeightsFromGGUF(gf *gguf.File) error {
 
 	// Attempt zero-copy mmap into page-aligned Metal buffers if supported by backend.
 	var mmapSegments []mmapSegment
-	if mmapAlloc, ok := m.backend.(backend.MmapAllocator); ok && os.Getenv("VEXEL_NO_MMAP") != "1" {
+	if mmapAlloc, ok := m.backend.(backend.MmapAllocator); ok && !m.opts.DisableMmap {
 		mmapSegments = buildShardMmapSegments(gf, mmapAlloc)
 	}
 

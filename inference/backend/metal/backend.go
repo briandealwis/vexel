@@ -25,12 +25,32 @@ import (
 	"vexel/inference/tensor"
 )
 
-// Ensure Backend implements the interface
-var _ backend.Backend = (*Backend)(nil)
-var _ backend.ScaledRoPEOps = (*Backend)(nil)
-var _ backend.HybridAttnOps = (*Backend)(nil)
-var _ backend.QuantizedEmbedding = (*Backend)(nil)
-var _ backend.MmapAllocator = (*Backend)(nil)
+// Compile-time interface checks covering all backend capability interfaces.
+var (
+	_ backend.Backend             = (*Backend)(nil)
+	_ backend.PoolResetter        = (*Backend)(nil)
+	_ backend.ScratchAllocator    = (*Backend)(nil)
+	_ backend.Batcher             = (*Backend)(nil)
+	_ backend.BufferCopier        = (*Backend)(nil)
+	_ backend.QuantizedMatMul     = (*Backend)(nil)
+	_ backend.QuantizedEmbedding  = (*Backend)(nil)
+	_ backend.MmapAllocator       = (*Backend)(nil)
+	_ backend.FP16Ops             = (*Backend)(nil)
+	_ backend.KVScatter           = (*Backend)(nil)
+	_ backend.FusedOps            = (*Backend)(nil)
+	_ backend.QKVDeinterleaver    = (*Backend)(nil)
+	_ backend.GateUpDeinterleaver = (*Backend)(nil)
+	_ backend.Q8_0Ops             = (*Backend)(nil)
+	_ backend.ArgmaxOps           = (*Backend)(nil)
+	_ backend.LayerNormOps        = (*Backend)(nil)
+	_ backend.GELUOps             = (*Backend)(nil)
+	_ backend.SoftCapAttentionOps = (*Backend)(nil)
+	_ backend.ScaledRoPEOps       = (*Backend)(nil)
+	_ backend.BiasOps             = (*Backend)(nil)
+	_ backend.TrainingOps         = (*Backend)(nil)
+	_ backend.PagedKVOps          = (*Backend)(nil)
+	_ backend.HybridAttnOps       = (*Backend)(nil)
+)
 
 // bufferPool manages a pool of reusable Metal buffers by size.
 type bufferPool struct {

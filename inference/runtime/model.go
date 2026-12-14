@@ -67,6 +67,9 @@ type ModelRuntime struct {
 
 	// Dual-Geometry Attention weights (when config.HasDualAttn(), e.g. Gemma 4)
 	dualAttn *dualAttnRuntime
+
+	// Typed runtime execution & diagnostic options (populated once from env by default)
+	opts RuntimeOptions
 }
 
 // NewModelRuntime initializes a new model runtime.
@@ -91,7 +94,18 @@ func NewModelRuntime(b backend.Backend, ctx *memory.InferenceContext, cache *kv.
 		config:       config,
 		layers:       layers,
 		archExecutor: config.Executor(),
+		opts:         DefaultRuntimeOptionsFromEnv(),
 	}, nil
+}
+
+// Options returns the active RuntimeOptions for this model runtime.
+func (m *ModelRuntime) Options() RuntimeOptions {
+	return m.opts
+}
+
+// SetOptions overrides RuntimeOptions programmatically.
+func (m *ModelRuntime) SetOptions(opts RuntimeOptions) {
+	m.opts = opts
 }
 
 // PrewarmBackend pre-compiles specialized compute pipelines for the configured architecture
@@ -248,7 +262,7 @@ func (m *ModelRuntime) applyFinalNorm(xPtr, outPtr tensor.DevicePtr, rows, cols 
 	if m.FinalNorm.DevicePtr().IsNil() {
 		return
 	}
-	debug := os.Getenv("DEBUG_DECODE") == "1"
+	debug := m.opts.DebugDecode
 	if m.config.NormType == NormLayerNorm {
 		if layerNormOps, ok := m.backend.(backend.LayerNormOps); ok {
 			if debug {
@@ -310,8 +324,8 @@ func (m *ModelRuntime) CreateGPUKVCache(maxSeqLen int) *GPUKVCache {
 	if _, ok := m.backend.(backend.FP16Ops); ok {
 		useFP16 = true
 	}
-	// Allow forcing FP32 for testing (VEXEL_KV_FP32=1)
-	if os.Getenv("VEXEL_KV_FP32") == "1" {
+	// Allow forcing FP32 for testing (VEXEL_KV_FP32=1 or RuntimeOptions.KVFP32)
+	if m.opts.KVFP32 || os.Getenv("VEXEL_KV_FP32") == "1" {
 		useFP16 = false
 	}
 

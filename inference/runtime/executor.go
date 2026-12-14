@@ -19,6 +19,7 @@ type ForwardRequest struct {
 	ReturnHidden bool             // true: copy post-norm hidden states to CPU in ForwardResult.HiddenStates
 	MaxLayers    int              // >0: early-exit after MaxLayers layers (standard transformer stack only)
 	AuxOut       tensor.DevicePtr // optional GPU buffer for auxiliary layer taps (e.g. DSpark/EAGLE)
+	AuxLayers    []int            // optional layer indices to tap into AuxOut (standard transformer stack)
 }
 
 // ForwardResult holds the outputs of ModelRuntime.ForwardGPU.

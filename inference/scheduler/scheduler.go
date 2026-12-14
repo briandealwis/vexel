@@ -664,7 +664,7 @@ func (s *Scheduler) runDecodeStep(ctx context.Context, batch []*Sequence) error 
 	if useGPUCache {
 		// Use GPU KV cache for single-sequence decode
 		// GPU KV cache only supports single sequence
-		if os.Getenv("DEBUG_DECODE") == "1" {
+		if debugDecode {
 			fmt.Printf("[SCHEDULER] Calling DecodeWithGPUKV tokens=%v pos=%d\n", tokens, positions[0])
 		}
 		if len(decodeSeqs) == 1 && s.config.SamplerConfig.Temperature == 0 {

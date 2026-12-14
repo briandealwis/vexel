@@ -238,10 +238,13 @@ func (t *OnlineTrainer) Metrics() TrainingMetrics {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
-	m := t.metrics
-	m.SamplesCollected = atomic.LoadInt64(&t.metrics.SamplesCollected)
-	m.TrainingSteps = atomic.LoadInt64(&t.metrics.TrainingSteps)
-	m.Phase = t.Phase()
+	m := TrainingMetrics{
+		SamplesCollected: atomic.LoadInt64(&t.metrics.SamplesCollected),
+		TrainingSteps:    atomic.LoadInt64(&t.metrics.TrainingSteps),
+		CurrentLoss:      t.metrics.CurrentLoss,
+		Phase:            t.Phase(),
+		LastEvalTime:     t.metrics.LastEvalTime,
+	}
 
 	// Copy accuracies
 	m.HeadAccuracies = make([]float32, len(t.metrics.HeadAccuracies))

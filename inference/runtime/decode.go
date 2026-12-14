@@ -505,12 +505,12 @@ func (m *ModelRuntime) forwardStandardGPU(req ForwardRequest) (ForwardResult, er
 		tStart = time.Now()
 	}
 
-	debugNow := debugDecode && !req.AllPositions
+	debugNow := (m.opts.DebugDecode || debugDecode) && !req.AllPositions
 	if debugNow {
-		fmt.Printf("[DECODE-GPU] ENTERING ForwardGPU tokens=%v pos=%d debugDecode=%v\n", tokens, pos, debugDecode)
+		fmt.Printf("[DECODE-GPU] ENTERING ForwardGPU tokens=%v pos=%d debugDecode=%v\n", tokens, pos, debugNow)
 	}
 
-	if pooler, ok := m.backend.(interface{ ResetPool() }); ok {
+	if pooler, ok := m.backend.(backend.PoolResetter); ok {
 		pooler.ResetPool()
 	}
 
@@ -581,10 +581,40 @@ func (m *ModelRuntime) forwardStandardGPU(req ForwardRequest) (ForwardResult, er
 	if req.MaxLayers > 0 && req.MaxLayers < numLayers {
 		numLayers = req.MaxLayers
 	}
+
+	// Optional generic HiddenTap capture (for EAGLE-3 / Medusa / block drafters on standard transformers)
+	var auxTapMap map[int]int
+	if !req.AuxOut.IsNil() && len(req.AuxLayers) > 0 {
+		auxTapMap = make(map[int]int, len(req.AuxLayers))
+		for slot, layerIdx := range req.AuxLayers {
+			auxTapMap[layerIdx] = slot
+		}
+	}
+	auxCopier, hasAuxCopier := m.backend.(backend.BufferCopier)
+
 	for i := 0; i < numLayers; i++ {
 		state, err = m.layers[i].ExecuteWithGPUKV(state, scratch, m.gpuCache, i, pos)
 		if err != nil {
 			return ForwardResult{}, fmt.Errorf("layer %d: %w", i, err)
+		}
+		if auxTapMap != nil {
+			if slot, ok := auxTapMap[i]; ok {
+				rowBytes := seqLen * hiddenSize * 4
+				dstOff := slot * rowBytes
+				if hasAuxCopier {
+					if inBatch {
+						batcher.MemoryBarrier()
+					}
+					auxCopier.CopyBuffer(state.DevicePtr(), 0, req.AuxOut, dstOff, rowBytes)
+					if inBatch {
+						batcher.MemoryBarrier()
+					}
+				} else {
+					tmp := make([]byte, rowBytes)
+					m.backend.ToHost(tmp, state.DevicePtr())
+					m.backend.ToDevice(tensor.DevicePtrOffset(req.AuxOut, uintptr(dstOff)), tmp)
+				}
+			}
 		}
 		if debugNow {
 			m.backend.Sync()

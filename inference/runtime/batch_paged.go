@@ -123,7 +123,7 @@ func (m *ModelRuntime) runBlockPagedForward(tokens []int, isPrefill bool, prefil
 		return tensor.Tensor{}, fmt.Errorf("scratch arena not initialized")
 	}
 	m.ctx.ResetScratch()
-	if pooler, ok := m.backend.(interface{ ResetPool() }); ok {
+	if pooler, ok := m.backend.(backend.PoolResetter); ok {
 		pooler.ResetPool()
 	}
 
@@ -167,18 +167,9 @@ func (m *ModelRuntime) runBlockPagedForward(tokens []int, isPrefill bool, prefil
 
 	copier, hasCopier := m.backend.(backend.BufferCopier)
 	scaledRoPE, _ := m.backend.(backend.ScaledRoPEOps)
-	geluOps, _ := m.backend.(interface {
-		GELUMul(gate, up, out tensor.DevicePtr, n int)
-	})
-	geluSingleOps, _ := m.backend.(interface {
-		GELU(x, out tensor.DevicePtr, n int)
-	})
-	biasOps, _ := m.backend.(interface {
-		AddBias(x, bias, out tensor.DevicePtr, rows, cols int)
-	})
-	lnOps, _ := m.backend.(interface {
-		LayerNorm(x, weight, bias, out tensor.DevicePtr, rows, cols int, eps float32)
-	})
+	geluOps, _ := m.backend.(backend.GELUOps)
+	biasOps, _ := m.backend.(backend.BiasOps)
+	lnOps, _ := m.backend.(backend.LayerNormOps)
 	qkvDeinterleaver, _ := m.backend.(backend.QKVDeinterleaver)
 
 	batcher, hasBatcher := m.backend.(backend.Batcher)
@@ -338,8 +329,8 @@ func (m *ModelRuntime) runBlockPagedForward(tokens []int, isPrefill bool, prefil
 				biasOps.AddBias(gatePtr, blk.W1Bias.DevicePtr(), gatePtr, seqLen, interDim)
 				barrier()
 			}
-			if geluSingleOps != nil {
-				geluSingleOps.GELU(gatePtr, gatePtr, seqLen*interDim)
+			if geluOps != nil {
+				geluOps.GELU(gatePtr, gatePtr, seqLen*interDim)
 				barrier()
 			}
 		case MLPGeGLU:
@@ -436,7 +427,7 @@ func (m *ModelRuntime) runDualAttnPagedForward(tokens []int, isPrefill bool, pre
 		return tensor.Tensor{}, fmt.Errorf("scratch arena not initialized")
 	}
 	m.ctx.ResetScratch()
-	if pooler, ok := m.backend.(interface{ ResetPool() }); ok {
+	if pooler, ok := m.backend.(backend.PoolResetter); ok {
 		pooler.ResetPool()
 	}
 
